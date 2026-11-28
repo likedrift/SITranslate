@@ -4,13 +4,14 @@
   "version": "0.7.0",
   "description": "使用你选择的大模型翻译网页、选中文字与视频字幕。按需翻译，轻量、可恢复原文。",
   "minimum_chrome_version": "120",
-  "permissions": ["activeTab", "scripting", "storage", "contextMenus", "tabCapture", "offscreen", "declarativeNetRequestWithHostAccess"],
+  "permissions": ["activeTab", "scripting", "storage", "contextMenus", "tabCapture", "offscreen", "declarativeNetRequestWithHostAccess", "sidePanel"],
   "host_permissions": ["https://*/*", "http://*/*", "wss://dashscope.aliyuncs.com/*", "wss://dashscope-intl.aliyuncs.com/*", "wss://*.cn-beijing.maas.aliyuncs.com/*", "wss://*.ap-southeast-1.maas.aliyuncs.com/*"],
   "background": {"service_worker": "background.js", "type": "module"},
   "action": {"default_popup": "popup.html", "default_title": "思译", "default_icon": {"16": "icons/16.png", "32": "icons/32.png"}},
+  "side_panel": {"default_path": "sidepanel.html"},
   "icons": {"16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png"},
   "options_page": "options.html",
   "commands": {"translate-page": {"suggested_key": {"default": "Alt+Shift+T"}, "description": "翻译当前网页"}, "restore-page": {"suggested_key": {"default": "Alt+Shift+R"}, "description": "恢复当前网页原文"}, "toggle-speech": {"suggested_key": {"default": "Alt+Shift+Y"}, "description": "开始 / 停止实时语音翻译"}},
-  "content_scripts": [{"matches": ["https://*.youtube.com/*", "https://youtube.com/*"], "js": ["player-controls.js"], "run_at": "document_idle"}],
+  "content_scripts": [{"matches": ["https://*.youtube.com/*", "https://youtube.com/*", "https://*.bilibili.com/*", "https://*.twitch.tv/*", "https://twitch.tv/*"], "js": ["player-controls.js"], "run_at": "document_idle"}],
   "content_security_policy": {"extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'"}
 }

@@ -1,5 +1,7 @@
 import type {CaptionStyle} from './caption-layout';
 
+export type PlayerSite = 'youtube' | 'bilibili' | 'twitch';
+
 export interface PlayerState {
   speech: {state:string;message:string;needsActivation?:boolean};
   captions: {state:string;message:string};
@@ -9,6 +11,24 @@ export interface PlayerState {
   fontSize: number;
 }
 
-export function isYouTubePage(url:string){
-  try{const u=new URL(url);return u.protocol==='https:'&&(u.hostname==='youtube.com'||u.hostname.endsWith('.youtube.com'));}catch{return false;}
+export function detectPlayerSite(url: string): PlayerSite | undefined {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:') return undefined;
+    const h = u.hostname.toLowerCase();
+    if (h === 'youtube.com' || h.endsWith('.youtube.com')) return 'youtube';
+    if (h === 'bilibili.com' || h.endsWith('.bilibili.com')) return 'bilibili';
+    if (h === 'twitch.tv' || h.endsWith('.twitch.tv')) return 'twitch';
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isYouTubePage(url: string): boolean {
+  return detectPlayerSite(url) === 'youtube';
+}
+
+export function isSupportedPlayerPage(url: string): boolean {
+  return detectPlayerSite(url) !== undefined;
 }

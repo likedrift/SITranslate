@@ -1,5 +1,7 @@
 import {type Settings,type Profile,type TranslationResult} from '../core/types';
 import type {CaptionLayout} from '../core/caption-layout';
+import type {GlossaryStore} from '../core/glossary';
+import type {LicenseStatus} from '../core/license';
 import {endpointFor,validateSettings} from '../core/validation';
 import {rpc,el,value,check,languageOptions,sitePattern} from './client';
 import {normalizeSpeech,isStreaming,speechStatusOrIdle,vadSilenceMs,type SpeechSettings} from '../core/speech';
@@ -196,6 +198,8 @@ async function init(){
     try{origins=await rpc<string[]>('selection:origins');await renderOrigins();}catch(error){localStatus('selection-feedback',error instanceof Error?error.message:'无法读取划词范围。','error');}
     try{await refreshUsage();}catch(error){localStatus('data-feedback',error instanceof Error?error.message:'无法读取用量。','error');}
     try{paintCaptionOriginal((await rpc<CaptionLayout>('caption:get')).showOriginal);}catch(error){localStatus('reading-feedback',error instanceof Error?error.message:'无法读取字幕设置。','error');}
+    try{await refreshGlossaries();}catch{}
+    try{await refreshLicense();}catch{}
   }finally{speechReady=true;}
 }
 chrome.storage.onChanged.addListener((changes,area)=>{
@@ -263,3 +267,116 @@ window.addEventListener('hashchange',syncNav);
 window.addEventListener('resize',syncNav);
 syncNav();
 requestAnimationFrame(()=>requestAnimationFrame(syncNav));
+
+// Multi-glossary packs, encrypted config backup, and Ed25519 offline Pro license
+let glossaryStore:GlossaryStore|undefined;
+function renderGlossaries(){
+  if(!glossaryStore)return;
+  const sel=el<HTMLSelectElement>('glossary-list');
+  sel.replaceChildren();
+  for(const p of glossaryStore.profiles){
+    const opt=document.createElement('option');opt.value=p.id;opt.textContent=p.name;sel.append(opt);
+  }
+  sel.value=glossaryStore.activeId;
+  const current=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId)??glossaryStore.profiles[0];
+  el<HTMLInputElement>('glossary-name').value=current?.name??'';
+  el<HTMLButtonElement>('glossary-delete').disabled=glossaryStore.profiles.length<=1;
+}
+async function refreshGlossaries(){
+  const res=await rpc<{store:GlossaryStore}>('glossary:get');
+  glossaryStore=res.store;
+  renderGlossaries();
+}
+el('glossary-list').addEventListener('change',async()=>{
+  try{
+    glossaryStore=await rpc<GlossaryStore>('glossary:select',{id:value('glossary-list')});
+    renderGlossaries();
+    const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
+    if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
+    localStatus('glossary-feedback',`已切换至术语包「${active?.name??''}」。`,'success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换术语包失败。','error');}
+});
+el('glossary-new').addEventListener('click',async()=>{
+  const name=value('glossary-name').trim()||`场景术语 ${(glossaryStore?.profiles.length??1)+1}`;
+  try{
+    glossaryStore=await rpc<GlossaryStore>('glossary:save',{name,terms:value('speech-context').trim()});
+    renderGlossaries();
+    localStatus('glossary-feedback',`已新建术语包「${name}」。`,'success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'新建术语包失败。','error');}
+});
+el('glossary-save').addEventListener('click',async()=>{
+  const id=value('glossary-list'),name=value('glossary-name').trim();
+  try{
+    glossaryStore=await rpc<GlossaryStore>('glossary:save',{id,name,terms:value('speech-context').trim()});
+    renderGlossaries();
+    localStatus('glossary-feedback','当前术语包已保存并同步到实时语音。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'保存术语包失败。','error');}
+});
+el('glossary-delete').addEventListener('click',async()=>{
+  try{
+    glossaryStore=await rpc<GlossaryStore>('glossary:delete',{id:value('glossary-list')});
+    renderGlossaries();
+    const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
+    if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
+    localStatus('glossary-feedback','已删除该术语包。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'删除术语包失败。','error');}
+});
+
+function downloadJson(filename:string,content:string){
+  const url=URL.createObjectURL(new Blob([content],{type:'application/json;charset=utf-8'}));
+  const a=document.createElement('a');a.href=url;a.download=filename;a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+el('export-redacted').addEventListener('click',async()=>{
+  try{
+    const res=await rpc<{json:string}>('backup:export',{mode:'redacted'});
+    downloadJson('si-translate-config-redacted.json',res.json);
+    localStatus('data-feedback','已导出脱敏配置（不含 API Key）。','success');
+  }catch(err){localStatus('data-feedback',err instanceof Error?err.message:'导出失败。','error');}
+});
+el('export-encrypted').addEventListener('click',async()=>{
+  try{
+    const res=await rpc<{json:string}>('backup:export',{mode:'encrypted',passphrase:value('backup-passphrase')});
+    downloadJson('si-translate-backup-encrypted.sitranslate',res.json);
+    localStatus('data-feedback','已导出 AES-GCM 口令加密备份（含 API Key 与术语库）。','success');
+  }catch(err){localStatus('data-feedback',err instanceof Error?err.message:'加密导出失败。','error');}
+});
+el('import-backup').addEventListener('click',()=>el<HTMLInputElement>('backup-file').click());
+el('backup-file').addEventListener('change',async()=>{
+  const file=el<HTMLInputElement>('backup-file').files?.[0];
+  el<HTMLInputElement>('backup-file').value='';
+  if(!file)return;
+  try{
+    const rawJson=await file.text();
+    const res=await rpc<{mode:string;profiles:number;vocabCount:number}>('backup:import',{rawJson,passphrase:value('backup-passphrase')});
+    await init();
+    localStatus('data-feedback',`已导入${res.mode==='encrypted'?'加密':'脱敏'}备份（${res.profiles} 个模型配置，${res.vocabCount} 条生词）。`,'success');
+  }catch(err){localStatus('data-feedback',err instanceof Error?err.message:'导入失败。','error');}
+});
+
+function paintLicense(status:LicenseStatus){
+  const badge=el('pro-badge');
+  badge.textContent=status.active?(status.plan==='lifetime'?'Pro 永久':'Pro 已激活'):'免费版';
+  badge.classList.toggle('live',status.active);
+  el('pro-status-text').textContent=status.message;
+  el('license-deactivate').hidden=!status.active;
+}
+async function refreshLicense(){
+  paintLicense(await rpc<LicenseStatus>('license:status'));
+}
+el('license-activate').addEventListener('click',async()=>{
+  try{
+    const status=await rpc<LicenseStatus>('license:activate',{token:value('license-token')});
+    paintLicense(status);
+    el<HTMLTextAreaElement>('license-token').value='';
+    localStatus('pro-feedback','离线验签通过，思译 Pro 已激活！','success');
+  }catch(err){localStatus('pro-feedback',err instanceof Error?err.message:'激活失败。','error');}
+});
+el('license-deactivate').addEventListener('click',async()=>{
+  try{
+    paintLicense(await rpc<LicenseStatus>('license:deactivate'));
+    localStatus('pro-feedback','已解除本机 Pro 激活，恢复开源免费版。');
+  }catch(err){localStatus('pro-feedback',err instanceof Error?err.message:'操作失败。','error');}
+});
+el('open-welcome').addEventListener('click',()=>void rpc('onboarding:open').catch(()=>{}));
+el('open-sidepanel-opt').addEventListener('click',()=>void rpc('sidepanel:open').catch(()=>{}));

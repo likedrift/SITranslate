@@ -92,6 +92,7 @@ try{
     await ui.screenshot({path:'artifacts/settings-light.png',fullPage:true});await popup.setViewportSize({width:360,height:640});await popup.screenshot({path:'artifacts/popup-light.png'});
     await popup.emulateMedia({colorScheme:'dark'});await popup.locator('#video-fold > summary').click();await popup.screenshot({path:'artifacts/popup-dark.png'});await popup.locator('#video-fold > summary').click();await popup.emulateMedia({colorScheme:'light'});
     await ui.emulateMedia({colorScheme:'dark'});await ui.screenshot({path:'artifacts/settings-dark.png',fullPage:true});await ui.emulateMedia({colorScheme:'light'});
+    const welcome=await context.newPage();await welcome.setViewportSize({width:840,height:900});await welcome.emulateMedia({colorScheme:'dark'});await welcome.goto(`chrome-extension://${extensionId}/welcome.html`);await until(async()=>await welcome.locator('#w-model').inputValue()==='mock-translator');await welcome.screenshot({path:'artifacts/welcome-dark.png',fullPage:true});await welcome.close();
   });
   await step('Settings nav follows the visible section, switches reload from storage, and speech save stays separate',async()=>{
     await ui.evaluate(()=>window.scrollTo(0,0));
@@ -457,6 +458,9 @@ try{
     await controls.locator('#font-inc').click();await until(async()=>await controls.locator('#font-size-val').textContent()==='24px');
     await controls.locator('#font-dec').click();await until(async()=>await controls.locator('#font-size-val').textContent()==='22px');
     await page.screenshot({path:'artifacts/player-controls.png'});
+    const sp=await context.newPage();await sp.setViewportSize({width:380,height:680});await sp.emulateMedia({colorScheme:'dark'});await sp.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await until(async()=>(await sp.locator('#timeline-list').textContent()??'').includes('你好，世界。'));
+    await sp.screenshot({path:'artifacts/sidepanel-dark.png'});await sp.close();
     await captions.click();await until(async()=>await captions.getAttribute('aria-checked')==='false');
     await videoAct('start');await until(async()=>await captions.getAttribute('aria-checked')==='true');
     await page.keyboard.press('Escape');assert.equal(await toggle.getAttribute('aria-expanded'),'false');

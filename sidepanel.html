@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>思译 · 双语时间轴与生词本</title>
+  <link rel="stylesheet" href="/src/ui/style.css">
+</head>
+<body class="sidepanel-page">
+<div class="sp-shell">
+  <header class="sp-head">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 32 32" fill="none">
+          <rect x="4" y="4" width="16" height="16" rx="4" fill="white" fill-opacity="0.32"/>
+          <path d="M9 17L12 9L15 17M10 14.5H14" stroke="white" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="12" y="12" width="16" height="16" rx="4" fill="white"/>
+          <path d="M20 14.5V17M16 17H24M22 17.8L16.5 24M19 19L23.5 24" stroke="#2b5ce0" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <h1>思译工作台</h1>
+    </div>
+    <span id="sp-plan-badge" class="fold-badge">免费版</span>
+    <button id="sp-settings" class="icon-button" type="button" title="打开设置与激活" aria-label="打开设置与激活">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+      </svg>
+    </button>
+  </header>
+
+  <div class="segmented sp-tabs" role="tablist" aria-label="工作台视图">
+    <label><input type="radio" name="sp-tab" value="timeline" checked><span>双语时间轴</span></label>
+    <label><input type="radio" name="sp-tab" value="vocab"><span>生词本 <em id="vocab-count">0</em></span></label>
+  </div>
+
+  <!-- Tab 1: Bilingual Timeline -->
+  <section id="tab-timeline" class="sp-panel">
+    <div class="sp-controls">
+      <div class="sp-row">
+        <select id="session-select" aria-label="选择字幕会话"></select>
+        <button id="delete-session" class="secondary sp-mini" type="button" title="删除当前记录">删除</button>
+      </div>
+      <div class="sp-row">
+        <input id="timeline-search" type="search" placeholder="搜索时间轴关键词…">
+        <button id="auto-scroll" class="secondary sp-mini" type="button" aria-pressed="true" title="自动跟随最新字幕">跟随</button>
+      </div>
+      <div class="sp-export-bar">
+        <select id="export-mode" aria-label="导出内容">
+          <option value="bilingual">双语</option>
+          <option value="translation">仅译文</option>
+          <option value="source">仅原文</option>
+        </select>
+        <button class="secondary sp-mini" data-export="srt" type="button">SRT</button>
+        <button class="secondary sp-mini" data-export="vtt" type="button">VTT</button>
+        <button class="secondary sp-mini" data-export="md" type="button">MD</button>
+        <button class="secondary sp-mini" data-export="txt" type="button">TXT</button>
+        <button id="ai-summary-btn" class="primary sp-mini" type="button">AI 纪要</button>
+      </div>
+    </div>
+
+    <div id="sp-notice" class="sp-notice" role="status" hidden></div>
+
+    <section id="summary-box" class="sp-summary" hidden>
+      <div class="sp-summary-head">
+        <strong>AI 字幕纪要</strong>
+        <div class="row">
+          <button id="copy-summary" class="text-button compact" type="button">复制</button>
+          <button id="download-summary" class="text-button compact" type="button">下载 .md</button>
+          <button id="close-summary" class="text-button compact" type="button">收起</button>
+        </div>
+      </div>
+      <pre id="summary-text" class="sp-summary-body"></pre>
+    </section>
+
+    <div id="timeline-list" class="sp-list" aria-live="polite"></div>
+  </section>
+
+  <!-- Tab 2: Vocabulary Book -->
+  <section id="tab-vocab" class="sp-panel" hidden>
+    <div class="sp-controls">
+      <div class="sp-row">
+        <input id="vocab-search" type="search" placeholder="搜索生词或译文…">
+        <button id="vocab-clear" class="secondary sp-mini" type="button">清空</button>
+      </div>
+      <div class="sp-export-bar">
+        <span class="preset-label">导出词库</span>
+        <button class="secondary sp-mini" data-vocab-export="anki" type="button">Anki</button>
+        <button class="secondary sp-mini" data-vocab-export="csv" type="button">CSV</button>
+        <button class="secondary sp-mini" data-vocab-export="md" type="button">Markdown</button>
+      </div>
+    </div>
+    <div id="vocab-notice" class="sp-notice" role="status" hidden></div>
+    <div id="vocab-list" class="sp-list"></div>
+  </section>
+</div>
+<script type="module" src="/src/ui/sidepanel.ts"></script>
+</body>
+</html>

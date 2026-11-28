@@ -1,11 +1,12 @@
 import { build } from 'vite';
 import { mkdir, writeFile, readFile, readdir, stat } from 'node:fs/promises';
-import { deflateSync, gzipSync } from 'node:zlib';
+import { deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
 import path from 'node:path';
 
 const args = process.argv.slice(2);
 const modeArg = args.find(a => a.startsWith('--mode='))?.split('=')[1];
 const editionArg = args.find(a => a.startsWith('--edition='))?.split('=')[1];
+const makeZip = args.includes('--zip');
 const buildMode = modeArg === 'dev' ? 'dev' : 'prod';
 const edition = editionArg === 'pro' ? 'pro' : 'oss';
 const define = {
@@ -15,7 +16,7 @@ const define = {
 const DEV_LOOPBACK_WS = ['ws://127.0.0.1/*', 'ws://localhost/*', 'ws://[::1]/*'];
 
 await build({ configFile: false, define, build: { outDir: 'dist', rollupOptions: {
-  input: { popup: 'popup.html', options: 'options.html', offscreen:'offscreen.html', background: 'src/background.ts' },
+  input: { popup: 'popup.html', options: 'options.html', welcome: 'welcome.html', sidepanel: 'sidepanel.html', offscreen:'offscreen.html', background: 'src/background.ts' },
   output: { entryFileNames: '[name].js', chunkFileNames: 'assets/[name]-[hash].js' }
 } } });
 await build({ configFile: false, define, publicDir: false, build: { outDir: 'dist', emptyOutDir: false,
@@ -197,8 +198,41 @@ for(const size of [16,32,48,128]) {
   await writeFile(`public/icons/${size}.png`, png);
 }
 const rows=[];
-async function inspect(dir) { for(const name of await readdir(dir)) { const file=path.join(dir,name); if((await stat(file)).isDirectory()) await inspect(file); else { const data=await readFile(file); rows.push({file:file.replaceAll('\\','/'),bytes:data.length,gzip:gzipSync(data).length}); } } }
+const zipEntries=[];
+async function inspect(dir) {
+  for(const name of await readdir(dir)) {
+    const file=path.join(dir,name);
+    if((await stat(file)).isDirectory()) await inspect(file);
+    else {
+      const data=await readFile(file);
+      const rel=path.relative('dist',file).replaceAll('\\','/');
+      rows.push({file:`dist/${rel}`,bytes:data.length,gzip:gzipSync(data).length});
+      if(makeZip) zipEntries.push({name:rel,data});
+    }
+  }
+}
 await inspect('dist');
 await mkdir('artifacts',{recursive:true});
+if(makeZip){
+  const localParts=[],centralParts=[];let offset=0;
+  for(const entry of zipEntries){
+    const nameBuf=Buffer.from(entry.name,'utf8'),compressed=deflateRawSync(entry.data),crc=crc32(entry.data);
+    const local=Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50,0);local.writeUInt16LE(20,4);local.writeUInt16LE(0x0800,6);local.writeUInt16LE(8,8);
+    local.writeUInt32LE(crc,14);local.writeUInt32LE(compressed.length,18);local.writeUInt32LE(entry.data.length,22);local.writeUInt16LE(nameBuf.length,26);
+    localParts.push(local,nameBuf,compressed);
+    const central=Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50,0);central.writeUInt16LE(20,4);central.writeUInt16LE(20,6);central.writeUInt16LE(0x0800,8);central.writeUInt16LE(8,10);
+    central.writeUInt32LE(crc,16);central.writeUInt32LE(compressed.length,20);central.writeUInt32LE(entry.data.length,24);central.writeUInt16LE(nameBuf.length,28);central.writeUInt32LE(offset,42);
+    centralParts.push(central,nameBuf);
+    offset+=local.length+nameBuf.length+compressed.length;
+  }
+  const centralSize=centralParts.reduce((n,b)=>n+b.length,0);
+  const eocd=Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50,0);eocd.writeUInt16LE(zipEntries.length,8);eocd.writeUInt16LE(zipEntries.length,10);eocd.writeUInt32LE(centralSize,12);eocd.writeUInt32LE(offset,16);
+  const zipPath=`artifacts/si-translate-${edition}-v${rawManifest.version}.zip`;
+  await writeFile(zipPath,Buffer.concat([...localParts,...centralParts,eocd]));
+  console.log(`Packaged ${zipPath} (${zipEntries.length} files).`);
+}
 await writeFile('artifacts/build-sizes.json',JSON.stringify({mode:buildMode,edition,files:rows},null,2));
 console.log(`Build complete (${edition}, ${buildMode}). Load the dist folder in Chrome.`);

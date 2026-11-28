@@ -25,9 +25,13 @@
       <a href="#speech" class="nav-link">实时语音</a>
       <a href="#reading" class="nav-link">阅读偏好</a>
       <a href="#selection" class="nav-link">划词与网站</a>
-      <a href="#data" class="nav-link">用量与数据</a>
+      <a href="#data" class="nav-link">用量与备份</a>
+      <a href="#pro" class="nav-link">思译 Pro</a>
     </nav>
-    <p class="version" id="app-version">VERSION 0.7.0</p>
+    <div class="aside-foot">
+      <button type="button" id="open-welcome" class="text-button compact">打开新手引导</button>
+      <p class="version" id="app-version">VERSION 0.7.0</p>
+    </div>
   </aside>
   <main>
     <header class="page-heading"><h1>设置</h1></header>
@@ -137,8 +141,16 @@
             <small id="speech-address-help">选择模型与地域后自动生成，也可粘贴完整地址。</small>
           </label>
           <label class="wide">术语（可选）
+            <div class="glossary-bar">
+              <select id="glossary-list" aria-label="场景术语包"></select>
+              <input id="glossary-name" maxlength="60" placeholder="术语包名称（如：某主播 / 课程）">
+              <button type="button" id="glossary-new" class="secondary">新建</button>
+              <button type="button" id="glossary-save" class="secondary">保存包</button>
+              <button type="button" id="glossary-delete" class="text-button danger" disabled>删除</button>
+            </div>
             <textarea id="speech-context" rows="3" maxlength="2000" placeholder="日语人名、节目名"></textarea>
             <small id="speech-context-help">原版最多 2000 字；3.1 Streaming 最多 400 字。直播翻译会附上精简后的同一段。</small>
+            <span id="glossary-feedback" class="field-status" role="status"></span>
           </label>
         </div>
         <details class="fold" id="speech-advanced">
@@ -206,7 +218,7 @@
     </section>
 
     <section class="card" id="data">
-      <div class="section-heading"><h2>用量与数据</h2></div>
+      <div class="section-heading"><h2>用量与备份</h2></div>
       <div class="stats">
         <div><span id="usage-requests">0</span><small>成功请求</small></div>
         <div><span id="usage-tokens">0</span><small>API 报告的 Token</small></div>
@@ -217,8 +229,44 @@
         <button type="button" class="secondary" id="clear-cache">清除译文缓存</button>
         <button type="button" class="text-button" id="clear-usage">重置统计</button>
       </div>
+      <div class="backup-box">
+        <div class="section-heading-row">
+          <strong class="sub-title">配置备份与迁移</strong>
+          <small>支持不含密钥导出或 AES-GCM 口令加密导出</small>
+        </div>
+        <div class="backup-row">
+          <input id="backup-passphrase" type="password" autocomplete="off" placeholder="加密/解密口令（加密导出至少 6 位，脱敏导出留空）">
+          <button type="button" class="secondary" id="export-redacted">脱敏导出</button>
+          <button type="button" class="secondary" id="export-encrypted">加密导出</button>
+          <button type="button" class="secondary" id="import-backup">导入备份</button>
+          <input id="backup-file" type="file" accept=".json,.sitranslate" hidden>
+        </div>
+      </div>
       <p id="data-feedback" class="field-status" role="status"></p>
       <p class="privacy-note">API Key 只保存在此设备。翻译文字会发到你配置的服务商；用量不含对方可能计费的失败请求。</p>
+    </section>
+
+    <section class="card" id="pro">
+      <div class="section-heading section-heading-row">
+        <h2>思译 Pro</h2>
+        <span id="pro-badge" class="fold-badge">免费版</span>
+      </div>
+      <p id="pro-status-text" class="field-status">当前为开源免费版（网页翻译、划词、字幕与实时语音 BYOK 核心永久免费）。</p>
+      <div class="pro-features">
+        <div class="pro-pill">SRT / VTT / Markdown 双语字幕导出</div>
+        <div class="pro-pill">一键 AI 直播 / 课程章节纪要</div>
+        <div class="pro-pill">多套主播 / 学科场景术语包切换</div>
+        <div class="pro-pill">生词本一键导出 Anki / CSV</div>
+      </div>
+      <label class="wide">离线激活凭证（Ed25519 签名 · 本地验证零网络请求）
+        <textarea id="license-token" rows="2" placeholder="粘贴以 SI1. 开头的思译 Pro 离线激活凭证"></textarea>
+      </label>
+      <div class="row">
+        <button type="button" class="primary" id="license-activate">离线激活 Pro</button>
+        <button type="button" class="secondary" id="open-sidepanel-opt">打开双语工作台</button>
+        <button type="button" class="text-button danger" id="license-deactivate" hidden>解除激活</button>
+      </div>
+      <p id="pro-feedback" class="field-status" role="status"></p>
     </section>
 
     <div class="save-bar">

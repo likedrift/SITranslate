@@ -24,7 +24,7 @@ async function refreshSelection(){
     error(err instanceof Error?err.message:'无法读取划词状态。');
   }
 }
-function error(text:string){el('error').textContent=text;el('error').hidden=!text;el('setup-action').hidden=!/API Key/.test(text);}
+function error(text:string){el('error').textContent=text;el('error').hidden=!text;const needKey=/API Key/.test(text);el('setup-row').hidden=!needKey;el('setup-action').hidden=!needKey;}
 function openFold(id:string){const node=el(id) as HTMLDetailsElement;if(!node.open)node.open=true;}
 function paintStreamWarning(){
   const profile=settings?.profiles.find(p=>p.id===value('profile'));
@@ -75,7 +75,9 @@ for(const [id,action] of [['video-start','start'],['video-stop','stop'],['video-
 el('video-bilingual').addEventListener('change',()=>void videoAction('display'));
 async function action(action:string){busy=true;error('');el<HTMLButtonElement>('translate').disabled=true;try{await preferences();await rpc('tab:action',{action});await refresh();}catch(err){error(err instanceof Error?err.message:'操作失败。');}finally{busy=false;el<HTMLButtonElement>('translate').disabled=false;}}
 el('settings').addEventListener('click',()=>chrome.runtime.openOptionsPage());
+el('open-sidepanel').addEventListener('click',()=>void rpc('sidepanel:open').then(()=>window.close()).catch(err=>error(err instanceof Error?err.message:'无法打开侧边栏。')));
 el('setup-action').addEventListener('click',()=>chrome.runtime.openOptionsPage());
+el('open-welcome').addEventListener('click',()=>void rpc('onboarding:open').catch(()=>{}));
 el('shortcut-key').addEventListener('click',()=>void chrome.tabs.create({url:'chrome://extensions/shortcuts'}));
 for(const [id,act]of [['translate','start'],['stop','stop'],['restore','restore'],['retry','retry']])el(id).addEventListener('click',()=>void action(act));
 document.querySelectorAll('input[name="display"]').forEach(input=>input.addEventListener('change',async()=>{try{await preferences();await rpc('tab:action',{action:'display'});}catch(err){error(err instanceof Error?err.message:'无法切换显示。');}}));

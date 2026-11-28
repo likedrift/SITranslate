@@ -1,14 +1,20 @@
-import {DEFAULT_SETTINGS, configFor, isPageStatus, isVideoStatus, migrateDefaultProfile, pageStatusOrIdle, videoStatusOrEmpty, type Settings, type TranslationInput, type TranslationResult,type TranslationObserver} from './core/types';
+import {DEFAULT_SETTINGS, LANGUAGES, configFor, isPageStatus, isVideoStatus, migrateDefaultProfile, pageStatusOrIdle, videoStatusOrEmpty, type Settings, type TranslationInput, type TranslationResult,type TranslationObserver} from './core/types';
 import {endpointFor,validateSettings,validateInput} from './core/validation';
 import {Scheduler} from './core/scheduler';
-import {adapterFor,retryDelayMs} from './core/provider';
+import {adapterFor,generateNotes,retryDelayMs} from './core/provider';
 import {TranslationCache,cacheKey} from './core/cache';
 import {SharedWork,pruneTabState} from './core/shared';
 import {createSpeechController} from './speech-background';
-import {isYouTubePage,type PlayerState} from './core/player';
+import {isSupportedPlayerPage,type PlayerState} from './core/player';
 import {DEFAULT_CAPTION,captionGeometryPatch,migrateCaption,normalizeCaption,validateCaption,type CaptionLayout} from './core/caption-layout';
 import {streamSegment} from './core/stream-text';
 import {isLiveSubtitle,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
+import {DEFAULT_SPEECH,normalizeSpeech,type SpeechSettings} from './core/speech';
+import {FREE_LICENSE_STATUS,hasProFeature,verifyLicenseToken,type LicenseStatus} from './core/license';
+import {activeGlossary,deleteGlossary,normalizeGlossaries,upsertGlossary,type GlossaryStore} from './core/glossary';
+import {addVocabItem,normalizeVocab,removeVocabItem,type VocabItem} from './core/vocab';
+import {exportBackup,importBackup} from './core/backup';
+import {buildSummaryChunks,buildSummaryPrompt,createSession,recordTranscriptEntry,upsertTranscriptSession,type TranscriptSession,type TranscriptSourceType} from './core/transcript';
 
 const scheduler=new Scheduler(2),cache=new TranslationCache();
 const sharedRequests=new SharedWork<TranslationResult>();
@@ -20,8 +26,43 @@ let jobHistory:Record<string,{state:string;time:number}>={};
 let cacheEpoch=0;
 let storageWrites=Promise.resolve();
 let cachePersistTimer:ReturnType<typeof setTimeout>|undefined;
+let transcriptPersistTimer:ReturnType<typeof setTimeout>|undefined;
+let transcriptSessions:TranscriptSession[]=[];
+const activeTabTranscript=new Map<number,string>();
+let cachedLicense:LicenseStatus={...FREE_LICENSE_STATUS};
 const videoTabs=new Set<number>();
 const write=(values:Record<string,unknown>)=> {storageWrites=storageWrites.catch(()=>{}).then(()=>chrome.storage.session.set(values));return storageWrites;};
+function persistTranscriptSoon(){
+  if(transcriptPersistTimer!==undefined)return;
+  transcriptPersistTimer=setTimeout(()=>{transcriptPersistTimer=undefined;void chrome.storage.local.set({transcriptSessions}).catch(()=>{});},1200);
+}
+async function flushTranscriptNow(){
+  if(transcriptPersistTimer!==undefined){clearTimeout(transcriptPersistTimer);transcriptPersistTimer=undefined;}
+  await chrome.storage.local.set({transcriptSessions}).catch(()=>{});
+}
+function notifyTranscriptUpdated(){
+  void chrome.runtime.sendMessage({type:'transcript:updated'}).catch(()=>{});
+}
+async function refreshLicenseStatus():Promise<LicenseStatus>{
+  const stored=(await chrome.storage.local.get('licenseToken')).licenseToken;
+  cachedLicense=await verifyLicenseToken(typeof stored==='string'?stored:'');
+  return cachedLicense;
+}
+function appendTranscript(input:{tabId?:number;sessionId?:string;title?:string;url?:string;sourceType:TranscriptSourceType;entryId?:string;startMs:number;endMs?:number;source:string;translation:string}){
+  const keyId=input.sessionId||(input.tabId!==undefined?activeTabTranscript.get(input.tabId):undefined);
+  let session=keyId?transcriptSessions.find(s=>s.id===keyId):undefined;
+  if(!session||(input.url&&session.url&&session.url.split('#')[0]!==input.url.split('#')[0])){
+    session=createSession({id:input.sessionId,title:input.title,url:input.url,sourceType:input.sourceType});
+    if(input.tabId!==undefined)activeTabTranscript.set(input.tabId,session.id);
+  }else{
+    if(input.title&&(!session.title||session.title==='未命名视频'))session.title=input.title.slice(0,160);
+    if(input.url&&!session.url)session.url=input.url.slice(0,512);
+  }
+  recordTranscriptEntry(session,{id:input.entryId,startMs:input.startMs,endMs:input.endMs,source:input.source,translation:input.translation});
+  transcriptSessions=upsertTranscriptSession(transcriptSessions,session);
+  persistTranscriptSoon();
+  notifyTranscriptUpdated();
+}
 function persistCacheSoon(){
   if(cachePersistTimer!==undefined)return;
   cachePersistTimer=setTimeout(()=>{cachePersistTimer=undefined;void write({translationCache:cache.snapshot()});},600);
@@ -51,12 +92,15 @@ const initialized=(async()=>{
   const storedCaption=(await chrome.storage.local.get('captionLayout')).captionLayout;
   const migratedCaption=migrateCaption(storedCaption);
   if(migratedCaption)await chrome.storage.local.set({captionLayout:migratedCaption});
+  const storedTranscripts=(await chrome.storage.local.get('transcriptSessions')).transcriptSessions;
+  if(Array.isArray(storedTranscripts))transcriptSessions=storedTranscripts.slice(0,10);
+  await refreshLicenseStatus();
 })();
 const trusted=(sender:chrome.runtime.MessageSender)=> sender.id===chrome.runtime.id && !!sender.url?.startsWith(chrome.runtime.getURL(''));
 let captionWrites=Promise.resolve<unknown>(undefined);
 async function captionLayout():Promise<CaptionLayout>{return normalizeCaption((await chrome.storage.local.get('captionLayout')).captionLayout);}
 function saveCaption(patch:Partial<CaptionLayout>,reset=false){const next=captionWrites.catch(()=>{}).then(async()=>{const s=reset?structuredClone(DEFAULT_CAPTION):{...await captionLayout(),...patch};validateCaption(s);await chrome.storage.local.set({captionLayout:s});const targets=videoTabs.size?[...videoTabs]:(await chrome.tabs.query({active:true})).filter(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??'')).map(t=>t.id!);await Promise.all(targets.map(id=>chrome.tabs.sendMessage(id,{type:'video:layout',layout:s},{frameId:0}).catch(()=>{})));return s;});captionWrites=next;return next;}
-const speech=createSpeechController({ready:initialized,config:safeConfig,onTabAttach:id=>{videoTabs.add(id);},translate:async(input,tabId,observer)=>{const tab=await chrome.tabs.get(tabId);return translate(input,{id:chrome.runtime.id,tab,frameId:0,url:tab.url},observer);},cancel:taskId=>{for(const job of jobs.values())if(job.taskId===taskId)job.controller.abort();}});
+const speech=createSpeechController({ready:initialized,config:safeConfig,onTabAttach:id=>{videoTabs.add(id);},onTranscript:entry=>{void chrome.tabs.get(entry.tabId).then(tab=>appendTranscript({tabId:entry.tabId,sessionId:`speech-${entry.sessionId}`,title:tab.title,url:entry.url??tab.url,sourceType:'speech',entryId:entry.id,startMs:entry.startMs,endMs:entry.endMs,source:entry.source,translation:entry.translation}),()=>appendTranscript({tabId:entry.tabId,sessionId:`speech-${entry.sessionId}`,url:entry.url,sourceType:'speech',entryId:entry.id,startMs:entry.startMs,endMs:entry.endMs,source:entry.source,translation:entry.translation}));},translate:async(input,tabId,observer)=>{const tab=await chrome.tabs.get(tabId);return translate(input,{id:chrome.runtime.id,tab,frameId:0,url:tab.url},observer);},cancel:taskId=>{for(const job of jobs.values())if(job.taskId===taskId)job.controller.abort();}});
 const pageSender=(sender:chrome.runtime.MessageSender)=> sender.id===chrome.runtime.id && sender.tab?.id!==undefined && /^https?:\/\//.test(sender.url??'');
 function errorText(error:unknown){return error instanceof Error?error.message:'操作失败，请重试。';}
 async function recordJob(key:string,state:string) {
@@ -202,12 +246,13 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
   await initialized;if(!message||typeof message.type!=='string')throw new Error('无效消息。');
   if(message.type.startsWith('speech:'))return speech.route(message,sender);
   if(message.type.startsWith('player:')){
-    if(!pageSender(sender)||sender.frameId!==0||!isYouTubePage(sender.url??''))throw new Error('播放器操作只允许来自当前 YouTube 页面。');
+    if(!pageSender(sender)||sender.frameId!==0||!isSupportedPlayerPage(sender.url??''))throw new Error('播放器操作只允许来自受支持的视频页面。');
     const tabId=sender.tab!.id!;
     if(message.type==='player:status')return playerStatus(tabId);
     if(message.type==='player:changed'){void chrome.tabs.sendMessage(tabId,{type:'player:refresh'},{frameId:0}).catch(()=>{});return;}
     if(message.type==='player:settings')return chrome.runtime.openOptionsPage();
     if(message.type==='player:shortcuts'){await chrome.tabs.create({url:'chrome://extensions/shortcuts'});return;}
+    if(message.type==='player:sidepanel'){if(chrome.sidePanel?.open)await chrome.sidePanel.open({tabId});else await chrome.tabs.create({url:chrome.runtime.getURL('sidepanel.html')});return true;}
     if(message.type==='player:bilingual'){await saveCaption({showOriginal:message.showOriginal!==false});return playerStatus(tabId);}
     if(message.type==='player:caption'){
       const patch:Partial<CaptionLayout>={};
@@ -246,6 +291,19 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
   }
   if(message.type==='selection:state'&&(ui||pageSender(sender)))return selectionState(ui?String(message.url??''):sender.url!);
   if(message.type==='selection:settings'&&pageSender(sender))return chrome.runtime.openOptionsPage();
+  if(message.type==='transcript:record'&&pageSender(sender)&&sender.frameId===0){
+    const sourceType:TranscriptSourceType=message.sourceType==='youtube'?'youtube':'track';
+    appendTranscript({tabId:sender.tab!.id!,title:sender.tab?.title??String(message.title??''),url:sender.url,sourceType,entryId:typeof message.entryId==='string'?message.entryId:undefined,startMs:Number(message.startMs)||0,endMs:Number.isFinite(message.endMs)?Number(message.endMs):undefined,source:String(message.source??''),translation:String(message.translation??'')});
+    return true;
+  }
+  if(message.type==='vocab:add'&&(ui||pageSender(sender))){
+    const raw=(await chrome.storage.local.get('vocabItems')).vocabItems;
+    const list=normalizeVocab(raw);
+    const {items,added,updated}=addVocabItem(list,{term:String(message.term??''),translation:String(message.translation??''),context:String(message.context??''),sourceUrl:String(message.sourceUrl??sender.url??''),sourceTitle:String(message.sourceTitle??sender.tab?.title??''),timestampMs:Number.isFinite(message.timestampMs)?Number(message.timestampMs):undefined});
+    await chrome.storage.local.set({vocabItems:items});
+    void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
+    return {added,updated,total:items.length};
+  }
   if(message.type==='translate')return translate(message.input,sender);
   if(message.type==='page:config'&&pageSender(sender))return safeConfig();
   if(message.type==='page:status'&&pageSender(sender)){
@@ -295,6 +353,148 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     case 'usage:get':return {usage:(await chrome.storage.local.get('usage')).usage??{input:0,output:0,estimatedCost:0,requests:0},cache:cache.size()};
     case 'cache:clear':cacheEpoch++;cache.clear();await flushCacheClear();return true;
     case 'usage:clear':await usageWrites;await chrome.storage.local.remove('usage');return true;
+    case 'onboarding:open':{await chrome.tabs.create({url:chrome.runtime.getURL('welcome.html')});return true;}
+    case 'sidepanel:open':{
+      const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+      if(tab?.id!==undefined&&chrome.sidePanel?.open)await chrome.sidePanel.open({tabId:tab.id});
+      else await chrome.tabs.create({url:chrome.runtime.getURL('sidepanel.html')});
+      return true;
+    }
+    case 'license:status':return refreshLicenseStatus();
+    case 'license:activate':{
+      const token=String(message.token??'').trim();
+      const verified=await verifyLicenseToken(token);
+      if(!verified.active)throw new Error(verified.message);
+      await chrome.storage.local.set({licenseToken:token,licenseActivatedAt:Date.now()});
+      cachedLicense=verified;
+      return verified;
+    }
+    case 'license:deactivate':{
+      await chrome.storage.local.remove(['licenseToken','licenseActivatedAt']);
+      cachedLicense={...FREE_LICENSE_STATUS};
+      return cachedLicense;
+    }
+    case 'transcript:list':return {sessions:transcriptSessions,license:cachedLicense};
+    case 'transcript:delete':{
+      const id=String(message.id??'');
+      transcriptSessions=transcriptSessions.filter(s=>s.id!==id);
+      await flushTranscriptNow();notifyTranscriptUpdated();
+      return transcriptSessions;
+    }
+    case 'transcript:clear':{
+      transcriptSessions=[];activeTabTranscript.clear();
+      await flushTranscriptNow();notifyTranscriptUpdated();
+      return true;
+    }
+    case 'transcript:seek':{
+      const timeSec=Math.max(0,Number(message.timeMs||0)/1000);
+      const url=String(message.url??'').split('#')[0];
+      const tabs=await chrome.tabs.query({currentWindow:true});
+      const match=(url?tabs.find(t=>t.id!==undefined&&t.url?.split('#')[0]===url):undefined)??tabs.find(t=>t.active&&t.id!==undefined);
+      if(!match?.id)throw new Error('未找到对应的视频标签页。');
+      await chrome.tabs.sendMessage(match.id,{type:'video:seek',timeSec},{frameId:0});
+      return true;
+    }
+    case 'transcript:summarize':{
+      const lic=await refreshLicenseStatus();
+      if(!hasProFeature(lic,'ai_summary'))throw new Error('AI 智能纪要为思译 Pro 专属功能，请先在设置中激活 Pro。');
+      const session=transcriptSessions.find(s=>s.id===String(message.sessionId??''));
+      if(!session||!session.entries.length)throw new Error('当前会话暂无字幕记录，无法生成纪要。');
+      const profile=settings.profiles.find(p=>p.id===settings.activeProfileId);
+      if(!profile?.apiKey)throw new Error('请先在设置中配置文字模型 API Key。');
+      if(!await chrome.permissions.contains({origins:[endpointFor(profile.baseUrl).permission]}))throw new Error('API 服务尚未获得访问授权，请先在设置中保存配置。');
+      const chunks=buildSummaryChunks(session);
+      const targetName=LANGUAGES.find(([id])=>id===settings.target)?.[1]??settings.target;
+      const parts:string[]=[];
+      for(let i=0;i<chunks.length;i++){
+        const prompt=buildSummaryPrompt(session,targetName,chunks[i],{index:i+1,total:chunks.length});
+        const res=await generateNotes(profile,prompt,new AbortController().signal);
+        parts.push(res.content);
+        await updateUsage(res.usage);
+      }
+      return {markdown:parts.join('\n\n---\n\n')};
+    }
+    case 'vocab:list':return {items:normalizeVocab((await chrome.storage.local.get('vocabItems')).vocabItems),license:cachedLicense};
+    case 'vocab:remove':{
+      const list=removeVocabItem(normalizeVocab((await chrome.storage.local.get('vocabItems')).vocabItems),String(message.id??''));
+      await chrome.storage.local.set({vocabItems:list});
+      void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
+      return list;
+    }
+    case 'vocab:clear':{
+      await chrome.storage.local.set({vocabItems:[]});
+      void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
+      return true;
+    }
+    case 'glossary:get':{
+      const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
+      const fallback=String((data.speechSettings as SpeechSettings|undefined)?.context??'');
+      return {store:normalizeGlossaries(data.glossaryStore,fallback),license:cachedLicense};
+    }
+    case 'glossary:save':{
+      const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
+      const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
+      const current=normalizeGlossaries(data.glossaryStore,speechSaved.context);
+      const creatingNew=!message.id||!current.profiles.some(p=>p.id===message.id);
+      if(creatingNew&&current.profiles.length>=1){
+        const lic=await refreshLicenseStatus();
+        if(!hasProFeature(lic,'glossary_profiles'))throw new Error('多套场景术语包为思译 Pro 功能，免费版可直接使用默认术语包。');
+      }
+      const next=upsertGlossary(current,{id:typeof message.id==='string'?message.id:undefined,name:String(message.name??''),terms:String(message.terms??'')});
+      const active=activeGlossary(next);
+      await chrome.storage.local.set({glossaryStore:next,speechSettings:{...speechSaved,context:active.terms}});
+      await speech.refreshGlossary();
+      return next;
+    }
+    case 'glossary:select':{
+      const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
+      const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
+      const current=normalizeGlossaries(data.glossaryStore,speechSaved.context);
+      const targetId=String(message.id??'');
+      if(!current.profiles.some(p=>p.id===targetId))throw new Error('未找到指定术语包。');
+      const next:GlossaryStore={...current,activeId:targetId};
+      const active=activeGlossary(next);
+      await chrome.storage.local.set({glossaryStore:next,speechSettings:{...speechSaved,context:active.terms}});
+      await speech.refreshGlossary();
+      return next;
+    }
+    case 'glossary:delete':{
+      const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
+      const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
+      const current=normalizeGlossaries(data.glossaryStore,speechSaved.context);
+      const next=deleteGlossary(current,String(message.id??''));
+      const active=activeGlossary(next);
+      await chrome.storage.local.set({glossaryStore:next,speechSettings:{...speechSaved,context:active.terms}});
+      await speech.refreshGlossary();
+      return next;
+    }
+    case 'backup:export':{
+      const data=await chrome.storage.local.get(['speechSettings','glossaryStore','vocabItems']);
+      const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
+      const mode=message.mode==='encrypted'?'encrypted':'redacted';
+      const json=await exportBackup({
+        settings:structuredClone(settings),
+        speechSettings:speechSaved,
+        captionLayout:await captionLayout(),
+        glossaries:normalizeGlossaries(data.glossaryStore,speechSaved.context),
+        vocab:normalizeVocab(data.vocabItems)
+      },{mode,passphrase:typeof message.passphrase==='string'?message.passphrase:undefined});
+      return {json,mode};
+    }
+    case 'backup:import':{
+      const res=await importBackup(String(message.rawJson??''),typeof message.passphrase==='string'?message.passphrase:undefined);
+      settings=structuredClone(res.bundle.settings);
+      await chrome.storage.local.set({
+        settings,
+        speechSettings:res.bundle.speechSettings,
+        captionLayout:res.bundle.captionLayout,
+        ...(res.bundle.glossaries?{glossaryStore:res.bundle.glossaries}:{}),
+        ...(res.bundle.vocab?{vocabItems:res.bundle.vocab}:{})
+      });
+      cacheEpoch++;cache.clear();await flushCacheClear();
+      await speech.refreshGlossary();
+      return {mode:res.mode,profiles:settings.profiles.length,vocabCount:res.bundle.vocab?.length??0};
+    }
     default:throw new Error('不支持的操作。');
   }
 }
@@ -302,15 +502,17 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   if(message?.target==='speech-offscreen')return;
   route(message,sender).then(data=>sendResponse({ok:true,data}),error=>sendResponse({ok:false,error:errorText(error)}));return true;
 });
-chrome.runtime.onInstalled.addListener(async()=>{
+chrome.runtime.onInstalled.addListener(async details=>{
   await initialized;await chrome.contextMenus.removeAll();
   chrome.contextMenus.create({id:'translate-selection',title:'用思译翻译选中文字',contexts:['selection'],documentUrlPatterns:['http://*/*','https://*/*']});
   await registerSelection();
+  if(details.reason==='install')await chrome.storage.local.set({onboardingPending:true});
 });
 chrome.runtime.onStartup.addListener(()=>{initialized.then(registerSelection).catch(()=>{});});
 chrome.permissions.onRemoved.addListener(()=>registerSelection().catch(()=>{}));
 chrome.permissions.onAdded.addListener(()=>registerSelection().catch(()=>{}));
 chrome.tabs.onRemoved.addListener(tabId=>{
+  activeTabTranscript.delete(tabId);
   void initialized.then(async()=>{
     const {budgetsChanged}=pruneTabState(tabId,{videoTabs,taskBudget,cancelledTasks,jobs});
     storageWrites=storageWrites.catch(()=>{}).then(async()=>{
@@ -343,15 +545,9 @@ chrome.commands.onCommand.addListener((command,tab)=>{
   };
   void run().catch(async(error)=>{const target=tab?.id===undefined?(await chrome.tabs.query({active:true,currentWindow:true}))[0]:tab;if(target?.id){await chrome.action.setBadgeText({tabId:target.id,text:'!'});await chrome.action.setTitle({tabId:target.id,title:errorText(error)});void chrome.tabs.sendMessage(target.id,{type:'player:refresh'},{frameId:0}).catch(()=>{});}});
 });
-chrome.tabs.onRemoved.addListener(tabId=>{
-  videoTabs.delete(tabId);
-  for(const job of jobs.values())if(job.tabId===tabId)job.controller.abort();
-  for(const key of taskBudget.keys())if(key.startsWith(`${tabId}:`))taskBudget.delete(key);
-  initialized.then(()=>write({taskBudgets:Object.fromEntries(taskBudget)})).catch(()=>{});
-  chrome.storage.session.remove(`page:${tabId}`).catch(()=>{});
-});
 chrome.tabs.onUpdated.addListener((tabId,change)=>{
   if(change.status!=='loading')return;
+  activeTabTranscript.delete(tabId);
   for(const job of jobs.values())if(job.tabId===tabId)job.controller.abort();
   for(const key of taskBudget.keys())if(key.startsWith(`${tabId}:`))taskBudget.delete(key);
   initialized.then(()=>write({taskBudgets:Object.fromEntries(taskBudget)})).catch(()=>{});

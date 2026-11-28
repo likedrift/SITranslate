@@ -10,7 +10,7 @@ const SKIP_AFTER_MS=12000,EXPIRE_AFTER_MS=15000,TRANSLATION_TIMEOUT_MS=12000;
 const LATEST_LIMIT=128,SOURCE_META_LIMIT=32,FINAL_ITEM_LIMIT=64;
 /** Health, finals and paint share one full snapshot. Lifecycle and failures flush immediately. */
 export const SPEECH_PERSIST_INTERVAL_MS=15_000;
-export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number)=>void}){
+export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number)=>void;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void}){
   let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],busy=false,epoch=0,context='',shownOrder=-1;
   const utterances=new Utterances(),latest=new Map<string,string>(),translatedPieces=new Map<string,string>(),finalItems=new Set<string>();
   const diagnostics=new SpeechDiagnostics(),sourceMeta=new Map<string,{firstAt:number;receivedAt:number;sourceEndAt?:number}>();
@@ -115,6 +115,9 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       state.lastTranslation=result.segments[0].text;state.completed++;state.message='正在识别并翻译标签页声音。';
       const done=Date.now();note({outcome:'completed',translationMs:done-networkAt,cache:result.cached,...(!firstTextAt?{firstTextMs:done-networkAt}:{})});diagnostics.update(traceId,{targetChars:state.lastTranslation.length});
       state.timing={queueMs,translationMs:done-networkAt,textToCaptionMs:done-item.at};
+      const startMs=state.sourceTime?.beginMs??Math.max(0,state.seconds*1000-2000);
+      const endMs=state.sourceTime?.endMs;
+      deps.onTranscript?.({sessionId,tabId,url:state.pageUrl,id:item.id,startMs,endMs,source:item.text,translation:state.lastTranslation});
       await caption({source:item.text,translation:state.lastTranslation,pieceId:item.id,version:inflight?.version??requestId,traceId,sourceEndAt:item.sourceEndAt});await persist();
     }catch(error){
       clearTimeout(timeout);
@@ -223,5 +226,5 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(!running())await start(false,tabId);
     });
   }
-  return {route,footprint,statusForTab,controlTab};
+  return {route,footprint,statusForTab,controlTab,refreshGlossary};
 }

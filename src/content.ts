@@ -401,6 +401,13 @@ function boot(){
           }).catch(()=>{const hint=card.querySelector('.hint');if(hint)hint.textContent='浏览器未允许复制，请选中译文手动复制。';});
         });
         actions.append(copyBtn);
+        const saveBtn=button('☆ 收藏',()=>{
+          saveBtn.disabled=true;
+          void message({type:'vocab:add',term:selectionText,translation:text,context:selectionContext,sourceUrl:location.href,sourceTitle:document.title})
+            .then(()=>{saveBtn.textContent='★ 已收藏';saveBtn.classList.add('copied');const hint=card.querySelector('.hint');if(hint)hint.textContent='已加入思译生词本';})
+            .catch(()=>{saveBtn.disabled=false;const hint=card.querySelector('.hint');if(hint)hint.textContent='收藏失败，请重试。';});
+        });
+        actions.append(saveBtn);
       }
       actions.append(button('重试',()=>void translateSelection()));
       if(error)actions.append(button('打开设置',event=>{if(event.isTrusted)void message({type:'selection:settings'}).catch(()=>{});}));

@@ -128,3 +128,69 @@ async function boundedJson(response:Response,signal:AbortSignal):Promise<any>{
 }
 const adapters:Record<Profile['type'],ProviderAdapter>={deepseek:new CompatibleAdapter(),compatible:new CompatibleAdapter()};
 export const adapterFor=(profile:Profile)=>adapters[profile.type];
+
+/** Generates structured Markdown study/livestream notes using the user's configured LLM profile. */
+export async function generateNotes(
+  profile: Profile,
+  prompt: { system: string; user: string },
+  signal: AbortSignal,
+  onText?: (text: string) => void
+): Promise<{ content: string; usage: TranslationResult['usage'] }> {
+  const body: Record<string, unknown> = {
+    model: profile.model,
+    stream: profile.stream,
+    max_tokens: 2048,
+    messages: [
+      { role: 'system', content: prompt.system },
+      { role: 'user', content: prompt.user }
+    ]
+  };
+  if (profile.disableThinking) {
+    if (profile.type === 'deepseek') body.thinking = { type: 'disabled' };
+    else body.enable_thinking = false;
+  }
+  const timeout = AbortSignal.timeout(90000);
+  const combined = AbortSignal.any([signal, timeout]);
+  let response: Response;
+  try {
+    response = await fetch(endpointFor(profile.baseUrl).url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${profile.apiKey}` },
+      body: JSON.stringify(body),
+      signal: combined,
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer'
+    });
+  } catch {
+    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+    if (timeout.aborted) throw new ProviderError('模型响应超时，请稍后重试。');
+    throw new ProviderError('无法连接模型服务，请检查地址、权限或网络。');
+  }
+  if (!response.ok) {
+    const snippet = await errorSnippet(response);
+    if (isRateLimitPayload(response.status, snippet)) throw new RateLimitError();
+    if (response.status === 401) throw new ProviderError('API Key 无效，请在设置中更新。');
+    throw new ProviderError(`模型服务暂不可用（${response.status}）。`, response.status >= 500);
+  }
+  let content = '', usage: Record<string, number> = {};
+  if (profile.stream) {
+    ({ content, usage } = await readSSE(response, combined, onText));
+  } else {
+    const raw = await boundedJson(response, combined);
+    content = raw.choices?.[0]?.message?.content ?? '';
+    usage = raw.usage ?? {};
+  }
+  if (!content.trim()) throw new ProviderError('模型未返回有效纪要内容。');
+  const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
+  const inputTokens = num(usage.prompt_tokens), outputTokens = num(usage.completion_tokens);
+  return {
+    content: content.trim(),
+    usage: {
+      input: inputTokens,
+      output: outputTokens,
+      estimatedCost: (inputTokens * profile.inputPrice + outputTokens * profile.outputPrice) / 1_000_000,
+      requests: 1
+    }
+  };
+}

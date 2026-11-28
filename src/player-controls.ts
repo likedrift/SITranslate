@@ -113,6 +113,12 @@ function boot(){
           <button id="font-inc" class="step-btn" type="button" aria-label="增大字号">+</button>
         </span>
       </div>
+      <button id="open-sidepanel" class="menu-row" type="button" title="打开双语字幕时间轴与导出侧边栏">
+        <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></span>
+        <span class="row-label">双语时间轴</span>
+        <span class="row-value">侧边栏</span>
+        <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
     </div>
     <p id="feedback" role="status" aria-live="polite"></p>
     <div class="links"><button id="shortcuts" type="button" hidden>设置快捷键</button></div>
@@ -203,19 +209,26 @@ function boot(){
     patchCaption({fontSize:Math.min(40,(state.fontSize??22)+2)},'无法调整字号。');
   });
   for(const id of ['settings','shortcuts'])get(id).addEventListener('click',event=>{if(event.isTrusted)void rpc({type:`player:${id}`}).catch(error=>{notice=String(error.message);render();});});
+  get('open-sidepanel').addEventListener('click',event=>{if(event.isTrusted)void rpc({type:'player:sidepanel'}).then(()=>open(false)).catch(error=>{notice=String(error.message);render();});});
   for(const name of ['click','pointerdown','keyup'])root.addEventListener(name,event=>event.stopPropagation());
   root.addEventListener('keydown',event=>{event.stopPropagation();if((event as KeyboardEvent).key==='Escape'){event.preventDefault();open(false);toggle.focus();}});
   document.addEventListener('pointerdown',event=>{if(opened&&!event.composedPath().includes(host))open(false);},{capture:true});
   document.addEventListener('keydown',event=>{if(opened&&event.key==='Escape'){event.preventDefault();event.stopPropagation();open(false);toggle.focus();}},{capture:true});
   panel.addEventListener('toggle',()=>{if(opened&&!panel.matches(':popover-open'))open(false);});
   window.addEventListener('resize',positionPanel);document.addEventListener('scroll',positionPanel,{capture:true,passive:true});
+  const BAR_SELECTOR='#movie_player .ytp-right-controls, .html5-video-player .ytp-right-controls, .bpx-player-control-bottom-right, .player-controls__right-control-group';
   function mount(){
-    frame=0;const bar=document.querySelector('#movie_player .ytp-right-controls, .html5-video-player .ytp-right-controls');
-    if(bar&&host.parentElement!==bar){bar.prepend(host);void refresh();}
+    frame=0;const bar=document.querySelector(BAR_SELECTOR);
+    if(bar&&host.parentElement!==bar){
+      const isYT=bar.matches('.ytp-right-controls');
+      host.className=isYT?'ytp-button':'si-player-btn';
+      host.style.cssText=isYT?'position:relative;display:inline-block;width:48px;height:100%;vertical-align:top;overflow:visible;':'position:relative;display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;vertical-align:middle;overflow:visible;flex-shrink:0;';
+      bar.prepend(host);void refresh();
+    }
     else if(!bar&&host.isConnected){host.remove();open(false);}
   }
   const schedule=()=>{if(!frame)frame=requestAnimationFrame(mount);};
-  new MutationObserver(()=>{if(!host.isConnected||!host.parentElement?.matches('.ytp-right-controls'))schedule();}).observe(document.documentElement,{childList:true,subtree:true});
+  new MutationObserver(()=>{if(!host.isConnected||!host.parentElement?.matches('.ytp-right-controls, .bpx-player-control-bottom-right, .player-controls__right-control-group'))schedule();}).observe(document.documentElement,{childList:true,subtree:true});
   document.addEventListener('yt-navigate-finish',()=>{open(false);notice='';schedule();void refresh();});
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){schedule();void refresh();}});
   chrome.runtime.onMessage.addListener((message,sender)=>{if(sender.id===chrome.runtime.id&&message?.type==='player:refresh')void refresh();});
