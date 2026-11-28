@@ -28,11 +28,14 @@ export interface StoredLicense {
   activatedAt: number;
 }
 
+/** Upper bound for Unix timestamp seconds (safe for JavaScript Date.toISOString). */
+export const MAX_LICENSE_EXP_SEC = 8_640_000_000_000;
+
 /**
- * Official Ed25519 raw 32-byte public key (base64url) for Si Translate Pro offline verification.
- * Replace with your production release public key generated via `server/license-worker.mjs` before store launch.
+ * Valid 32-byte raw Ed25519 public key (base64url) for Si Translate Pro offline verification.
+ * Replace with your offline-generated production public key before commercial store launch.
  */
-export const OFFICIAL_PUBLIC_KEY_B64URL = 'c2ktdHJhbnNsYXRlLXByby1wdWJsaWMta2V5LXYxLTAw';
+export const OFFICIAL_PUBLIC_KEY_B64URL = 'AnkIZBIfZ2ORuGeu-9EYRet0u3Da2jgDcnMxMpuXnzY';
 
 export function toBase64Url(bytes: Uint8Array): string {
   const CHUNK = 8192;
@@ -56,7 +59,7 @@ function isLicensePayload(value: unknown): value is LicensePayload {
   if (!value || typeof value !== 'object') return false;
   const p = value as LicensePayload;
   const validPlan = p.plan === 'lifetime' || p.plan === 'annual';
-  const validExp = p.exp === undefined || (Number.isSafeInteger(p.exp) && p.exp > 0);
+  const validExp = p.exp === undefined || (Number.isSafeInteger(p.exp) && p.exp > 0 && p.exp <= MAX_LICENSE_EXP_SEC);
   const validSeats = p.seats === undefined || (Number.isSafeInteger(p.seats) && p.seats >= 1 && p.seats <= 100);
   const validEmail = p.email === undefined || (typeof p.email === 'string' && p.email.length <= 160);
   return (
@@ -67,6 +70,7 @@ function isLicensePayload(value: unknown): value is LicensePayload {
     validPlan &&
     Number.isSafeInteger(p.iat) &&
     p.iat > 0 &&
+    p.iat <= MAX_LICENSE_EXP_SEC &&
     validExp &&
     (p.plan === 'lifetime' || typeof p.exp === 'number') &&
     validSeats &&
@@ -81,6 +85,20 @@ export async function signLicenseToken(payload: LicensePayload, privateKey: Cryp
   const message = new TextEncoder().encode(`SI1.${body}`);
   const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, message));
   return `SI1.${body}.${toBase64Url(sig)}`;
+}
+
+/** Re-evaluates expiry on a cached LicenseStatus so long-lived workers enforce annual expiry promptly. */
+export function effectiveLicenseStatus(status: LicenseStatus, nowSec = Math.floor(Date.now() / 1000)): LicenseStatus {
+  if (status.active && status.exp !== undefined && nowSec > status.exp) {
+    const dateText = new Date(Math.min(status.exp, MAX_LICENSE_EXP_SEC) * 1000).toISOString().slice(0, 10);
+    return {
+      ...status,
+      active: false,
+      state: 'expired',
+      message: `思译 Pro 订阅已于 ${dateText} 到期，已平滑切回免费版。`
+    };
+  }
+  return status;
 }
 
 /** Verifies an offline Ed25519 signed `SI1.<payload>.<signature>` license token without any network call. */
@@ -153,7 +171,7 @@ export async function verifyLicenseToken(
 }
 
 export function hasProFeature(status: LicenseStatus | undefined, _feature: ProFeature): boolean {
-  return status?.active === true;
+  return status ? effectiveLicenseStatus(status).active : false;
 }
 
 export const FREE_LICENSE_STATUS: LicenseStatus = {

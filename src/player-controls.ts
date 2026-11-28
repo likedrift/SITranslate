@@ -21,7 +21,7 @@ function boot(){
     #toggle:hover{color:#fff}
     #toggle svg{display:block;pointer-events:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
     #toggle[data-active=true]{color:#6b94f2}
-    #toggle[data-active=true]::after{content:"";display:block;position:absolute;bottom:6px;left:50%;transform:translateX(-50%);width:18px;height:2.5px;background:#34d399;border-radius:999px}
+    #toggle[data-active=true]::after{content:"";display:block;position:absolute;bottom:2px;left:50%;transform:translateX(-50%);width:16px;height:2px;background:#34d399;border-radius:999px}
     #panel{position:fixed;inset:auto;margin:0;width:256px;max-width:calc(100vw - 20px);overflow:auto;padding:8px;background:rgba(20,21,24,.94);backdrop-filter:blur(20px) saturate(1.1);-webkit-backdrop-filter:blur(20px) saturate(1.1);color:#ededef;box-shadow:0 14px 36px rgba(0,0,0,.58),0 2px 8px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.09);border-radius:12px;white-space:normal;text-shadow:none;line-height:1.4;font-size:13px}
     .panel-head{display:flex;align-items:center;gap:8px;height:36px;padding:0 4px 8px 8px;margin-bottom:4px;border-bottom:1px solid rgba(255,255,255,.07)}
     .mini-mark{display:grid;place-items:center;width:18px;height:18px;border-radius:5px;background:#3b6ad4;color:#fff;flex-shrink:0}
@@ -134,9 +134,11 @@ function boot(){
   async function rpc<T=unknown>(message:unknown):Promise<T>{const r=await chrome.runtime.sendMessage(message);if(!r?.ok)throw new Error(r?.error??'扩展已更新，请刷新网页。');return r.data;}
   function positionPanel(){
     if(!opened)return;const anchor=toggle.getBoundingClientRect();
-    panel.style.maxHeight=`${Math.max(120,anchor.top-20)}px`;
+    const spaceAbove=anchor.top-20,spaceBelow=innerHeight-anchor.bottom-20;
+    const openBelow=spaceAbove<240&&spaceBelow>spaceAbove;
+    panel.style.maxHeight=`${Math.max(120,openBelow?spaceBelow:spaceAbove)}px`;
     panel.style.left=`${Math.max(8,Math.min(anchor.right-panel.offsetWidth,innerWidth-panel.offsetWidth-8))}px`;
-    panel.style.top=`${Math.max(8,anchor.top-panel.offsetHeight-12)}px`;
+    panel.style.top=openBelow?`${Math.min(innerHeight-panel.offsetHeight-8,anchor.bottom+10)}px`:`${Math.max(8,anchor.top-panel.offsetHeight-12)}px`;
   }
   function render(){
     const voiceOn=active(state?.speech.state),captionsOn=active(state?.captions.state),isLive=voiceOn||captionsOn;
@@ -182,11 +184,13 @@ function boot(){
     finally{busy=false;render();void refresh();}
   }
   function patchCaption(patch:Record<string,unknown>,errText:string){
-    if(busy||!state)return;busy=true;notice='';render();
+    if(!state)return;
+    notice='';
+    state={...state,...('showOriginal' in patch?{showOriginal:Boolean(patch.showOriginal)}:{}),...('style' in patch?{captionStyle:patch.style as CaptionStyle}:{}),...('fontSize' in patch?{fontSize:Number(patch.fontSize)}:{})};
+    render();
     void rpc<PlayerState>({type:'player:caption',patch})
-      .then(updated=>{state=updated;})
-      .catch(error=>{notice=error instanceof Error?error.message:errText;})
-      .finally(()=>{busy=false;render();});
+      .then(updated=>{state=updated;render();})
+      .catch(error=>{notice=error instanceof Error?error.message:errText;render();});
   }
   speech.addEventListener('click',event=>{if(event.isTrusted)void action('speech');});
   captions.addEventListener('click',event=>{if(event.isTrusted)void action('captions');});
@@ -210,15 +214,24 @@ function boot(){
   });
   for(const id of ['settings','shortcuts'])get(id).addEventListener('click',event=>{if(event.isTrusted)void rpc({type:`player:${id}`}).catch(error=>{notice=String(error.message);render();});});
   get('open-sidepanel').addEventListener('click',event=>{if(event.isTrusted)void rpc({type:'player:sidepanel'}).then(()=>open(false)).catch(error=>{notice=String(error.message);render();});});
-  for(const name of ['click','pointerdown','keyup'])root.addEventListener(name,event=>event.stopPropagation());
+  for(const name of ['click','mousedown','mouseup','pointerdown','pointerup','keyup'])root.addEventListener(name,event=>event.stopPropagation());
   root.addEventListener('keydown',event=>{event.stopPropagation();if((event as KeyboardEvent).key==='Escape'){event.preventDefault();open(false);toggle.focus();}});
   document.addEventListener('pointerdown',event=>{if(opened&&!event.composedPath().includes(host))open(false);},{capture:true});
   document.addEventListener('keydown',event=>{if(opened&&event.key==='Escape'){event.preventDefault();event.stopPropagation();open(false);toggle.focus();}},{capture:true});
   panel.addEventListener('toggle',()=>{if(opened&&!panel.matches(':popover-open'))open(false);});
   window.addEventListener('resize',positionPanel);document.addEventListener('scroll',positionPanel,{capture:true,passive:true});
-  const BAR_SELECTOR='#movie_player .ytp-right-controls, .html5-video-player .ytp-right-controls, .bpx-player-control-bottom-right, .player-controls__right-control-group';
+  const BAR_SELECTOR='#movie_player .ytp-right-controls, .html5-video-player .ytp-right-controls, .bpx-player-control-bottom-right, .web-player-controller-wrap .right-area, .player-controls__right-control-group';
+  let lastUrl=location.href;
+  function findVisibleBar(){
+    const list=[...document.querySelectorAll(BAR_SELECTOR)];
+    return list.find(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0;})??list[0];
+  }
+  function checkNav(){
+    if(location.href===lastUrl)return;
+    lastUrl=location.href;open(false);notice='';schedule();void refresh();
+  }
   function mount(){
-    frame=0;const bar=document.querySelector(BAR_SELECTOR);
+    frame=0;const bar=findVisibleBar();
     if(bar&&host.parentElement!==bar){
       const isYT=bar.matches('.ytp-right-controls');
       host.className=isYT?'ytp-button':'si-player-btn';
@@ -228,8 +241,9 @@ function boot(){
     else if(!bar&&host.isConnected){host.remove();open(false);}
   }
   const schedule=()=>{if(!frame)frame=requestAnimationFrame(mount);};
-  new MutationObserver(()=>{if(!host.isConnected||!host.parentElement?.matches('.ytp-right-controls, .bpx-player-control-bottom-right, .player-controls__right-control-group'))schedule();}).observe(document.documentElement,{childList:true,subtree:true});
-  document.addEventListener('yt-navigate-finish',()=>{open(false);notice='';schedule();void refresh();});
+  new MutationObserver(()=>{checkNav();if(!host.isConnected||!host.parentElement?.matches('.ytp-right-controls, .bpx-player-control-bottom-right, .web-player-controller-wrap .right-area, .player-controls__right-control-group'))schedule();}).observe(document.documentElement,{childList:true,subtree:true});
+  window.addEventListener('popstate',checkNav);
+  document.addEventListener('yt-navigate-finish',()=>{lastUrl=location.href;open(false);notice='';schedule();void refresh();});
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){schedule();void refresh();}});
   chrome.runtime.onMessage.addListener((message,sender)=>{if(sender.id===chrome.runtime.id&&message?.type==='player:refresh')void refresh();});
   render();mount();

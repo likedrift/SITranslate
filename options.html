@@ -140,7 +140,8 @@
             <input id="speech-endpoint" type="url" placeholder="wss://dashscope.aliyuncs.com/api-ws/v1/realtime">
             <small id="speech-address-help">选择模型与地域后自动生成，也可粘贴完整地址。</small>
           </label>
-          <label class="wide">术语（可选）
+          <div class="wide field-group">
+            <label for="speech-context">术语（可选）</label>
             <div class="glossary-bar">
               <select id="glossary-list" aria-label="场景术语包"></select>
               <input id="glossary-name" maxlength="60" placeholder="术语包名称（如：某主播 / 课程）">
@@ -151,7 +152,7 @@
             <textarea id="speech-context" rows="3" maxlength="2000" placeholder="日语人名、节目名"></textarea>
             <small id="speech-context-help">原版最多 2000 字；3.1 Streaming 最多 400 字。直播翻译会附上精简后的同一段。</small>
             <span id="glossary-feedback" class="field-status" role="status"></span>
-          </label>
+          </div>
         </div>
         <details class="fold" id="speech-advanced">
           <summary>高级</summary>
@@ -269,7 +270,7 @@
       <p id="pro-feedback" class="field-status" role="status"></p>
     </section>
 
-    <div class="save-bar">
+    <div class="save-bar" id="save-bar">
       <p id="feedback" role="status">设置保存在此设备。</p>
       <button class="primary" type="submit" form="settings-form" id="save">保存设置</button>
     </div>

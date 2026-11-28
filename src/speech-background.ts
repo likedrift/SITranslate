@@ -1,4 +1,5 @@
 import {DEFAULT_SPEECH,IDLE_SPEECH,isSpeechStatus,normalizeSpeech,speechAuthRule,speechStatusOrIdle,vadSilenceMs,type SpeechStatus,type SpeechSettings} from './core/speech';
+import {normalizeGlossaries} from './core/glossary';
 import {liveInterruptHint} from './core/live-hints';
 import type {PublicConfig,TranslationInput,TranslationResult,TranslationObserver} from './core/types';
 import {Utterances,enqueuePiece,LIVE_QUEUE_LIMIT,pieceParts,pieceTraceIds,type SpeechPiece} from './core/utterances';
@@ -174,7 +175,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(m.type==='speech:failed')return serial(()=>m.sessionId===state.sessionId&&m.recognitionId===state.recognitionId?stop(String(m.message??'音频连接失败。').slice(0,300),true):Promise.resolve(state));
       if(m.type==='speech:ready'){if(testing)return serial(()=>m.sessionId===state.sessionId?stop('语音连接成功，可以开始直播翻译。'):Promise.resolve(state));state.state='active';state.message='已连接，等待标签页声音。';await caption({resumed:true});await persist(true);return;}
       if(m.type==='speech:warning'){if(m.reconnecting){if(inflight){for(const id of inflight.traceIds)diagnostics.update(id,{outcome:'cancelled'});void caption({failed:true,pieceId:inflight.id,version:inflight.version});}for(const p of queue)for(const id of pieceTraceIds(p))diagnostics.update(id,{outcome:'cancelled'});inflight=undefined;epoch++;clearTailTimer();busy=false;deps.cancel(`subtitle-live-${state.sessionId}`);state.state='connecting';utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();queue=[];shownOrder=-1;}state.message=String(m.message).slice(0,300);await persist(true);return;}
-      if(m.type==='speech:health'){state.seconds=Math.max(0,Number(m.seconds)||0);state.sentBytes=Math.max(0,Number(m.sentBytes)||0);state.hasAudio=!!m.hasAudio;if(m.asrUsage&&['inputTokens','outputTokens','totalTokens'].every(k=>Number.isSafeInteger(m.asrUsage[k])&&m.asrUsage[k]>=0&&m.asrUsage[k]<=2e12))state.asrUsage={inputTokens:m.asrUsage.inputTokens,outputTokens:m.asrUsage.outputTokens,totalTokens:m.asrUsage.totalTokens};const silentSeconds=Math.max(0,Number(m.silentSeconds)||0);if(!state.hasAudio&&silentSeconds>=20&&state.completed>0)state.message='持续静音中（暂停或静音仍在计费，不用时请停止）。';else if(!state.hasAudio&&state.seconds>8)state.message='未检测到声音，请播放直播并检查播放器是否静音。';if(m.sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;enqueue(utterances.flush());scheduleTailFlush();await persist();return;}
+      if(m.type==='speech:health'){state.seconds=Math.max(0,Number(m.seconds)||0);state.sentBytes=Math.max(0,Number(m.sentBytes)||0);state.hasAudio=!!m.hasAudio;if(m.asrUsage&&['inputTokens','outputTokens','totalTokens'].every(k=>Number.isSafeInteger(m.asrUsage[k])&&m.asrUsage[k]>=0&&m.asrUsage[k]<=2e12))state.asrUsage={inputTokens:m.asrUsage.inputTokens,outputTokens:m.asrUsage.outputTokens,totalTokens:m.asrUsage.totalTokens};const silentSeconds=Math.max(0,Number(m.silentSeconds)||0);const hasErrorNotice=/失败|过于频繁/.test(state.message);if(!hasErrorNotice){if(!state.hasAudio&&silentSeconds>=20&&state.completed>0)state.message='持续静音中（暂停或静音仍在计费，不用时请停止）。';else if(!state.hasAudio&&state.seconds>8)state.message='未检测到声音，请播放直播并检查播放器是否静音。';}if(m.sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;enqueue(utterances.flush());scheduleTailFlush();await persist();return;}
       if(state.resumePending)return;
       const text=typeof m.text==='string'?m.text.trim().slice(-1500):'',preview=typeof m.preview==='string'?m.preview.slice(0,500):'';
       const transcriptEpoch=epoch;state.lastSource=(text+preview).slice(0,2000);await caption({source:state.lastSource,preview:true});
@@ -196,7 +197,17 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     if(m.type==='speech:diagnostics'){const local=await chrome.storage.local.get(['speechSettings','settings','captionLayout']);const speech=local.speechSettings??DEFAULT_SPEECH,profile=(local.settings?.profiles??[]).find((item:{id?:string;model?:unknown;stream?:unknown})=>item?.id===local.settings?.activeProfileId),target=(typeof config==='undefined'?undefined:config?.target)??local.settings?.target;return {extensionVersion:chrome.runtime.getManifest().version,...diagnostics.report(),counters:{...counters},settings:diagnosticSettings({asrModel:speech.model,language:speech.language,textModel:profile?.model,textStream:profile?.stream,readingMode:local.captionLayout?.readingMode??'balanced',target,terms:liveGlossary((speech as {context?:unknown}).context).length>0}),policy:{maxQueue:LIVE_QUEUE_LIMIT,skipAfterMs:SKIP_AFTER_MS,expireAfterMs:EXPIRE_AFTER_MS,translationTimeoutMs:TRANSLATION_TIMEOUT_MS,silenceDurationMs:vadSilenceMs((speech as {silenceDurationMs?:unknown}).silenceDurationMs)}};}
     if(m.type==='speech:diagnostics-clear'){diagnostics.clear();counters={asrEvents:0,asrIntermediate:0,asrStableIntermediate:0};await persist(true);return true;}
     if(m.type==='speech:settings-get')return (await chrome.storage.local.get('speechSettings')).speechSettings??DEFAULT_SPEECH;
-    if(m.type==='speech:settings-save'){const next=normalizeSpeech(m.settings);if(['active','connecting'].includes(state.state))await serial(()=>stop('语音配置已修改，请重新开始。'));await chrome.storage.local.set({speechSettings:next});speechGlossary=liveGlossary(next.context);return true;}
+    if(m.type==='speech:settings-save'){
+      const next=normalizeSpeech(m.settings);
+      if(['active','connecting'].includes(state.state))await serial(()=>stop('语音配置已修改，请重新开始。'));
+      const stored=(await chrome.storage.local.get('glossaryStore')).glossaryStore;
+      const store=normalizeGlossaries(stored,next.context);
+      const current=store.profiles.find(p=>p.id===store.activeId);
+      if(current){current.terms=next.context;current.updatedAt=Date.now();}
+      await chrome.storage.local.set({speechSettings:next,glossaryStore:store});
+      speechGlossary=liveGlossary(next.context);
+      return true;
+    }
     if(m.type==='speech:status')return speechStatusOrIdle(state);
     if(m.type==='speech:start')return serial(()=>start());
     if(m.type==='speech:test')return serial(()=>start(true));
@@ -226,5 +237,5 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(!running())await start(false,tabId);
     });
   }
-  return {route,footprint,statusForTab,controlTab,refreshGlossary};
+  return {route,footprint,statusForTab,controlTab,refreshGlossary,stopIfRunning:async(msg:string)=>{await loaded;if(running())await serial(()=>stop(msg));},activeTabId:()=>running()?state.tabId:-1};
 }

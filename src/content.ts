@@ -6,7 +6,7 @@ const scope=globalThis as typeof globalThis & {__siTranslate?:boolean};
 if(!scope.__siTranslate){scope.__siTranslate=true;boot();}
 
 function boot(){
-  const blocked='script,style,noscript,code,pre,kbd,samp,textarea,input,select,option,svg,math,canvas,video,audio,track,.ytp-caption-window-container,[contenteditable]:not([contenteditable="false"]),[translate="no"],[hidden],[aria-hidden="true"],[data-si-owned]';
+  const blocked='script,style,noscript,code,pre,kbd,samp,textarea,input,select,option,svg,math,canvas,video,audio,track,.ytp-caption-window-container,.bpx-player-subtitle-panel-wrap,.bili-subtitle-x-subtitle-panel,[data-a-target="player-captions-container"],.player-captions-container,[contenteditable]:not([contenteditable="false"]),[translate="no"],[hidden],[aria-hidden="true"],[data-si-owned]';
   const selectionBlocked='input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-si-owned]';
   const blockSelector='p,h1,h2,h3,h4,h5,h6,li,td,th,dt,dd,button,label,figcaption,blockquote,summary,caption';
   interface Record {node:Text;source:string;applied:string;ids:string[];texts:Map<string,string>;root:Element;annotation?:HTMLElement;version:number;state:'queued'|'translated'|'failed'}
@@ -291,8 +291,8 @@ function boot(){
   function clampPanelPosition(x:number,y:number){
     if(!panelHost)return;
     const rect=panelHost.getBoundingClientRect();
-    const width=rect.width||(selectionPhase==='button'?36:Math.min(368,innerWidth-24));
-    const height=rect.height||36;
+    const width=rect.width||(selectionPhase==='button'?34:Math.min(352,innerWidth-24));
+    const height=rect.height||34;
     panelHost.style.left=`${Math.max(12,Math.min(innerWidth-width-12,x))}px`;
     panelHost.style.top=`${Math.max(12,Math.min(innerHeight-height-12,y))}px`;
   }
@@ -304,8 +304,8 @@ function boot(){
       return;
     }
     if(selectionRange){const rect=selectionRect(selectionRange);if(rect)selectionAnchor=rect;else if(selectionPhase==='button'){closePanel();return;}}
-    const width=selectionPhase==='button'?36:Math.min(368,innerWidth-24);
-    const height=panelHost.getBoundingClientRect().height||36;
+    const width=selectionPhase==='button'?34:Math.min(352,innerWidth-24);
+    const height=panelHost.getBoundingClientRect().height||34;
     let x=selectionAnchor.left,y=selectionAnchor.bottom+8;
     if(selectionPhase==='button'){
       x=selectionAnchor.right+8;y=selectionAnchor.top+(selectionAnchor.height-height)/2;
@@ -408,6 +408,7 @@ function boot(){
             .catch(()=>{saveBtn.disabled=false;const hint=card.querySelector('.hint');if(hint)hint.textContent='收藏失败，请重试。';});
         });
         actions.append(saveBtn);
+        void message<boolean>({type:'vocab:has',term:selectionText}).then(exists=>{if(exists&&saveBtn.isConnected){saveBtn.textContent='★ 已收藏';saveBtn.classList.add('copied');saveBtn.disabled=true;}}).catch(()=>{});
       }
       actions.append(button('重试',()=>void translateSelection()));
       if(error)actions.append(button('打开设置',event=>{if(event.isTrusted)void message({type:'selection:settings'}).catch(()=>{});}));

@@ -64,7 +64,10 @@
     </div>
     <div class="form-grid">
       <label class="wide">百炼语音 API Key
-        <input id="w-speech-key" type="password" autocomplete="off" placeholder="需要实时识别视频声音时再填写，可跳过">
+        <span class="input-action">
+          <input id="w-speech-key" type="password" autocomplete="off" placeholder="需要实时识别视频声音时再填写，可跳过">
+          <button class="text-button" type="button" id="w-toggle-speech-key" aria-label="显示语音 API Key">显示</button>
+        </span>
       </label>
       <label>直播语种
         <select id="w-speech-lang">

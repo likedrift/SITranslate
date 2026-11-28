@@ -1,4 +1,4 @@
-import { exportMarkdown, exportSRT, exportText, exportVTT, formatClock, type TranscriptExportMode, type TranscriptSession } from '../core/transcript';
+import { exportMarkdown, exportSRT, exportText, exportVTT, formatClock, type TranscriptEntry, type TranscriptExportMode, type TranscriptSession } from '../core/transcript';
 import { exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, type VocabItem } from '../core/vocab';
 import { hasProFeature, type LicenseStatus } from '../core/license';
 import { rpc, el, value } from './client';
@@ -6,9 +6,17 @@ import { rpc, el, value } from './client';
 let sessions: TranscriptSession[] = [];
 let selectedSessionId = '';
 let vocabItems: VocabItem[] = [];
+let vocabTermSet = new Set<string>();
 let license: LicenseStatus | undefined;
 let autoScroll = true;
 let lastSummaryMarkdown = '';
+let summarizingSessionId = '';
+
+// Incremental DOM cache for timeline entries so live speech updates never destroy scroll or text selection.
+const entryNodes = new Map<string, HTMLElement>();
+let renderedSessionId = '';
+let renderedQuery = '';
+let renderedEmpty = true;
 
 function downloadFile(filename: string, content: string, mime = 'text/plain;charset=utf-8') {
   const url = URL.createObjectURL(new Blob([content], { type: mime }));
@@ -56,25 +64,160 @@ function activeSession(): TranscriptSession | undefined {
   return sessions.find(s => s.id === selectedSessionId) ?? sessions[0];
 }
 
+function entryStarTerm(entry: TranscriptEntry): string {
+  return (entry.source || entry.translation).trim().toLowerCase();
+}
+
+function isEntryStarred(entry: TranscriptEntry): boolean {
+  const term = entryStarTerm(entry);
+  return !!term && vocabTermSet.has(term);
+}
+
+function applyStarState(btn: HTMLButtonElement, starred: boolean) {
+  btn.textContent = starred ? '★ 已藏' : '☆ 收藏';
+  btn.classList.toggle('is-starred', starred);
+}
+
+function syncTimelineStars() {
+  for (const row of entryNodes.values()) {
+    const btn = row.querySelector<HTMLButtonElement>('[data-role="star"]');
+    const term = row.dataset.term ?? '';
+    if (btn) applyStarState(btn, !!term && vocabTermSet.has(term));
+  }
+}
+
 function renderSessionOptions() {
   const sel = el<HTMLSelectElement>('session-select');
-  sel.replaceChildren();
   if (!sessions.length) {
-    const opt = document.createElement('option');
-    opt.value = '';
-    opt.textContent = '暂无字幕记录';
-    sel.append(opt);
+    if (sel.options.length !== 1 || sel.options[0].value !== '') {
+      sel.replaceChildren();
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '暂无字幕记录';
+      sel.append(opt);
+    }
     selectedSessionId = '';
     return;
   }
   if (!sessions.some(s => s.id === selectedSessionId)) selectedSessionId = sessions[0].id;
-  for (const s of sessions) {
-    const opt = document.createElement('option');
-    opt.value = s.id;
-    opt.textContent = `${s.title} (${s.entries.length} 条)`;
-    sel.append(opt);
+  // Patch existing <option> elements in-place when IDs match so an open dropdown is not dismissed.
+  const sameIds = sel.options.length === sessions.length && sessions.every((s, i) => sel.options[i].value === s.id);
+  if (sameIds) {
+    sessions.forEach((s, i) => {
+      const label = `${s.title} (${s.entries.length} 条)`;
+      if (sel.options[i].textContent !== label) sel.options[i].textContent = label;
+    });
+  } else {
+    sel.replaceChildren();
+    for (const s of sessions) {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.textContent = `${s.title} (${s.entries.length} 条)`;
+      sel.append(opt);
+    }
   }
-  sel.value = selectedSessionId;
+  if (sel.value !== selectedSessionId) sel.value = selectedSessionId;
+}
+
+function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTMLElement {
+  const row = document.createElement('article');
+  row.className = 'sp-entry';
+  row.dataset.entryId = entry.id;
+  row.dataset.term = entryStarTerm(entry);
+
+  const meta = document.createElement('div');
+  meta.className = 'sp-entry-meta';
+
+  const timeBtn = document.createElement('button');
+  timeBtn.type = 'button';
+  timeBtn.className = 'sp-time';
+  timeBtn.dataset.role = 'time';
+  timeBtn.textContent = formatClock(entry.startMs);
+  timeBtn.title = '点击跳转到视频对应时间';
+  timeBtn.addEventListener('click', () => {
+    const startMs = Number(row.dataset.startMs ?? entry.startMs);
+    void rpc('transcript:seek', { timeMs: startMs, url: row.dataset.sessionUrl ?? session.url })
+      .catch(err => showNotice('sp-notice', err instanceof Error ? err.message : '无法跳转播放进度。'));
+  });
+
+  const tools = document.createElement('div');
+  tools.className = 'sp-entry-tools';
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'sp-ghost';
+  copyBtn.textContent = '复制';
+  copyBtn.addEventListener('click', () => {
+    const text = row.dataset.copyText ?? (entry.translation || entry.source);
+    void navigator.clipboard.writeText(text).then(() => {
+      copyBtn.textContent = '已复制';
+      setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+    }).catch(() => showNotice('sp-notice', '复制失败，请检查剪贴板权限。'));
+  });
+
+  const starBtn = document.createElement('button');
+  starBtn.type = 'button';
+  starBtn.className = 'sp-ghost';
+  starBtn.dataset.role = 'star';
+  applyStarState(starBtn, isEntryStarred(entry));
+  starBtn.addEventListener('click', () => {
+    const srcText = row.dataset.sourceText ?? entry.source;
+    const transText = row.dataset.transText ?? entry.translation;
+    const startMs = Number(row.dataset.startMs ?? entry.startMs);
+    void rpc('vocab:add', {
+      term: srcText || transText,
+      translation: transText || srcText,
+      context: srcText,
+      sourceUrl: row.dataset.sessionUrl ?? session.url,
+      sourceTitle: row.dataset.sessionTitle ?? session.title,
+      timestampMs: startMs
+    }).then(() => {
+      applyStarState(starBtn, true);
+      void refreshVocab();
+    }).catch(err => showNotice('sp-notice', err instanceof Error ? err.message : '收藏失败。'));
+  });
+
+  tools.append(copyBtn, starBtn);
+  meta.append(timeBtn, tools);
+
+  const trans = document.createElement('p');
+  trans.className = 'sp-trans';
+  trans.dataset.role = 'trans';
+  row.append(meta, trans);
+
+  const src = document.createElement('p');
+  src.className = 'sp-source';
+  src.dataset.role = 'source';
+  row.append(src);
+
+  updateEntryRow(row, entry, session);
+  return row;
+}
+
+function updateEntryRow(row: HTMLElement, entry: TranscriptEntry, session: TranscriptSession) {
+  row.dataset.startMs = String(entry.startMs);
+  row.dataset.sessionUrl = session.url;
+  row.dataset.sessionTitle = session.title;
+  row.dataset.sourceText = entry.source;
+  row.dataset.transText = entry.translation;
+  row.dataset.copyText = entry.translation || entry.source;
+  row.dataset.term = entryStarTerm(entry);
+
+  const timeBtn = row.querySelector<HTMLButtonElement>('[data-role="time"]')!;
+  const nextTime = formatClock(entry.startMs);
+  if (timeBtn.textContent !== nextTime) timeBtn.textContent = nextTime;
+
+  const trans = row.querySelector<HTMLElement>('[data-role="trans"]')!;
+  const nextTrans = entry.translation || entry.source;
+  if (trans.textContent !== nextTrans) trans.textContent = nextTrans;
+
+  const src = row.querySelector<HTMLElement>('[data-role="source"]')!;
+  const showSrc = !!entry.source && entry.source !== entry.translation;
+  src.hidden = !showSrc;
+  if (showSrc && src.textContent !== entry.source) src.textContent = entry.source;
+
+  const starBtn = row.querySelector<HTMLButtonElement>('[data-role="star"]')!;
+  applyStarState(starBtn, isEntryStarred(entry));
 }
 
 function renderTimeline() {
@@ -82,88 +225,79 @@ function renderTimeline() {
   const list = el('timeline-list');
   const session = activeSession();
   const q = value('timeline-search').trim().toLowerCase();
-  list.replaceChildren();
+
   if (!session || !session.entries.length) {
+    entryNodes.clear();
+    renderedSessionId = '';
+    renderedQuery = q;
+    renderedEmpty = true;
+    list.replaceChildren();
     const empty = document.createElement('div');
     empty.className = 'sp-empty';
     empty.textContent = '开启视频字幕或实时语音翻译后，双语时间轴将在此实时同步记录。';
     list.append(empty);
     return;
   }
+
   const filtered = q
     ? session.entries.filter(e => e.translation.toLowerCase().includes(q) || e.source.toLowerCase().includes(q))
     : session.entries;
+
   if (!filtered.length) {
+    entryNodes.clear();
+    renderedSessionId = session.id;
+    renderedQuery = q;
+    renderedEmpty = true;
+    list.replaceChildren();
     const empty = document.createElement('div');
     empty.className = 'sp-empty';
     empty.textContent = '没有匹配的字幕片段。';
     list.append(empty);
     return;
   }
-  const frag = document.createDocumentFragment();
-  for (const entry of filtered) {
-    const row = document.createElement('article');
-    row.className = 'sp-entry';
 
-    const meta = document.createElement('div');
-    meta.className = 'sp-entry-meta';
+  const fullReset = renderedEmpty || renderedSessionId !== session.id || renderedQuery !== q;
+  const wasNearBottom = fullReset || (list.scrollHeight - list.scrollTop - list.clientHeight < 48);
+  const prevScrollTop = list.scrollTop;
 
-    const timeBtn = document.createElement('button');
-    timeBtn.type = 'button';
-    timeBtn.className = 'sp-time';
-    timeBtn.textContent = formatClock(entry.startMs);
-    timeBtn.title = '点击跳转到视频对应时间';
-    timeBtn.addEventListener('click', () => {
-      void rpc('transcript:seek', { timeMs: entry.startMs, url: session.url }).catch(err => showNotice('sp-notice', err instanceof Error ? err.message : '无法跳转播放进度。'));
-    });
-
-    const tools = document.createElement('div');
-    tools.className = 'sp-entry-tools';
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'sp-ghost';
-    copyBtn.textContent = '复制';
-    copyBtn.addEventListener('click', () => {
-      void navigator.clipboard.writeText(entry.translation || entry.source).then(() => {
-        copyBtn.textContent = '已复制';
-        setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
-      });
-    });
-    const starBtn = document.createElement('button');
-    starBtn.type = 'button';
-    starBtn.className = 'sp-ghost';
-    starBtn.textContent = '☆ 收藏';
-    starBtn.addEventListener('click', () => {
-      void rpc('vocab:add', {
-        term: entry.source || entry.translation,
-        translation: entry.translation || entry.source,
-        context: entry.source,
-        sourceUrl: session.url,
-        sourceTitle: session.title,
-        timestampMs: entry.startMs
-      }).then(() => {
-        starBtn.textContent = '★ 已藏';
-        void refreshVocab();
-      });
-    });
-    tools.append(copyBtn, starBtn);
-    meta.append(timeBtn, tools);
-
-    const trans = document.createElement('p');
-    trans.className = 'sp-trans';
-    trans.textContent = entry.translation || entry.source;
-    row.append(meta, trans);
-
-    if (entry.source && entry.source !== entry.translation) {
-      const src = document.createElement('p');
-      src.className = 'sp-source';
-      src.textContent = entry.source;
-      row.append(src);
+  if (fullReset) {
+    entryNodes.clear();
+    list.replaceChildren();
+    const frag = document.createDocumentFragment();
+    for (const entry of filtered) {
+      const row = createEntryRow(entry, session);
+      entryNodes.set(entry.id, row);
+      frag.append(row);
     }
-    frag.append(row);
+    list.append(frag);
+  } else {
+    const keep = new Set(filtered.map(e => e.id));
+    for (const [id, node] of entryNodes) {
+      if (!keep.has(id)) {
+        node.remove();
+        entryNodes.delete(id);
+      }
+    }
+    const frag = document.createDocumentFragment();
+    for (const entry of filtered) {
+      const existing = entryNodes.get(entry.id);
+      if (existing) {
+        updateEntryRow(existing, entry, session);
+      } else {
+        const row = createEntryRow(entry, session);
+        entryNodes.set(entry.id, row);
+        frag.append(row);
+      }
+    }
+    if (frag.childNodes.length) list.append(frag);
   }
-  list.append(frag);
-  if (autoScroll && !q) list.scrollTop = list.scrollHeight;
+
+  renderedSessionId = session.id;
+  renderedQuery = q;
+  renderedEmpty = false;
+
+  if (autoScroll && !q && wasNearBottom) list.scrollTop = list.scrollHeight;
+  else if (!fullReset) list.scrollTop = prevScrollTop;
 }
 
 function renderVocab() {
@@ -195,7 +329,16 @@ function renderVocab() {
     del.type = 'button';
     del.className = 'sp-ghost danger';
     del.textContent = '移除';
-    del.addEventListener('click', () => void rpc<VocabItem[]>('vocab:remove', { id: item.id }).then(next => { vocabItems = next; renderVocab(); }));
+    del.addEventListener('click', () => {
+      void rpc<VocabItem[]>('vocab:remove', { id: item.id })
+        .then(next => {
+          vocabItems = next;
+          vocabTermSet = new Set(vocabItems.map(v => v.term.trim().toLowerCase()));
+          renderVocab();
+          syncTimelineStars();
+        })
+        .catch(err => showNotice('vocab-notice', err instanceof Error ? err.message : '移除生词失败。'));
+    });
     head.append(term, del);
 
     const trans = document.createElement('p');
@@ -225,9 +368,35 @@ async function refreshTimeline() {
 async function refreshVocab() {
   const data = await rpc<{ items: VocabItem[]; license: LicenseStatus }>('vocab:list');
   vocabItems = data.items ?? [];
+  vocabTermSet = new Set(vocabItems.map(v => v.term.trim().toLowerCase()));
   license = data.license;
   paintLicense();
   renderVocab();
+  syncTimelineStars();
+}
+
+function wireTwoClickConfirm(btnId: string, idleText: string, confirmText: string, onConfirm: () => Promise<void>) {
+  let armed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reset = () => {
+    armed = false;
+    if (timer) clearTimeout(timer);
+    const btn = el<HTMLButtonElement>(btnId);
+    btn.textContent = idleText;
+    btn.classList.remove('danger-soft');
+  };
+  el(btnId).addEventListener('click', async () => {
+    if (!armed) {
+      armed = true;
+      const btn = el<HTMLButtonElement>(btnId);
+      btn.textContent = confirmText;
+      btn.classList.add('danger-soft');
+      timer = setTimeout(reset, 3000);
+      return;
+    }
+    reset();
+    await onConfirm();
+  });
 }
 
 document.querySelectorAll<HTMLInputElement>('input[name="sp-tab"]').forEach(input => {
@@ -247,19 +416,37 @@ el('vocab-search').addEventListener('input', renderVocab);
 el('auto-scroll').addEventListener('click', () => {
   autoScroll = !autoScroll;
   el('auto-scroll').setAttribute('aria-pressed', String(autoScroll));
+  if (autoScroll) {
+    const list = el('timeline-list');
+    list.scrollTop = list.scrollHeight;
+  }
 });
-el('delete-session').addEventListener('click', async () => {
+
+wireTwoClickConfirm('delete-session', '删除', '确认删除？', async () => {
   const current = activeSession();
   if (!current) return;
-  sessions = await rpc<TranscriptSession[]>('transcript:delete', { id: current.id });
-  selectedSessionId = sessions[0]?.id ?? '';
-  renderTimeline();
+  try {
+    sessions = await rpc<TranscriptSession[]>('transcript:delete', { id: current.id });
+    selectedSessionId = sessions[0]?.id ?? '';
+    renderTimeline();
+    showNotice('sp-notice', '已删除该字幕记录。');
+  } catch (err) {
+    showNotice('sp-notice', err instanceof Error ? err.message : '删除记录失败。');
+  }
 });
-el('vocab-clear').addEventListener('click', async () => {
+
+wireTwoClickConfirm('vocab-clear', '清空', '确认清空？', async () => {
   if (!vocabItems.length) return;
-  await rpc('vocab:clear');
-  vocabItems = [];
-  renderVocab();
+  try {
+    await rpc('vocab:clear');
+    vocabItems = [];
+    vocabTermSet.clear();
+    renderVocab();
+    syncTimelineStars();
+    showNotice('vocab-notice', '已清空生词本。');
+  } catch (err) {
+    showNotice('vocab-notice', err instanceof Error ? err.message : '清空生词本失败。');
+  }
 });
 
 document.querySelectorAll<HTMLButtonElement>('[data-export]').forEach(btn => {
@@ -289,8 +476,12 @@ el('ai-summary-btn').addEventListener('click', async () => {
     return;
   }
   const btn = el<HTMLButtonElement>('ai-summary-btn');
+  const cancelBtn = el<HTMLButtonElement>('ai-summary-cancel');
+  summarizingSessionId = session.id;
   btn.disabled = true;
+  cancelBtn.hidden = false;
   showNotice('sp-notice', '正在调用你的模型生成章节纪要…');
+  const heartbeat = setInterval(() => void rpc('task:heartbeat').catch(() => {}), 15000);
   try {
     const res = await rpc<{ markdown: string }>('transcript:summarize', { sessionId: session.id });
     lastSummaryMarkdown = res.markdown;
@@ -300,13 +491,25 @@ el('ai-summary-btn').addEventListener('click', async () => {
   } catch (err) {
     showNotice('sp-notice', err instanceof Error ? err.message : '生成纪要失败。');
   } finally {
+    clearInterval(heartbeat);
+    summarizingSessionId = '';
     btn.disabled = false;
+    cancelBtn.hidden = true;
   }
+});
+
+el('ai-summary-cancel').addEventListener('click', () => {
+  if (!summarizingSessionId) return;
+  void rpc('transcript:summarize-cancel', { sessionId: summarizingSessionId })
+    .then(() => showNotice('sp-notice', '已取消生成纪要。'))
+    .catch(() => {});
 });
 
 el('copy-summary').addEventListener('click', () => {
   if (!lastSummaryMarkdown) return;
-  void navigator.clipboard.writeText(lastSummaryMarkdown).then(() => showNotice('sp-notice', 'AI 纪要已复制到剪贴板。'));
+  void navigator.clipboard.writeText(lastSummaryMarkdown)
+    .then(() => showNotice('sp-notice', 'AI 纪要已复制到剪贴板。'))
+    .catch(() => showNotice('sp-notice', '复制失败，请检查剪贴板权限。'));
 });
 el('download-summary').addEventListener('click', () => {
   if (!lastSummaryMarkdown) return;
@@ -333,14 +536,16 @@ document.querySelectorAll<HTMLButtonElement>('[data-vocab-export]').forEach(btn 
 el('sp-settings').addEventListener('click', () => void chrome.runtime.openOptionsPage());
 
 chrome.runtime.onMessage.addListener(msg => {
-  if (msg?.type === 'transcript:updated') void refreshTimeline();
-  if (msg?.type === 'vocab:updated') void refreshVocab();
+  if (msg?.type === 'transcript:updated') void refreshTimeline().catch(() => {});
+  if (msg?.type === 'vocab:updated') void refreshVocab().catch(() => {});
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.licenseToken) {
-    void refreshTimeline();
-    void refreshVocab();
+    void refreshTimeline().catch(() => {});
+    void refreshVocab().catch(() => {});
   }
 });
 
-void Promise.all([refreshTimeline(), refreshVocab()]);
+void Promise.all([refreshVocab(), refreshTimeline()]).catch(err => {
+  showNotice('sp-notice', err instanceof Error ? err.message : '加载工作台失败。');
+});

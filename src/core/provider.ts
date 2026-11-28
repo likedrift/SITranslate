@@ -150,7 +150,9 @@ export async function generateNotes(
     else body.enable_thinking = false;
   }
   const timeout = AbortSignal.timeout(90000);
-  const combined = AbortSignal.any([signal, timeout]);
+  const headerTimeout = new AbortController();
+  const headerTimer = setTimeout(() => headerTimeout.abort(), 25000);
+  const combined = AbortSignal.any([signal, timeout, headerTimeout.signal]);
   let response: Response;
   try {
     response = await fetch(endpointFor(profile.baseUrl).url, {
@@ -164,28 +166,46 @@ export async function generateNotes(
     });
   } catch {
     if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-    if (timeout.aborted) throw new ProviderError('模型响应超时，请稍后重试。');
+    if (timeout.aborted || headerTimeout.signal.aborted) throw new ProviderError('模型响应超时，请稍后重试。');
     throw new ProviderError('无法连接模型服务，请检查地址、权限或网络。');
+  } finally {
+    clearTimeout(headerTimer);
   }
   if (!response.ok) {
     const snippet = await errorSnippet(response);
-    if (isRateLimitPayload(response.status, snippet)) throw new RateLimitError();
-    if (response.status === 401) throw new ProviderError('API Key 无效，请在设置中更新。');
-    throw new ProviderError(`模型服务暂不可用（${response.status}）。`, response.status >= 500);
+    const messages: Record<number, string> = {
+      400: '模型或请求参数不受支持，请检查模型配置。',
+      401: 'API Key 无效，请在设置中更新。',
+      402: '模型账户余额不足。',
+      403: '服务拒绝访问，请检查账户与权限。',
+      404: '接口地址或模型不存在。',
+      429: '请求过于频繁，请稍后再试。'
+    };
+    if (isRateLimitPayload(response.status, snippet)) throw new RateLimitError(messages[429]);
+    throw new ProviderError(messages[response.status] ?? `模型服务暂不可用（${response.status}）。`, response.status >= 500);
   }
-  let content = '', usage: Record<string, number> = {};
-  if (profile.stream) {
-    ({ content, usage } = await readSSE(response, combined, onText));
-  } else {
-    const raw = await boundedJson(response, combined);
-    content = raw.choices?.[0]?.message?.content ?? '';
-    usage = raw.usage ?? {};
+  let content = '', usage: Record<string, number> = {}, finishReason: string | undefined;
+  try {
+    if (profile.stream) {
+      ({ content, usage, finishReason } = await readSSE(response, combined, onText));
+    } else {
+      const raw = await boundedJson(response, combined);
+      content = raw.choices?.[0]?.message?.content ?? '';
+      usage = raw.usage ?? {};
+      finishReason = raw.choices?.[0]?.finish_reason;
+    }
+  } catch (error) {
+    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+    if (timeout.aborted) throw new ProviderError('模型响应超时，请稍后重试。');
+    throw error;
   }
+  if (finishReason === 'content_filter') throw new ProviderError('模型服务过滤了纪要内容，未返回结果。');
   if (!content.trim()) throw new ProviderError('模型未返回有效纪要内容。');
+  const noteText = finishReason === 'length' ? `${content.trim()}\n\n> 注：本段模型输出达到长度上限，已截断。` : content.trim();
   const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
   const inputTokens = num(usage.prompt_tokens), outputTokens = num(usage.completion_tokens);
   return {
-    content: content.trim(),
+    content: noteText,
     usage: {
       input: inputTokens,
       output: outputTokens,

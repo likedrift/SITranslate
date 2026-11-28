@@ -75,11 +75,17 @@ export function removeVocabItem(list: VocabItem[], id: string): VocabItem[] {
 }
 
 function escapeTSV(text: string): string {
-  return text.replace(/\t/g, ' ').replace(/\r?\n/g, '<br>');
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\t/g, ' ')
+    .replace(/\r?\n/g, '<br>');
 }
 
 function escapeCSV(text: string): string {
-  const safe = text.replace(/\r?\n/g, ' ');
+  let safe = text.replace(/\r?\n/g, ' ');
+  if (/^[=+\-@\t\r]/.test(safe)) safe = `'${safe}`;
   return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

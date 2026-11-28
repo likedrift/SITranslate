@@ -23,6 +23,13 @@ export interface TranscriptSession {
 
 export const MAX_TRANSCRIPT_ENTRIES = 5000;
 export const MAX_TRANSCRIPT_SESSIONS = 10;
+/** Hard JSON budget (~3.5 MB) to keep transcript persistence safely inside chrome.storage.local's 10 MB quota. */
+export const MAX_TRANSCRIPT_BYTES = 3_500_000;
+
+const capId = (raw: string | undefined, fallback: string) => {
+  const s = (raw ?? '').trim().slice(0, 128);
+  return s || fallback;
+};
 
 export function formatClock(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -55,7 +62,7 @@ export function createSession(input: {
 }): TranscriptSession {
   const now = input.now ?? Date.now();
   return {
-    id: input.id?.trim() || crypto.randomUUID(),
+    id: capId(input.id, crypto.randomUUID()),
     title: (input.title || '未命名视频').trim().slice(0, 160),
     url: (input.url || '').trim().slice(0, 512),
     sourceType: input.sourceType,
@@ -79,9 +86,12 @@ export function recordTranscriptEntry(
   const startMs = Math.max(0, Math.floor(Number.isFinite(input.startMs) ? input.startMs : 0));
   const defaultEnd = startMs + Math.min(8000, Math.max(1800, translation.length * 140));
   const endMs = Math.max(startMs + 500, Math.floor(Number.isFinite(input.endMs) ? input.endMs! : defaultEnd));
-  const id = input.id?.trim() || `${startMs}-${session.entries.length + 1}`;
+  const id = capId(input.id, `${startMs}-${session.entries.length + 1}`);
 
-  const byId = session.entries.find(e => e.id === id);
+  let byId: TranscriptEntry | undefined;
+  for (let i = session.entries.length - 1; i >= 0; i--) {
+    if (session.entries[i].id === id) { byId = session.entries[i]; break; }
+  }
   if (byId) {
     byId.source = source || byId.source;
     byId.translation = translation || byId.translation;
@@ -128,9 +138,24 @@ export function recordTranscriptEntry(
   return entry;
 }
 
-export function upsertTranscriptSession(sessions: TranscriptSession[], current: TranscriptSession): TranscriptSession[] {
-  const next = [current, ...sessions.filter(s => s.id !== current.id)];
-  return next.slice(0, MAX_TRANSCRIPT_SESSIONS);
+export function enforceTranscriptBudget(sessions: TranscriptSession[], maxBytes = MAX_TRANSCRIPT_BYTES): TranscriptSession[] {
+  const list = sessions.slice(0, MAX_TRANSCRIPT_SESSIONS);
+  const byteSize = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+  while (list.length > 1 && byteSize(list) > maxBytes) {
+    list.pop();
+  }
+  if (list.length === 1 && byteSize(list) > maxBytes) {
+    const active = list[0];
+    while (active.entries.length > 1 && byteSize(list) > maxBytes) {
+      active.entries.splice(0, Math.max(1, Math.floor(active.entries.length * 0.15)));
+    }
+  }
+  return list;
+}
+
+export function upsertTranscriptSession(sessions: TranscriptSession[], current: TranscriptSession, maxBytes = MAX_TRANSCRIPT_BYTES): TranscriptSession[] {
+  const next = [current, ...sessions.filter(s => s.id !== current.id)].slice(0, MAX_TRANSCRIPT_SESSIONS);
+  return enforceTranscriptBudget(next, maxBytes);
 }
 
 function renderEntryText(entry: TranscriptEntry, mode: TranscriptExportMode): string {

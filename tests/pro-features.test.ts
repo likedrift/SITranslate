@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { signLicenseToken, verifyLicenseToken, toBase64Url, hasProFeature } from '../src/core/license.ts';
+import { signLicenseToken, verifyLicenseToken, toBase64Url, hasProFeature, effectiveLicenseStatus, OFFICIAL_PUBLIC_KEY_B64URL } from '../src/core/license.ts';
 import { exportBackup, importBackup } from '../src/core/backup.ts';
 import { DEFAULT_SETTINGS } from '../src/core/types.ts';
 import { DEFAULT_SPEECH } from '../src/core/speech.ts';
 import { DEFAULT_CAPTION } from '../src/core/caption-layout.ts';
 import { DEFAULT_GLOSSARIES, activeGlossary, deleteGlossary, normalizeGlossaries, upsertGlossary } from '../src/core/glossary.ts';
 import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabItem } from '../src/core/vocab.ts';
-import { buildSummaryChunks, buildSummaryPrompt, createSession, exportMarkdown, exportSRT, exportText, exportVTT, formatClock, formatSrtTime, recordTranscriptEntry, upsertTranscriptSession } from '../src/core/transcript.ts';
+import { buildSummaryChunks, buildSummaryPrompt, createSession, enforceTranscriptBudget, exportMarkdown, exportSRT, exportText, exportVTT, formatClock, formatSrtTime, recordTranscriptEntry, upsertTranscriptSession } from '../src/core/transcript.ts';
 import { detectPlayerSite, isSupportedPlayerPage, isYouTubePage } from '../src/core/player.ts';
 
 test('Ed25519 offline license signs, verifies lifetime/annual/expired tokens, and rejects tampering', async () => {
@@ -130,4 +130,78 @@ test('player site detection supports YouTube, Bilibili and Twitch while rejectin
   for (const bad of ['http://www.youtube.com/watch?v=1', 'https://youtube.com.evil.test/watch', 'https://bilibili.com.evil.test/', 'https://example.com']) {
     assert.equal(isSupportedPlayerPage(bad), false);
   }
+});
+
+test('audit regressions: default Ed25519 key imports cleanly, exp overflow guarded, dynamic expiry, quota budget, strict KDF, and CSV/Anki escaping', async () => {
+  // 1. Default OFFICIAL_PUBLIC_KEY_B64URL is a valid 32-byte Ed25519 raw key (no DataError when verifying without override).
+  assert.equal(Buffer.from(OFFICIAL_PUBLIC_KEY_B64URL, 'base64url').length, 32);
+  const pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair;
+  const foreignToken = await signLicenseToken({ v: 1, id: 'ord-foreign', plan: 'lifetime', iat: 1_760_000_000 }, pair.privateKey);
+  const rejected = await verifyLicenseToken(foreignToken, { nowSec: 1_760_000_010 });
+  assert.equal(rejected.active, false);
+  assert.equal(rejected.state, 'invalid');
+  assert.match(rejected.message, /签名校验未通过/);
+
+  // 2. Oversized exp is rejected by signLicenseToken and guarded in verifyLicenseToken without Date RangeError.
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  const publicKeyB64 = toBase64Url(pubRaw);
+  await assert.rejects(signLicenseToken({ v: 1, id: 'ord-huge', plan: 'annual', iat: 1_760_000_000, exp: 9e15 }, pair.privateKey), /载荷格式无效/);
+  const forgedBody = toBase64Url(new TextEncoder().encode(JSON.stringify({ v: 1, id: 'ord-huge', plan: 'annual', iat: 1_760_000_000, exp: 9e15 })));
+  const forgedSig = toBase64Url(new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(`SI1.${forgedBody}`))));
+  const hugeRes = await verifyLicenseToken(`SI1.${forgedBody}.${forgedSig}`, { nowSec: 1_760_000_010, publicKeyB64 });
+  assert.equal(hugeRes.active, false);
+  assert.equal(hugeRes.state, 'invalid');
+
+  const annual = await signLicenseToken({ v: 1, id: 'ord-dyn', plan: 'annual', iat: 1_760_000_000, exp: 1_760_001_000 }, pair.privateKey);
+  const activeStatus = await verifyLicenseToken(annual, { nowSec: 1_760_000_500, publicKeyB64 });
+  assert.equal(effectiveLicenseStatus(activeStatus, 1_760_000_800).active, true);
+  const expiredRuntime = effectiveLicenseStatus(activeStatus, 1_760_002_000);
+  assert.equal(expiredRuntime.active, false);
+  assert.equal(expiredRuntime.state, 'expired');
+
+  // 3. Transcript ID capping and storage byte budget enforcement.
+  const longId = 's'.repeat(500);
+  const s1 = createSession({ id: longId, title: 'S1', url: 'https://a.test', sourceType: 'track', now: 100 });
+  assert.equal(s1.id.length, 128);
+  recordTranscriptEntry(s1, { id: 'e'.repeat(500), startMs: 0, endMs: 1000, source: 'a'.repeat(500), translation: '译'.repeat(500), now: 100 });
+  assert.equal(s1.entries[0].id.length, 128);
+  const s2 = createSession({ id: 's2', title: 'S2', url: 'https://b.test', sourceType: 'track', now: 200 });
+  recordTranscriptEntry(s2, { startMs: 0, endMs: 1000, source: 'b'.repeat(500), translation: '译'.repeat(500), now: 200 });
+  const budgeted = enforceTranscriptBudget([s2, s1], 2500);
+  assert.equal(budgeted.length, 1);
+  assert.equal(budgeted[0].id, 's2');
+
+  // 4. Strict KDF/cipher validation and distinct validation errors in backup.ts.
+  const validBundle = { settings: structuredClone(DEFAULT_SETTINGS), speechSettings: { ...DEFAULT_SPEECH }, captionLayout: structuredClone(DEFAULT_CAPTION) };
+  const encJson = await exportBackup(validBundle, { mode: 'encrypted', passphrase: 'valid-passphrase' });
+  const parsedEnc = JSON.parse(encJson);
+  await assert.rejects(importBackup(JSON.stringify({ ...parsedEnc, kdf: { ...parsedEnc.kdf, iterations: 150000.5 } }), 'valid-passphrase'), /不支持的密钥派生或加密参数/);
+  await assert.rejects(importBackup(JSON.stringify({ ...parsedEnc, cipher: { ...parsedEnc.cipher, name: 'AES-CBC' } }), 'valid-passphrase'), /不支持的密钥派生或加密参数/);
+  await assert.rejects(importBackup(JSON.stringify({ ...parsedEnc, cipher: { ...parsedEnc.cipher, iv: 'AAAA' } }), 'valid-passphrase'), /参数长度无效/);
+  // Encrypt an invalid inner payload directly to verify importBackup surfaces validateSettings error instead of "口令错误".
+  const brokenSettings = structuredClone(DEFAULT_SETTINGS);
+  brokenSettings.profiles[0].baseUrl = 'ftp://invalid.example.com';
+  const salt = new Uint8Array(16).fill(7);
+  const iv = new Uint8Array(12).fill(9);
+  const baseKey = await crypto.subtle.importKey('raw', new TextEncoder().encode('valid-passphrase'), 'PBKDF2', false, ['deriveKey']);
+  const aesKey = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 10000, hash: 'SHA-256' }, baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, new TextEncoder().encode(JSON.stringify({ ...validBundle, settings: brokenSettings }))));
+  const brokenEnc = JSON.stringify({ format: 'si-translate-backup', version: 1, mode: 'encrypted', createdAt: new Date().toISOString(), kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: 10000, salt: toBase64Url(salt) }, cipher: { name: 'AES-GCM', iv: toBase64Url(iv), data: toBase64Url(ct) } });
+  await assert.rejects(importBackup(brokenEnc, 'valid-passphrase'), /HTTPS/);
+
+  // 5. CSV formula injection neutralization and Anki HTML escaping.
+  const dangerous = addVocabItem([], {
+    term: '=CMD|"/C calc"!A0',
+    translation: '<img src=x onerror=alert(1)>\nline2',
+    context: '+1+1',
+    sourceUrl: 'https://example.com',
+    sourceTitle: '@title'
+  }).items;
+  const csv = exportVocabCSV(dangerous);
+  assert.ok(csv.includes('"\'=CMD|""/C calc""!A0"'));
+  assert.ok(csv.includes(",'+1+1,"));
+  assert.ok(csv.includes(",'@title,"));
+  const anki = exportVocabAnkiTSV(dangerous);
+  assert.ok(!anki.includes('<img'));
+  assert.ok(anki.includes('&lt;img src=x onerror=alert(1)&gt;<br>line2'));
 });

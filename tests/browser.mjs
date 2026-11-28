@@ -519,6 +519,42 @@ try{
     assert.doesNotMatch(await popup.locator('body').innerText(),/Cannot read properties/);
     await bare.close();
   });
+  await step('Backup import preserves unique language options, Bilibili controls mount and translate DOM captions, and SidePanel updates incrementally',async()=>{
+    // 1. Export + re-import backup through real options UI file input and verify #target options do not duplicate.
+    const exported=await rpc('backup:export',{mode:'redacted'});
+    const beforeCount=await ui.locator('#target option').count();
+    await ui.locator('#backup-file').setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(exported.json,'utf8')});
+    await until(async()=>(await ui.locator('#data-feedback').textContent()??'').includes('已导入'));
+    assert.equal(await ui.locator('#target option').count(),beforeCount);
+    // Restore test API key after redacted import.
+    const restored=await rpc('settings:get');restored.profiles[0].apiKey='test-key-not-a-real-secret';await rpc('settings:save',{settings:restored});
+
+    // 2. Bilibili player controls & DOM subtitle adapter.
+    const biliHtml=`<!doctype html><html><body><div class="bpx-player-container"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="bpx-player-subtitle-panel-text"></div><div class="bpx-player-control-bottom-right"><button class="bpx-player-ctrl-btn">CC</button></div></div></body></html>`;
+    await context.route('https://www.bilibili.com/video/*',route=>route.fulfill({contentType:'text/html',body:biliHtml}));
+    await page.goto('https://www.bilibili.com/video/BV1audit123');await activate();
+    const controls=page.locator('#si-player-controls'),toggle=controls.locator('#toggle'),captions=controls.locator('#captions');
+    await until(async()=>await controls.count()===1);
+    assert.equal(await controls.evaluate(el=>el.parentElement.className),'bpx-player-control-bottom-right');
+    await toggle.click();await until(async()=>await captions.isEnabled());
+    await captions.focus();await page.keyboard.press('Enter');await until(async()=>await captions.getAttribute('aria-checked')==='true');
+    await page.locator('.bpx-player-subtitle-panel-text').evaluate(el=>el.textContent='Hello world.');
+    await until(async()=>(await captionText()).includes('你好，世界。'));
+
+    // 3. SidePanel incremental DOM update preserves node identity and starring syncs vocab.
+    const sp=await context.newPage();await sp.setViewportSize({width:360,height:640});await sp.emulateMedia({colorScheme:'dark'});
+    await sp.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await until(async()=>(await sp.locator('#timeline-list .sp-entry').count())>=1);
+    await sp.locator('#timeline-list .sp-entry').first().evaluate(el=>{el.dataset.auditMarker='kept';});
+    await page.locator('.bpx-player-subtitle-panel-text').evaluate(el=>el.textContent='English and 日本語 mixed.');
+    await until(async()=>(await sp.locator('#timeline-list').textContent()??'').includes('英语和日语混合。'));
+    assert.equal(await sp.locator('#timeline-list .sp-entry[data-audit-marker="kept"]').count(),1,'Incremental render must preserve existing timeline entry DOM node');
+    await sp.locator('#timeline-list .sp-entry [data-role="star"]').first().click();
+    await until(async()=>await sp.locator('#timeline-list .sp-entry [data-role="star"]').first().textContent()==='★ 已藏');
+    assert.ok(Number(await sp.locator('#vocab-count').textContent())>=1);
+    await sp.close();
+    await videoAct('stop');await context.unroute('https://www.bilibili.com/video/*');
+  });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));
   console.log(`${results.length} browser tests passed. Screenshots and performance report: artifacts/`);
 }catch(error){await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results,error:error.stack,browserErrors},null,2));await page.screenshot({path:'artifacts/failure.png'}).catch(()=>{});throw error;}

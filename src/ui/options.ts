@@ -3,16 +3,16 @@ import type {CaptionLayout} from '../core/caption-layout';
 import type {GlossaryStore} from '../core/glossary';
 import type {LicenseStatus} from '../core/license';
 import {endpointFor,validateSettings} from '../core/validation';
-import {rpc,el,value,check,languageOptions,sitePattern} from './client';
+import {rpc,el,value,check,languageOptions,sitePattern,openSidePanelDirect} from './client';
 import {normalizeSpeech,isStreaming,speechStatusOrIdle,vadSilenceMs,type SpeechSettings} from '../core/speech';
-let settings:Settings,editing='',origins:string[]=[],dirty=false,ready=false,speechReady=false;
+let settings:Settings,editing='',origins:string[]=[],dirty=false,ready=false,speechReady=false,currentWindowId:number|undefined;
 el('app-version').textContent=`VERSION ${chrome.runtime.getManifest().version}`;
 function setNavDirty(hash:string,on:boolean){
   const link=document.querySelector<HTMLAnchorElement>(`.nav-link[href="${hash}"]`);
   if(link)link.classList.toggle('has-dirty',on);
 }
 function feedback(text:string,state=''){const node=el('feedback');node.textContent=text;node.className=state;}
-function markDirty(text='有未保存的修改。'){dirty=true;setNavDirty('#providers',true);feedback(text,'dirty');}
+function markDirty(text='有未保存的修改。'){dirty=true;setNavDirty('#providers',true);el('save-bar').classList.add('is-dirty');feedback(text,'dirty');}
 function localStatus(id:string,text:string,state=''){const node=el(id);node.textContent=text;node.className=state?`field-status ${state}`:'field-status';}
 function speechStatus(text:string,state=''){setNavDirty('#speech',state==='dirty');localStatus('speech-feedback',text,state);}
 function paintCaptionOriginal(showOriginal:boolean){el<HTMLInputElement>('caption-original').checked=showOriginal;}
@@ -70,7 +70,7 @@ async function persist(candidate:Settings,grant:Promise<boolean>){
   await rpc('settings:save',{settings:candidate});
   settings=await rpc<Settings>('settings:get');
   if(!settings.profiles.some(profile=>profile.id===editing))editing=settings.activeProfileId;
-  dirty=false;setNavDirty('#providers',false);applyReading();fillProfile();feedback('设置已保存。','success');
+  dirty=false;setNavDirty('#providers',false);el('save-bar').classList.remove('is-dirty');applyReading();fillProfile();feedback('设置已保存。','success');
 }
 // Permission requests are invoked synchronously from the submit/click handlers.
 function save(){const candidate=gather();const required=[...new Set(candidate.profiles.map(profile=>endpointFor(profile.baseUrl).permission))];const grant=chrome.permissions.request({origins:required});return persist(candidate,grant);}
@@ -102,9 +102,16 @@ const PROVIDER_PRESETS:Record<string,Omit<Profile,'id'|'apiKey'>>={
 document.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach(btn=>btn.addEventListener('click',()=>{
   if(!settings)return;capture();
   const preset=PROVIDER_PRESETS[btn.dataset.preset??''];if(!preset)return;
+  const current=settings.profiles.find(p=>p.id===editing);
+  if(current&&!current.apiKey.trim()&&settings.profiles.length===1){
+    Object.assign(current,{...preset,apiKey:''});
+    settings.activeProfileId=current.id;
+    fillProfile();markDirty(`已载入 ${preset.name} 预设，填写 API Key 后保存。`);
+    return;
+  }
   if(settings.profiles.length>=12){feedback('最多保存 12 个服务配置。','error');return;}
   const profile:Profile={id:crypto.randomUUID(),apiKey:'',...preset};
-  settings.profiles.push(profile);editing=profile.id;fillProfile();markDirty(`已载入 ${preset.name} 预设，填写 API Key 后保存。`);
+  settings.profiles.push(profile);settings.activeProfileId=profile.id;editing=profile.id;fillProfile();markDirty(`已新增并设为默认：${preset.name}，填写 API Key 后保存。`);
 }));
 el('is-active').addEventListener('change',()=>{
   if(!settings)return;
@@ -192,6 +199,7 @@ function paintSpeech(speech:SpeechSettings){
 }
 async function init(){
   try{
+    chrome.windows?.getCurrent().then(win=>{currentWindowId=win.id;}).catch(()=>{});
     settings=await rpc<Settings>('settings:get');editing=settings.activeProfileId;
     languageOptions(el<HTMLSelectElement>('target'));applyReading();fillProfile();ready=true;
     try{paintSpeech(await rpc<SpeechSettings>('speech:settings-get'));}catch(error){speechStatus(error instanceof Error?error.message:'无法读取语音配置。','error');}
@@ -270,6 +278,7 @@ requestAnimationFrame(()=>requestAnimationFrame(syncNav));
 
 // Multi-glossary packs, encrypted config backup, and Ed25519 offline Pro license
 let glossaryStore:GlossaryStore|undefined;
+let creatingGlossary=false;
 function renderGlossaries(){
   if(!glossaryStore)return;
   const sel=el<HTMLSelectElement>('glossary-list');
@@ -285,39 +294,52 @@ function renderGlossaries(){
 async function refreshGlossaries(){
   const res=await rpc<{store:GlossaryStore}>('glossary:get');
   glossaryStore=res.store;
+  creatingGlossary=false;
   renderGlossaries();
 }
+function clearSpeechContextDirty(){
+  setNavDirty('#speech',false);
+  const node=el('speech-feedback');
+  if(node.classList.contains('dirty')){node.textContent='';node.className='field-status';}
+}
 el('glossary-list').addEventListener('change',async()=>{
+  creatingGlossary=false;
   try{
     glossaryStore=await rpc<GlossaryStore>('glossary:select',{id:value('glossary-list')});
     renderGlossaries();
     const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
     if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
+    clearSpeechContextDirty();
     localStatus('glossary-feedback',`已切换至术语包「${active?.name??''}」。`,'success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换术语包失败。','error');}
 });
-el('glossary-new').addEventListener('click',async()=>{
-  const name=value('glossary-name').trim()||`场景术语 ${(glossaryStore?.profiles.length??1)+1}`;
-  try{
-    glossaryStore=await rpc<GlossaryStore>('glossary:save',{name,terms:value('speech-context').trim()});
-    renderGlossaries();
-    localStatus('glossary-feedback',`已新建术语包「${name}」。`,'success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'新建术语包失败。','error');}
+el('glossary-new').addEventListener('click',()=>{
+  creatingGlossary=true;
+  el<HTMLInputElement>('glossary-name').value='';
+  el<HTMLTextAreaElement>('speech-context').value='';
+  el<HTMLButtonElement>('glossary-delete').disabled=true;
+  el<HTMLInputElement>('glossary-name').focus();
+  localStatus('glossary-feedback','请输入新术语包名称和词条，再点击「保存包」。','dirty');
 });
 el('glossary-save').addEventListener('click',async()=>{
-  const id=value('glossary-list'),name=value('glossary-name').trim();
+  const id=creatingGlossary?undefined:value('glossary-list');
+  const name=value('glossary-name').trim()||(creatingGlossary?`场景术语 ${(glossaryStore?.profiles.length??1)+1}`:'');
   try{
-    glossaryStore=await rpc<GlossaryStore>('glossary:save',{id,name,terms:value('speech-context').trim()});
+    glossaryStore=await rpc<GlossaryStore>('glossary:save',{...(id?{id}:{}),name,terms:value('speech-context').trim()});
+    creatingGlossary=false;
     renderGlossaries();
-    localStatus('glossary-feedback','当前术语包已保存并同步到实时语音。','success');
+    clearSpeechContextDirty();
+    localStatus('glossary-feedback',id?'当前术语包已保存并同步到实时语音。':`已新建并启用术语包「${name}」。`,'success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'保存术语包失败。','error');}
 });
 el('glossary-delete').addEventListener('click',async()=>{
+  if(creatingGlossary){creatingGlossary=false;renderGlossaries();localStatus('glossary-feedback','已取消新建。');return;}
   try{
     glossaryStore=await rpc<GlossaryStore>('glossary:delete',{id:value('glossary-list')});
     renderGlossaries();
     const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
     if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
+    clearSpeechContextDirty();
     localStatus('glossary-feedback','已删除该术语包。','success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'删除术语包失败。','error');}
 });
@@ -348,9 +370,14 @@ el('backup-file').addEventListener('change',async()=>{
   if(!file)return;
   try{
     const rawJson=await file.text();
-    const res=await rpc<{mode:string;profiles:number;vocabCount:number}>('backup:import',{rawJson,passphrase:value('backup-passphrase')});
+    const res=await rpc<{mode:string;profiles:number;vocabCount:number;missingOrigins?:string[]}>('backup:import',{rawJson,passphrase:value('backup-passphrase')});
     await init();
-    localStatus('data-feedback',`已导入${res.mode==='encrypted'?'加密':'脱敏'}备份（${res.profiles} 个模型配置，${res.vocabCount} 条生词）。`,'success');
+    if(res.missingOrigins?.length){
+      localStatus('data-feedback',`已导入${res.mode==='encrypted'?'加密':'脱敏'}备份（${res.profiles} 个配置，${res.vocabCount} 条生词）。有 ${res.missingOrigins.length} 个接口域名尚未授权，请点击底部「保存设置」授权。`,'dirty');
+      markDirty('导入的接口域名需要点击「保存设置」授予访问权限。');
+    }else{
+      localStatus('data-feedback',`已导入${res.mode==='encrypted'?'加密':'脱敏'}备份（${res.profiles} 个模型配置，${res.vocabCount} 条生词）。`,'success');
+    }
   }catch(err){localStatus('data-feedback',err instanceof Error?err.message:'导入失败。','error');}
 });
 
@@ -379,4 +406,6 @@ el('license-deactivate').addEventListener('click',async()=>{
   }catch(err){localStatus('pro-feedback',err instanceof Error?err.message:'操作失败。','error');}
 });
 el('open-welcome').addEventListener('click',()=>void rpc('onboarding:open').catch(()=>{}));
-el('open-sidepanel-opt').addEventListener('click',()=>void rpc('sidepanel:open').catch(()=>{}));
+el('open-sidepanel-opt').addEventListener('click',()=>{
+  void openSidePanelDirect(currentWindowId!==undefined?{windowId:currentWindowId}:undefined).catch(()=>{});
+});

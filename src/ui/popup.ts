@@ -1,5 +1,5 @@
 import {EMPTY_STATUS,EMPTY_VIDEO_STATUS,isPageStatus,isVideoStatus,type Settings,type PageStatus,type VideoStatus} from '../core/types';
-import {rpc,el,value,languageOptions,sitePattern} from './client';
+import {rpc,el,value,languageOptions,sitePattern,openSidePanelDirect} from './client';
 import {speechStatusOrIdle,type SpeechStatus} from '../core/speech';
 import type {CaptionLayout} from '../core/caption-layout';
 import {PAUSE_SCROLL_POPUP_NOTE,STREAM_OFF_WARNING} from '../core/live-hints';
@@ -72,10 +72,13 @@ function paintVideoUnavailable(message:string){
 async function refreshVideo(){try{paintVideo(await rpc<VideoStatus>('video:status'));}catch(err){paintVideoUnavailable(err instanceof Error?err.message:'无法读取字幕状态。');}}
 async function videoAction(action:string){try{error('');await preferences();paintVideo(await rpc<VideoStatus>('video:action',{action,bilingual:el<HTMLInputElement>('video-bilingual').checked}));}catch(err){error(err instanceof Error?err.message:'无法操作视频字幕。');}}
 for(const [id,action] of [['video-start','start'],['video-stop','stop'],['video-retry','retry']])el(id).addEventListener('click',()=>void videoAction(action));
-el('video-bilingual').addEventListener('change',()=>void videoAction('display'));
+el('video-bilingual').addEventListener('change',()=>void rpc('caption:save',{patch:{showOriginal:el<HTMLInputElement>('video-bilingual').checked}}).catch(err=>error(err instanceof Error?err.message:'无法保存字幕显示设置。')));
 async function action(action:string){busy=true;error('');el<HTMLButtonElement>('translate').disabled=true;try{await preferences();await rpc('tab:action',{action});await refresh();}catch(err){error(err instanceof Error?err.message:'操作失败。');}finally{busy=false;el<HTMLButtonElement>('translate').disabled=false;}}
 el('settings').addEventListener('click',()=>chrome.runtime.openOptionsPage());
-el('open-sidepanel').addEventListener('click',()=>void rpc('sidepanel:open').then(()=>window.close()).catch(err=>error(err instanceof Error?err.message:'无法打开侧边栏。')));
+el('open-sidepanel').addEventListener('click',()=>{
+  const target=currentTab?.id!==undefined?{tabId:currentTab.id}:currentTab?.windowId!==undefined?{windowId:currentTab.windowId}:undefined;
+  void openSidePanelDirect(target).then(()=>window.close()).catch(err=>error(err instanceof Error?err.message:'无法打开侧边栏。'));
+});
 el('setup-action').addEventListener('click',()=>chrome.runtime.openOptionsPage());
 el('open-welcome').addEventListener('click',()=>void rpc('onboarding:open').catch(()=>{}));
 el('shortcut-key').addEventListener('click',()=>void chrome.tabs.create({url:'chrome://extensions/shortcuts'}));
@@ -102,20 +105,35 @@ async function paintShortcut(){
     el('shortcut-key').textContent=key||'未绑定快捷键';
   }catch{}
 }
+function syncSettingsUI(s:Settings){
+  settings=s;
+  el<HTMLSelectElement>('target').value=settings.target;
+  const profileSelect=el<HTMLSelectElement>('profile');
+  profileSelect.replaceChildren();
+  for(const p of settings.profiles){const option=document.createElement('option');option.value=p.id;option.textContent=p.name;profileSelect.append(option);}
+  profileSelect.value=settings.activeProfileId;
+  const radio=document.querySelector(`input[name="display"][value="${settings.display}"]`) as HTMLInputElement|null;
+  if(radio)radio.checked=true;
+  paintStreamWarning();
+}
 async function init(){
   [currentTab]=await chrome.tabs.query({active:true,currentWindow:true});
   void paintShortcut();
-  languageOptions(el<HTMLSelectElement>('target'));settings=await rpc<Settings>('settings:get');el<HTMLSelectElement>('target').value=settings.target;
-  for(const p of settings.profiles){const option=document.createElement('option');option.value=p.id;option.textContent=p.name;el('profile').append(option);}el<HTMLSelectElement>('profile').value=settings.activeProfileId;
-  (document.querySelector(`input[name="display"][value="${settings.display}"]`)as HTMLInputElement).checked=true;
-  const active=settings.profiles.find(p=>p.id===settings.activeProfileId);if(!active?.apiKey)error('请先在设置中填写 API Key 和模型。');
-  paintStreamWarning();
+  languageOptions(el<HTMLSelectElement>('target'));
+  const [loadedSettings,localFlags]=await Promise.all([rpc<Settings>('settings:get'),chrome.storage.local.get('onboardingPending')]);
+  syncSettingsUI(loadedSettings);
+  const active=settings.profiles.find(p=>p.id===settings.activeProfileId);
+  if(!active?.apiKey){
+    error(localFlags.onboardingPending?'首次使用请先配置 API Key，或点击下方 30 秒新手引导。':'请先在设置中填写 API Key 和模型。');
+  }else if(localFlags.onboardingPending){
+    void chrome.storage.local.set({onboardingPending:false});
+  }
   await refresh();
   await refreshSelection();
   await refreshVideo();
   paintCaption(await rpc<CaptionLayout>('caption:get'));
 }
-chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.settings?.newValue){settings=changes.settings.newValue;paintStreamWarning();}});
+chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.settings?.newValue){syncSettingsUI(changes.settings.newValue);}});
 chrome.permissions.onAdded.addListener(()=>void refreshSelection());
 chrome.permissions.onRemoved.addListener(()=>void refreshSelection());
 void init().catch(err=>error(err.message));

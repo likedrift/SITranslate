@@ -125,19 +125,39 @@ export async function importBackup(
   }
   const secret = passphrase?.trim() ?? '';
   if (!secret) throw new Error('此备份已加密，请输入解密口令。');
-  if (parsed.kdf.name !== 'PBKDF2' || parsed.kdf.hash !== 'SHA-256' || parsed.kdf.iterations < 10_000 || parsed.kdf.iterations > 2_000_000) {
-    throw new Error('不支持的密钥派生参数。');
+  if (
+    parsed.kdf.name !== 'PBKDF2' ||
+    parsed.kdf.hash !== 'SHA-256' ||
+    !Number.isSafeInteger(parsed.kdf.iterations) ||
+    parsed.kdf.iterations < 10_000 ||
+    parsed.kdf.iterations > 2_000_000 ||
+    parsed.cipher.name !== 'AES-GCM'
+  ) {
+    throw new Error('不支持的密钥派生或加密参数。');
   }
+  let salt: Uint8Array, iv: Uint8Array, data: Uint8Array;
   try {
-    const salt = fromBase64Url(parsed.kdf.salt);
-    const iv = fromBase64Url(parsed.cipher.iv);
-    const data = fromBase64Url(parsed.cipher.data);
+    salt = fromBase64Url(parsed.kdf.salt);
+    iv = fromBase64Url(parsed.cipher.iv);
+    data = fromBase64Url(parsed.cipher.data);
+  } catch {
+    throw new Error('加密备份编码格式无效。');
+  }
+  if (salt.length < 16 || iv.length !== 12 || data.length < 16) {
+    throw new Error('加密备份参数长度无效。');
+  }
+  let plaintext: ArrayBuffer;
+  try {
     const key = await deriveKey(secret, salt, parsed.kdf.iterations);
-    const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, data as BufferSource);
-    const bundle = validateBundle(JSON.parse(new TextDecoder().decode(decrypted)));
-    return { mode: 'encrypted', bundle };
-  } catch (err) {
-    if (err instanceof Error && /设置|语音|备份|格式/.test(err.message)) throw err;
+    plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, data as BufferSource);
+  } catch {
     throw new Error('口令错误或备份文件已损坏，无法解密。');
   }
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(new TextDecoder().decode(plaintext));
+  } catch {
+    throw new Error('解密后的备份数据格式无效。');
+  }
+  return { mode: 'encrypted', bundle: validateBundle(decoded) };
 }
