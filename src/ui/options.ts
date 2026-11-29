@@ -1,6 +1,6 @@
 import {type Settings,type Profile,type TranslationResult} from '../core/types';
 import type {CaptionLayout} from '../core/caption-layout';
-import type {GlossaryStore} from '../core/glossary';
+import type {ContextDraft,ContextStyle,GlossaryStore} from '../core/glossary';
 import type {LicenseStatus} from '../core/license';
 import {endpointFor,validateSettings} from '../core/validation';
 import {rpc,el,value,check,languageOptions,sitePattern,openSidePanelDirect} from './client';
@@ -214,6 +214,7 @@ chrome.storage.onChanged.addListener((changes,area)=>{
   if(area!=='local'||!settings)return;
   if(changes.captionLayout?.newValue&&typeof changes.captionLayout.newValue.showOriginal==='boolean')paintCaptionOriginal(changes.captionLayout.newValue.showOriginal);
   if(changes.selectionOrigins){origins=changes.selectionOrigins.newValue??[];void renderOrigins();}
+  if(changes.glossaryStore?.newValue&&!creatingGlossary){glossaryStore=changes.glossaryStore.newValue;renderGlossaries();}
   if(changes.settings?.newValue&&!dirty){settings=changes.settings.newValue;if(!settings.profiles.some(profile=>profile.id===editing))editing=settings.activeProfileId;applyReading();fillProfile();}
 });
 chrome.permissions.onAdded.addListener(()=>void renderOrigins());
@@ -233,7 +234,11 @@ async function saveSpeech(test=false){
 }
 el('speech-form').addEventListener('submit',event=>{event.preventDefault();void saveSpeech();});
 el('speech-test').addEventListener('click',()=>void saveSpeech(true));
-el('speech-form').addEventListener('input',()=>{if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');});
+el('speech-form').addEventListener('input',event=>{
+  const id=(event.target as HTMLElement)?.id;
+  if(['glossary-name','glossary-background','glossary-style','context-hint','context-enabled'].includes(id))return;
+  if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');
+});
 el('speech-vad').addEventListener('change',()=>{if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');});
 el('speech-profile').addEventListener('change',()=>{if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');});
 function speechModelHelp(){const streaming=isStreaming(value('speech-model').trim());el<HTMLTextAreaElement>('speech-context').maxLength=streaming?400:2000;el('speech-context-help').textContent=streaming?'3.1 Streaming 最多 400 字。直播翻译会附上精简后的同一段。':'原版术语最多 2000 字。直播翻译会附上精简后的同一段。';el('speech-address-help').textContent=streaming?'3.1 需要业务空间地址。填写 Workspace ID 后自动生成，Key 须匹配地域和业务空间。':'可使用默认地址或业务空间地址，Key 须匹配地域。';}
@@ -276,7 +281,7 @@ window.addEventListener('resize',syncNav);
 syncNav();
 requestAnimationFrame(()=>requestAnimationFrame(syncNav));
 
-// Multi-glossary packs, encrypted config backup, and Ed25519 offline Pro license
+// Multi-glossary scene context packs, encrypted config backup, and Ed25519 offline Pro license
 let glossaryStore:GlossaryStore|undefined;
 let creatingGlossary=false;
 function renderGlossaries(){
@@ -288,7 +293,10 @@ function renderGlossaries(){
   }
   sel.value=glossaryStore.activeId;
   const current=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId)??glossaryStore.profiles[0];
+  el<HTMLInputElement>('context-enabled').checked=glossaryStore.enabled!==false;
   el<HTMLInputElement>('glossary-name').value=current?.name??'';
+  el<HTMLTextAreaElement>('glossary-background').value=current?.background??'';
+  el<HTMLSelectElement>('glossary-style').value=current?.style??'natural';
   el<HTMLButtonElement>('glossary-delete').disabled=glossaryStore.profiles.length<=1;
 }
 async function refreshGlossaries(){
@@ -302,6 +310,14 @@ function clearSpeechContextDirty(){
   const node=el('speech-feedback');
   if(node.classList.contains('dirty')){node.textContent='';node.className='field-status';}
 }
+el('context-enabled').addEventListener('change',async()=>{
+  const enabled=el<HTMLInputElement>('context-enabled').checked;
+  try{
+    glossaryStore=await rpc<GlossaryStore>('glossary:toggle',{enabled});
+    renderGlossaries();
+    localStatus('glossary-feedback',enabled?'已启用当前场景背景（作用于字幕、语音与网页翻译）。':'已暂停使用场景背景。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换场景背景失败。','error');}
+});
 el('glossary-list').addEventListener('change',async()=>{
   creatingGlossary=false;
   try{
@@ -310,27 +326,32 @@ el('glossary-list').addEventListener('change',async()=>{
     const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
     if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
     clearSpeechContextDirty();
-    localStatus('glossary-feedback',`已切换至术语包「${active?.name??''}」。`,'success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换术语包失败。','error');}
+    localStatus('glossary-feedback',`已切换至场景包「${active?.name??''}」。`,'success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换场景包失败。','error');}
 });
 el('glossary-new').addEventListener('click',()=>{
   creatingGlossary=true;
   el<HTMLInputElement>('glossary-name').value='';
+  el<HTMLTextAreaElement>('glossary-background').value='';
+  el<HTMLSelectElement>('glossary-style').value='natural';
   el<HTMLTextAreaElement>('speech-context').value='';
   el<HTMLButtonElement>('glossary-delete').disabled=true;
   el<HTMLInputElement>('glossary-name').focus();
-  localStatus('glossary-feedback','请输入新术语包名称和词条，再点击「保存包」。','dirty');
+  localStatus('glossary-feedback','请输入新场景包名称、背景与术语，或点「AI 提炼背景」，再点击「保存包」。','dirty');
 });
 el('glossary-save').addEventListener('click',async()=>{
   const id=creatingGlossary?undefined:value('glossary-list');
-  const name=value('glossary-name').trim()||(creatingGlossary?`场景术语 ${(glossaryStore?.profiles.length??1)+1}`:'');
+  const name=value('glossary-name').trim()||(creatingGlossary?`场景背景 ${(glossaryStore?.profiles.length??1)+1}`:'');
+  const background=value('glossary-background').trim();
+  const style=value('glossary-style') as ContextStyle;
+  const enabled=el<HTMLInputElement>('context-enabled').checked;
   try{
-    glossaryStore=await rpc<GlossaryStore>('glossary:save',{...(id?{id}:{}),name,terms:value('speech-context').trim()});
+    glossaryStore=await rpc<GlossaryStore>('glossary:save',{...(id?{id}:{}),name,background,style,terms:value('speech-context').trim(),enabled});
     creatingGlossary=false;
     renderGlossaries();
     clearSpeechContextDirty();
-    localStatus('glossary-feedback',id?'当前术语包已保存并同步到实时语音。':`已新建并启用术语包「${name}」。`,'success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'保存术语包失败。','error');}
+    localStatus('glossary-feedback',id?'场景背景包已保存并全局生效。':`已新建并启用场景背景包「${name}」。`,'success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'保存场景包失败。','error');}
 });
 el('glossary-delete').addEventListener('click',async()=>{
   if(creatingGlossary){creatingGlossary=false;renderGlossaries();localStatus('glossary-feedback','已取消新建。');return;}
@@ -340,8 +361,29 @@ el('glossary-delete').addEventListener('click',async()=>{
     const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
     if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
     clearSpeechContextDirty();
-    localStatus('glossary-feedback','已删除该术语包。','success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'删除术语包失败。','error');}
+    localStatus('glossary-feedback','已删除该场景包。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'删除场景包失败。','error');}
+});
+el('context-generate').addEventListener('click',async()=>{
+  const btn=el<HTMLButtonElement>('context-generate');
+  const hint=value('context-hint').trim();
+  btn.disabled=true;
+  localStatus('glossary-feedback','正在调用你的模型提炼背景简报与专词表…');
+  const heartbeat=setInterval(()=>void rpc('task:heartbeat').catch(()=>{}),15000);
+  try{
+    const res=await rpc<{draft:ContextDraft;sourceTitle?:string}>('glossary:generate',{hint,useActiveTab:!hint});
+    el<HTMLInputElement>('glossary-name').value=res.draft.name;
+    el<HTMLTextAreaElement>('glossary-background').value=res.draft.background;
+    el<HTMLSelectElement>('glossary-style').value=res.draft.style;
+    el<HTMLTextAreaElement>('speech-context').value=res.draft.terms;
+    const from=res.sourceTitle?`（来源：${res.sourceTitle.slice(0,28)}）`:'';
+    localStatus('glossary-feedback',`已生成背景简报${from}，核对微调后点击「保存包」生效。`,'dirty');
+  }catch(err){
+    localStatus('glossary-feedback',err instanceof Error?err.message:'提炼背景失败。','error');
+  }finally{
+    clearInterval(heartbeat);
+    btn.disabled=false;
+  }
 });
 
 function downloadJson(filename:string,content:string){

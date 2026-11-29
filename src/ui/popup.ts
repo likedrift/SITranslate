@@ -2,6 +2,7 @@ import {EMPTY_STATUS,EMPTY_VIDEO_STATUS,isPageStatus,isVideoStatus,type Settings
 import {rpc,el,value,languageOptions,sitePattern,openSidePanelDirect} from './client';
 import {speechStatusOrIdle,type SpeechStatus} from '../core/speech';
 import type {CaptionLayout} from '../core/caption-layout';
+import {activeGlossary,hasSceneContent,type ContextDraft,type GlossaryStore} from '../core/glossary';
 import {PAUSE_SCROLL_POPUP_NOTE,STREAM_OFF_WARNING} from '../core/live-hints';
 el('caption-pause-note').textContent=PAUSE_SCROLL_POPUP_NOTE;
 let settings:Settings;let busy=false;let currentTab:chrome.tabs.Tab|undefined;
@@ -131,9 +132,10 @@ async function init(){
   await refresh();
   await refreshSelection();
   await refreshVideo();
+  await refreshContext();
   paintCaption(await rpc<CaptionLayout>('caption:get'));
 }
-chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.settings?.newValue){syncSettingsUI(changes.settings.newValue);}});
+chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.glossaryStore?.newValue)paintContext(changes.glossaryStore.newValue);if(area==='local'&&changes.settings?.newValue){syncSettingsUI(changes.settings.newValue);}});
 chrome.permissions.onAdded.addListener(()=>void refreshSelection());
 chrome.permissions.onRemoved.addListener(()=>void refreshSelection());
 void init().catch(err=>error(err.message));
@@ -149,6 +151,50 @@ el('caption-mode').addEventListener('change',()=>void rpc('caption:save',{patch:
 el('caption-reading').addEventListener('change',()=>void rpc('caption:save',{patch:{readingMode:value('caption-reading')}}).catch(e=>error(e.message)));
 el('caption-lock').addEventListener('change',()=>void rpc('caption:save',{patch:{locked:el<HTMLInputElement>('caption-lock').checked}}).catch(e=>error(e.message)));
 el('caption-reset').addEventListener('click',()=>void rpc<CaptionLayout>('caption:reset').then(paintCaption).catch(e=>error(e.message)));
+function paintContext(store:GlossaryStore|undefined){
+  if(!store)return;
+  const sel=el<HTMLSelectElement>('popup-context-select');
+  sel.replaceChildren();
+  for(const p of store.profiles){
+    const opt=document.createElement('option');opt.value=p.id;opt.textContent=p.name;sel.append(opt);
+  }
+  sel.value=store.activeId;
+  const active=activeGlossary(store);
+  const enabled=store.enabled!==false;
+  const has=hasSceneContent(active);
+  el<HTMLInputElement>('popup-context-enabled').checked=enabled;
+  setBadge('context-badge',enabled&&has?active.name.slice(0,8):'',enabled&&has);
+  const preview=active.background.trim()||active.terms.trim();
+  el('popup-context-preview').textContent=preview
+    ?`${enabled?'已生效：':'已暂停：'}${preview.slice(0,72)}${preview.length>72?'…':''}`
+    :'当前场景包为空。点击下方按钮可用你的模型自动提炼本页背景。';
+}
+async function refreshContext(){
+  try{const res=await rpc<{store:GlossaryStore}>('glossary:get');paintContext(res.store);}catch{}
+}
+el('popup-context-enabled').addEventListener('change',()=>{
+  const enabled=el<HTMLInputElement>('popup-context-enabled').checked;
+  void rpc<GlossaryStore>('glossary:toggle',{enabled}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换场景背景。'));
+});
+el('popup-context-select').addEventListener('change',()=>{
+  void rpc<GlossaryStore>('glossary:select',{id:value('popup-context-select')}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换场景包。'));
+});
+el('popup-context-generate').addEventListener('click',async()=>{
+  const btn=el<HTMLButtonElement>('popup-context-generate');
+  btn.disabled=true;error('');
+  el('popup-context-preview').textContent='正在读取当前网页标题与简介并提炼背景…';
+  try{
+    const res=await rpc<{draft:ContextDraft;store?:GlossaryStore}>('glossary:generate',{useActiveTab:true,applyImmediately:true});
+    if(res.store)paintContext(res.store);
+    else await refreshContext();
+  }catch(e){
+    error(e instanceof Error?e.message:'自动提炼背景失败。');
+    await refreshContext();
+  }finally{
+    btn.disabled=false;
+  }
+});
+el('popup-context-edit').addEventListener('click',()=>void chrome.tabs.create({url:chrome.runtime.getURL('options.html#context-box')}));
 async function refreshDiagnostics(){try{const d=await rpc<any>('speech:diagnostics');const labels:Record<string,string>={asrMs:'识别返回（估算）',commitMs:'本地组句',queueMs:'待译排队',schedulerMs:'模型调度',firstTokenMs:'模型首 Token',firstTextMs:'模型首段译文',translationMs:'译文完成',displayWaitMs:'显示缓冲',firstPaintMs:'提交到上屏',audioToPaintMs:'句末到上屏（估算）'};const summary=`最近 ${d.samples} 个片段 · 浏览会话累计中间识别 ${d.counters.asrIntermediate} 次，其中含稳定文字 ${d.counters.asrStableIntermediate} 次`;const warning=d.rows.some((r:any)=>r.streaming===false)?'部分文字请求未开启流式响应，需在模型设置开启才能渐进显示。':'';el('speech-diagnostics-summary').textContent=warning?`${summary}\n${warning}`:summary;const dump=Object.entries(d.metrics).map(([key,v]:[string,any])=>`${labels[key]??key}：P50 ${v.p50}ms / P95 ${v.p95}ms（${v.samples} 段）`).join('\n');const node=el('speech-diagnostics-dump');node.textContent=dump;node.hidden=dump.length===0;}catch{}}
 el('speech-diagnostics').addEventListener('toggle',()=>{if((el('speech-diagnostics') as HTMLDetailsElement).open)void refreshDiagnostics();});
 el('speech-diagnostics-clear').addEventListener('click',()=>void rpc('speech:diagnostics-clear').then(refreshDiagnostics).catch(e=>error(e.message)));

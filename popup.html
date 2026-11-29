@@ -94,6 +94,25 @@
       </div>
     </details>
 
+    <details class="fold" id="context-fold">
+      <summary><span>场景背景</span><span class="fold-badge" id="context-badge" hidden></span></summary>
+      <div class="fold-body">
+        <label class="switch-row">
+          <span class="switch-text">翻译时附带背景知识</span>
+          <span class="switch">
+            <input id="popup-context-enabled" type="checkbox" role="switch" checked>
+            <span class="switch-ui" aria-hidden="true"></span>
+          </span>
+        </label>
+        <label>当前场景包<select id="popup-context-select"></select></label>
+        <p id="popup-context-preview" class="status">配置乐队/作品/领域背景与专词对照，可显著提升字幕与网页译准度。</p>
+        <div class="fold-actions">
+          <button class="secondary" id="popup-context-generate" type="button">AI 识别当前页背景</button>
+          <button class="text-button" id="popup-context-edit" type="button">编辑</button>
+        </div>
+      </div>
+    </details>
+
     <details class="fold">
       <summary>字幕位置与显示</summary>
       <div class="fold-body">

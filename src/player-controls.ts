@@ -113,6 +113,17 @@ function boot(){
           <button id="font-inc" class="step-btn" type="button" aria-label="增大字号">+</button>
         </span>
       </div>
+      <button id="scene-context" class="menu-row" type="button" title="点击切换或关闭翻译场景背景">
+        <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span>
+        <span class="row-label">场景背景</span>
+        <span id="scene-context-val" class="row-value">未配置</span>
+        <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+      <button id="context-ai" class="menu-row" type="button" title="读取当前视频标题与简介，用你的模型自动生成背景与专词表">
+        <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg></span>
+        <span class="row-label">AI 识别本片背景</span>
+        <span id="context-ai-val" class="row-value">一键提炼</span>
+      </button>
       <button id="open-sidepanel" class="menu-row" type="button" title="打开双语字幕时间轴与导出侧边栏">
         <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></span>
         <span class="row-label">双语时间轴</span>
@@ -128,8 +139,10 @@ function boot(){
   const speech=get<HTMLButtonElement>('speech'),captions=get<HTMLButtonElement>('captions'),bilingual=get<HTMLButtonElement>('bilingual');
   const styleBtn=get<HTMLButtonElement>('caption-style'),styleVal=get<HTMLElement>('caption-style-val');
   const fontDec=get<HTMLButtonElement>('font-dec'),fontInc=get<HTMLButtonElement>('font-inc'),fontVal=get<HTMLElement>('font-size-val');
+  const ctxBtn=get<HTMLButtonElement>('scene-context'),ctxVal=get<HTMLElement>('scene-context-val');
+  const ctxAiBtn=get<HTMLButtonElement>('context-ai'),ctxAiVal=get<HTMLElement>('context-ai-val');
   const feedback=get<HTMLElement>('feedback');
-  let state:PlayerState|undefined,busy=false,opened=false,refreshing=false,again=false,frame=0,notice='',poll:ReturnType<typeof setInterval>|undefined;
+  let state:PlayerState|undefined,busy=false,aiBusy=false,opened=false,refreshing=false,again=false,frame=0,notice='',noticeTone:'info'|'warn'|'error'='error',poll:ReturnType<typeof setInterval>|undefined;
   const active=(value:string|undefined)=>value==='active'||value==='connecting'||value==='loading';
   async function rpc<T=unknown>(message:unknown):Promise<T>{const r=await chrome.runtime.sendMessage(message);if(!r?.ok)throw new Error(r?.error??'扩展已更新，请刷新网页。');return r.data;}
   function positionPanel(){
@@ -153,15 +166,20 @@ function boot(){
     styleVal.textContent=STYLE_LABELS[currentStyle]??'轻磨砂';
     const currentFont=state?.fontSize??22;
     fontVal.textContent=`${currentFont}px`;
+    const sc=state?.sceneContext;
+    ctxVal.textContent=!sc?'未配置':!sc.enabled?'已关闭':sc.hasContent?sc.activeName.slice(0,8):'未配置';
+    ctxBtn.setAttribute('aria-checked',String(!!(sc?.enabled&&sc.hasContent)));
+    ctxAiVal.textContent=aiBusy?'提炼中…':'一键提炼';
     const disabled=busy||!state;
-    speech.disabled=captions.disabled=bilingual.disabled=styleBtn.disabled=disabled;
+    speech.disabled=captions.disabled=bilingual.disabled=styleBtn.disabled=ctxBtn.disabled=disabled;
+    ctxAiBtn.disabled=disabled||aiBusy;
     fontDec.disabled=disabled||currentFont<=14;
     fontInc.disabled=disabled||currentFont>=40;
     const activation=state?.speech.needsActivation?(state.shortcut?`当前标签页需要音频授权，请按 ${state.shortcut} 开始实时翻译；之后可在此开关。`:'当前标签页需要音频授权，请先设置“开始 / 停止实时语音翻译”快捷键，再按快捷键启动。'):'';
     const errMsg=[state?.speech,state?.captions].find(s=>s?.state==='error')?.message||'';
     const infoMsg=captionsOn&&state?.captions.message&&/开启字幕|等待播放器/.test(state.captions.message)?state.captions.message:'';
     feedback.textContent=notice||activation||errMsg||infoMsg||'';
-    feedback.dataset.tone=activation?'warn':(notice||errMsg)?'error':'info';
+    feedback.dataset.tone=notice?noticeTone:activation?'warn':errMsg?'error':'info';
     get('shortcuts').hidden=!state?.speech.needsActivation;
     positionPanel();
   }
@@ -178,19 +196,19 @@ function boot(){
   }
   toggle.addEventListener('click',event=>{if(event.isTrusted)open(!opened);});
   async function action(mode:'speech'|'captions'){
-    if(busy||!state)return;busy=true;notice='';render();
-    try{state=await rpc<PlayerState>({type:'player:action',mode,action:active(state[mode].state)?'stop':'start'});if(state[mode].state==='error'&&!state.speech.needsActivation)notice=state[mode].message;}
-    catch(error){notice=error instanceof Error?error.message:'无法切换翻译。';}
+    if(busy||!state)return;busy=true;notice='';noticeTone='error';render();
+    try{state=await rpc<PlayerState>({type:'player:action',mode,action:active(state[mode].state)?'stop':'start'});if(state[mode].state==='error'&&!state.speech.needsActivation){noticeTone='error';notice=state[mode].message;}}
+    catch(error){noticeTone='error';notice=error instanceof Error?error.message:'无法切换翻译。';}
     finally{busy=false;render();void refresh();}
   }
   function patchCaption(patch:Record<string,unknown>,errText:string){
     if(!state)return;
-    notice='';
+    notice='';noticeTone='error';
     state={...state,...('showOriginal' in patch?{showOriginal:Boolean(patch.showOriginal)}:{}),...('style' in patch?{captionStyle:patch.style as CaptionStyle}:{}),...('fontSize' in patch?{fontSize:Number(patch.fontSize)}:{})};
     render();
     void rpc<PlayerState>({type:'player:caption',patch})
       .then(updated=>{state=updated;render();})
-      .catch(error=>{notice=error instanceof Error?error.message:errText;render();});
+      .catch(error=>{noticeTone='error';notice=error instanceof Error?error.message:errText;render();});
   }
   speech.addEventListener('click',event=>{if(event.isTrusted)void action('speech');});
   captions.addEventListener('click',event=>{if(event.isTrusted)void action('captions');});
@@ -212,8 +230,34 @@ function boot(){
     if(!event.isTrusted||!state)return;
     patchCaption({fontSize:Math.min(40,(state.fontSize??22)+2)},'无法调整字号。');
   });
-  for(const id of ['settings','shortcuts'])get(id).addEventListener('click',event=>{if(event.isTrusted)void rpc({type:`player:${id}`}).catch(error=>{notice=String(error.message);render();});});
-  get('open-sidepanel').addEventListener('click',event=>{if(event.isTrusted)void rpc({type:'player:sidepanel'}).then(()=>open(false)).catch(error=>{notice=String(error.message);render();});});
+  for(const id of ['settings','shortcuts'])get(id).addEventListener('click',event=>{if(event.isTrusted)void rpc({type:`player:${id}`}).catch(error=>{noticeTone='error';notice=String(error.message);render();});});
+  ctxBtn.addEventListener('click',event=>{
+    if(!event.isTrusted||!state)return;
+    notice='';
+    void rpc<PlayerState>({type:'player:context-cycle'})
+      .then(updated=>{state=updated;render();})
+      .catch(error=>{noticeTone='error';notice=error instanceof Error?error.message:'无法切换场景背景。';render();});
+  });
+  ctxAiBtn.addEventListener('click',async event=>{
+    if(!event.isTrusted||!state||aiBusy)return;
+    aiBusy=true;noticeTone='info';notice='正在根据当前视频信息提炼场景背景…';render();
+    const pickDesc=()=>{
+      for(const s of ['#description-inline-expander','ytd-text-inline-expander #snippet-text','.desc-info-text','.basic-desc-info','[data-a-target="stream-title"]']){
+        const t=document.querySelector(s)?.textContent?.trim();
+        if(t&&t.length>12)return t;
+      }
+      return document.querySelector<HTMLMetaElement>('meta[property="og:description"],meta[name="description"]')?.content?.trim()??'';
+    };
+    try{
+      const res=await rpc<{state:PlayerState;draft:{name:string}}>({type:'player:context-generate',title:document.title,description:pickDesc().slice(0,1200)});
+      state=res.state;noticeTone='info';notice=`已启用场景背景「${res.draft.name}」。`;
+    }catch(error){
+      noticeTone='error';notice=error instanceof Error?error.message:'提炼本片背景失败。';
+    }finally{
+      aiBusy=false;render();
+    }
+  });
+  get('open-sidepanel').addEventListener('click',event=>{if(event.isTrusted)void rpc({type:'player:sidepanel'}).then(()=>open(false)).catch(error=>{noticeTone='error';notice=String(error.message);render();});});
   for(const name of ['click','mousedown','mouseup','pointerdown','pointerup','keyup'])root.addEventListener(name,event=>event.stopPropagation());
   root.addEventListener('keydown',event=>{event.stopPropagation();if((event as KeyboardEvent).key==='Escape'){event.preventDefault();open(false);toggle.focus();}});
   document.addEventListener('pointerdown',event=>{if(opened&&!event.composedPath().includes(host))open(false);},{capture:true});

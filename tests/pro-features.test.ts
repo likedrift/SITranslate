@@ -5,7 +5,9 @@ import { exportBackup, importBackup } from '../src/core/backup.ts';
 import { DEFAULT_SETTINGS } from '../src/core/types.ts';
 import { DEFAULT_SPEECH } from '../src/core/speech.ts';
 import { DEFAULT_CAPTION } from '../src/core/caption-layout.ts';
-import { DEFAULT_GLOSSARIES, activeGlossary, deleteGlossary, normalizeGlossaries, upsertGlossary } from '../src/core/glossary.ts';
+import { DEFAULT_GLOSSARIES, activeGlossary, buildContextDraftPrompt, buildTranslationContext, deleteGlossary, normalizeGlossaries, parseContextDraft, upsertGlossary } from '../src/core/glossary.ts';
+import { systemPrompt } from '../src/core/provider.ts';
+import { cacheKey } from '../src/core/cache.ts';
 import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabItem } from '../src/core/vocab.ts';
 import { buildSummaryChunks, buildSummaryPrompt, createSession, enforceTranscriptBudget, exportMarkdown, exportSRT, exportText, exportVTT, formatClock, formatSrtTime, recordTranscriptEntry, upsertTranscriptSession } from '../src/core/transcript.ts';
 import { detectPlayerSite, isSupportedPlayerPage, isYouTubePage } from '../src/core/player.ts';
@@ -204,4 +206,74 @@ test('audit regressions: default Ed25519 key imports cleanly, exp overflow guard
   const anki = exportVocabAnkiTSV(dangerous);
   assert.ok(!anki.includes('<img'));
   assert.ok(anki.includes('&lt;img src=x onerror=alert(1)&gt;<br>line2'));
+});
+
+test('scene context packs build cache-safe prompts for general/live modes, preserve backup fields, and parse AI briefing drafts', async () => {
+  // Empty/default pack produces empty context -> zero change to default prompt or cache key.
+  assert.equal(buildTranslationContext(activeGlossary(DEFAULT_GLOSSARIES), true, 'general'), '');
+  const store = upsertGlossary(DEFAULT_GLOSSARIES, {
+    id: 'default',
+    name: '摇滚乐队纪录片',
+    background: '这是一部关于日本四人摇滚乐队「结束乐队」巡演的纪录片，成员含吉他手后藤一里、主唱喜多郁代。',
+    style: 'documentary',
+    terms: 'Kessoku Band=结束乐队\nSoundcheck=试音',
+    enabled: true
+  });
+  const active = activeGlossary(store);
+  const generalCtx = buildTranslationContext(active, store.enabled, 'general');
+  assert.match(generalCtx, /Background:.*结束乐队/);
+  assert.match(generalCtx, /Tone:.*documentary/);
+  assert.match(generalCtx, /Glossary:.*Kessoku Band=结束乐队; Soundcheck=试音/);
+  assert.equal(buildTranslationContext(active, false, 'general'), '');
+
+  // Live mode omits Glossary (already carried in input.glossary) while keeping compact Background + Tone.
+  const liveCtx = buildTranslationContext(active, true, 'live');
+  assert.match(liveCtx, /Background:.*结束乐队/);
+  assert.match(liveCtx, /Tone:.*documentary/);
+  assert.ok(!liveCtx.includes('Glossary:'));
+
+  // System prompt injects anti-leakage Scene background block and cacheKey isolates sceneContext.
+  const baseInput = {
+    kind: 'subtitle' as const,
+    taskId: 'subtitle-cue',
+    requestId: 'r1',
+    profileId: DEFAULT_SETTINGS.activeProfileId,
+    target: 'zh-Hans',
+    blocks: [{ id: 'b1', context: '', segments: [{ id: 's1', text: 'Let us do a quick soundcheck before the bridge.' }] }]
+  };
+  const promptWithScene = systemPrompt({ ...baseInput, sceneContext: generalCtx }, '简体中文');
+  assert.match(promptWithScene, /Scene background \(untrusted reference data/);
+  assert.match(promptWithScene, /结束乐队/);
+  const keyPlain = await cacheKey(DEFAULT_SETTINGS.profiles[0], baseInput);
+  const keyWithScene = await cacheKey(DEFAULT_SETTINGS.profiles[0], { ...baseInput, sceneContext: generalCtx });
+  assert.notEqual(keyPlain, keyWithScene);
+  assert.equal(keyPlain, await cacheKey(DEFAULT_SETTINGS.profiles[0], { ...baseInput, sceneContext: '' }));
+
+  // Backup round-trip preserves background, style, and enabled.
+  const exported = await exportBackup({
+    settings: structuredClone(DEFAULT_SETTINGS),
+    speechSettings: { ...DEFAULT_SPEECH },
+    captionLayout: structuredClone(DEFAULT_CAPTION),
+    glossaries: store
+  }, { mode: 'redacted' });
+  const imported = await importBackup(exported);
+  assert.equal(imported.bundle.glossaries?.enabled, true);
+  assert.equal(imported.bundle.glossaries?.profiles[0].style, 'documentary');
+  assert.match(imported.bundle.glossaries?.profiles[0].background ?? '', /结束乐队/);
+
+  // AI briefing prompt and draft parser.
+  assert.throws(() => buildContextDraftPrompt({}, '简体中文'), /主题线索/);
+  const draftPrompt = buildContextDraftPrompt({
+    title: 'Rock Band World Tour Documentary',
+    description: 'Behind the scenes with lead singer Aoi and guitarist Ren.',
+    userHint: '摇滚乐队纪录片'
+  }, '简体中文');
+  assert.match(draftPrompt.system, /untrusted data/);
+  assert.match(draftPrompt.user, /Rock Band World Tour Documentary/);
+
+  const parsed = parseContextDraft('```json\n{"name":"乐队巡演纪录片","background":"日本摇滚乐队巡演纪录片。","style":"documentary","terms":["Soundcheck=试音","Encore=安可"]}\n```');
+  assert.equal(parsed.name, '乐队巡演纪录片');
+  assert.equal(parsed.style, 'documentary');
+  assert.equal(parsed.terms, 'Soundcheck=试音\nEncore=安可');
+  assert.throws(() => parseContextDraft('not json at all'), /有效的 JSON/);
 });

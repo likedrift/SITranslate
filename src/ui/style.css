@@ -530,6 +530,18 @@ html:has(body.options) { scroll-padding-bottom: 104px; }
 .glossary-bar select { flex: 1 1 130px; min-height: 34px; height: 34px; }
 .glossary-bar input { flex: 1 1 150px; min-height: 34px; height: 34px; }
 .glossary-bar .secondary, .glossary-bar .text-button { min-height: 34px; height: 34px; padding: 0 10px; font-size: 12.5px; }
+.context-panel {
+  padding: 12px; border-radius: var(--radius-md); background: var(--surface-container);
+  border: 1px solid var(--outline-variant); gap: 10px;
+}
+.context-panel input:not([type=checkbox]):not([type=radio]):not([type=range]),
+.context-panel select,
+.context-panel textarea { background: var(--surface); }
+.context-ai-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.context-ai-row input { flex: 1 1 220px; min-height: 34px; height: 34px; }
+.context-ai-row .secondary { min-height: 34px; height: 34px; padding: 0 12px; font-size: 12.5px; }
+.context-meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); }
+@media (max-width: 500px) { .context-meta-grid { grid-template-columns: 1fr; } }
 .backup-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--radius-md); background: var(--surface-container); }
 .sub-title { font-size: 13px; font-weight: 600; color: var(--text); }
 .backup-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

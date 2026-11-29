@@ -26,6 +26,8 @@ export interface TranslationInput {
   profileId: string; target: string; blocks: TextBlock[];
   /** Capped copy of `speechSettings.context` for live subtitles. Absent when the user left terms empty. */
   glossary?: string;
+  /** Compact static background/style/glossary brief injected by background.ts for domain disambiguation. */
+  sceneContext?: string;
 }
 export interface TranslationResult {
   segments: Segment[]; cached: boolean; usage: { input: number; output: number; estimatedCost: number; requests?:number };

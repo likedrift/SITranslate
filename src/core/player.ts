@@ -9,6 +9,13 @@ export interface PlayerState {
   showOriginal: boolean;
   captionStyle: CaptionStyle;
   fontSize: number;
+  sceneContext?: {
+    enabled: boolean;
+    activeId: string;
+    activeName: string;
+    hasContent: boolean;
+    count: number;
+  };
 }
 
 export function detectPlayerSite(url: string): PlayerSite | undefined {

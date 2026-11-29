@@ -140,16 +140,45 @@
             <input id="speech-endpoint" type="url" placeholder="wss://dashscope.aliyuncs.com/api-ws/v1/realtime">
             <small id="speech-address-help">选择模型与地域后自动生成，也可粘贴完整地址。</small>
           </label>
-          <div class="wide field-group">
-            <label for="speech-context">术语（可选）</label>
+          <div class="wide field-group context-panel" id="context-box">
+            <div class="section-heading-row">
+              <label for="glossary-background">场景背景与术语包（可选）</label>
+              <span class="section-tag">作用于字幕 / 语音 / 网页</span>
+            </div>
+            <label class="switch-row">
+              <span class="switch-text">翻译时启用当前场景背景<small class="inline-note">（放在静态 system 提示中，可命中缓存）</small></span>
+              <span class="switch">
+                <input id="context-enabled" type="checkbox" role="switch" checked>
+                <span class="switch-ui" aria-hidden="true"></span>
+              </span>
+            </label>
             <div class="glossary-bar">
-              <select id="glossary-list" aria-label="场景术语包"></select>
-              <input id="glossary-name" maxlength="60" placeholder="术语包名称（如：某主播 / 课程）">
+              <select id="glossary-list" aria-label="场景背景包"></select>
+              <input id="glossary-name" maxlength="60" placeholder="场景名称（如：某乐队纪录片 / 课程）">
               <button type="button" id="glossary-new" class="secondary">新建</button>
               <button type="button" id="glossary-save" class="secondary">保存包</button>
               <button type="button" id="glossary-delete" class="text-button danger" disabled>删除</button>
             </div>
-            <textarea id="speech-context" rows="3" maxlength="2000" placeholder="日语人名、节目名"></textarea>
+            <div class="context-ai-row">
+              <input id="context-hint" maxlength="400" placeholder="输入主题线索（如：某某乐队纪录片），或留空读取当前网页/视频">
+              <button type="button" id="context-generate" class="secondary">AI 提炼背景</button>
+            </div>
+            <div class="context-meta-grid">
+              <label class="wide">背景简介（人物、关系、作品设定与语境，建议 150～300 字）
+                <textarea id="glossary-background" rows="3" maxlength="600" placeholder="例：这是一部关于日本摇滚乐队 XX 的纪录片，成员包括主唱 A、吉他手 B……语境偏现场访谈与音乐制作。"></textarea>
+              </label>
+              <label>译风偏好
+                <select id="glossary-style">
+                  <option value="natural">自然流畅（默认）</option>
+                  <option value="documentary">纪录片 / 访谈口语</option>
+                  <option value="colloquial">轻松直播 / 弹幕口语</option>
+                  <option value="formal">专业严谨 / 讲座文档</option>
+                  <option value="literal">紧贴原意 / 精简直译</option>
+                </select>
+              </label>
+            </div>
+            <label for="speech-context">专词与译名对照（实时语音识别也会同步使用）</label>
+            <textarea id="speech-context" rows="3" maxlength="2000" placeholder="每行或逗号分隔，如：Kessoku Band=结束乐队、山田太郎、歌名/专词"></textarea>
             <small id="speech-context-help">原版最多 2000 字；3.1 Streaming 最多 400 字。直播翻译会附上精简后的同一段。</small>
             <span id="glossary-feedback" class="field-status" role="status"></span>
           </div>

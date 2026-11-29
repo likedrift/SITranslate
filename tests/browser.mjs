@@ -17,7 +17,19 @@ const server=http.createServer(async(req,res)=>{
   if(req.url==='/silence.wav'){res.setHeader('Content-Type','audio/wav');res.setHeader('Accept-Ranges','bytes');const match=req.headers.range?.match(/bytes=(\d+)-(\d*)/);if(match){const start=Number(match[1]),end=match[2]?Math.min(Number(match[2]),silence.length-1):silence.length-1;res.writeHead(206,{'Content-Range':`bytes ${start}-${end}/${silence.length}`,'Content-Length':end-start+1});res.end(silence.subarray(start,end+1));}else res.end(silence);return;}
   if(req.url==='/subtitles.vtt'){res.setHeader('Content-Type','text/vtt; charset=utf-8');res.end(vtt);return;}
   if(req.url==='/v1/chat/completions'){
-    let body='';for await(const chunk of req)body+=chunk;const input=JSON.parse(body);const blocks=JSON.parse(input.messages[1].content).blocks;requests.push({input,blocks,at:Date.now()});
+    let body='';for await(const chunk of req)body+=chunk;const input=JSON.parse(body);
+    if(String(input.messages?.[0]?.content??'').includes('compact translation context brief')){
+      const draftJson=JSON.stringify({name:'乐队纪录片',background:'这是一部关于日本四人摇滚乐队「星海乐队」的巡演纪录片，成员包括主唱小葵与吉他手阿明。',style:'documentary',terms:'Starry Sea=星海乐队\nSoundcheck=试音'});
+      if(input.stream){
+        res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
+        res.end(`data: ${JSON.stringify({choices:[{delta:{content:draftJson},finish_reason:'stop'}]})}\n\ndata: {"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":40}}\n\ndata: [DONE]\n\n`);
+      }else{
+        res.writeHead(200,{'Content-Type':'application/json'});
+        res.end(JSON.stringify({choices:[{message:{content:draftJson}}],usage:{prompt_tokens:60,"completion_tokens":40}}));
+      }
+      return;
+    }
+    const blocks=JSON.parse(input.messages[1].content).blocks;requests.push({input,blocks,at:Date.now()});
     if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
     if(behavior==='auth'){res.writeHead(401);res.end('private diagnostic');return;}
     let segments=blocks.flatMap(b=>b.segments).map(s=>({id:s.id,text:dictionary[s.text]??(behavior==='html'?'<img src=x onerror="window.hacked=true">':'译：'+s.text)}));
@@ -554,6 +566,52 @@ try{
     assert.ok(Number(await sp.locator('#vocab-count').textContent())>=1);
     await sp.close();
     await videoAct('stop');await context.unroute('https://www.bilibili.com/video/*');
+  });
+  await step('Scene context packs and one-click AI briefing inject static system background into translations and work from player controls',async()=>{
+    // 1. Settings UI: AI generate draft from user hint, save pack, and verify it injects into translation system prompt.
+    await ui.locator('#context-hint').fill('日本四人摇滚乐队巡演纪录片');
+    await ui.locator('#context-generate').click();
+    await until(async()=>await ui.locator('#glossary-name').inputValue()==='乐队纪录片');
+    assert.match(await ui.locator('#glossary-background').inputValue(),/星海乐队/);
+    assert.equal(await ui.locator('#glossary-style').inputValue(),'documentary');
+    assert.match(await ui.locator('#speech-context').inputValue(),/Soundcheck=试音/);
+    await ui.locator('#glossary-save').click();
+    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('全局生效'));
+
+    // Translate article with scene context enabled -> system prompt carries Scene background & style.
+    await rpc('cache:clear');
+    await page.goto(`${origin}/article?scene=1`);await activate();
+    const beforeScene=requests.length;
+    await act('start');await complete();
+    const sceneSys=requests.slice(beforeScene).map(r=>String(r.input.messages?.[0]?.content??'')).join('\n');
+    assert.match(sceneSys,/Scene background/);
+    assert.match(sceneSys,/星海乐队/);
+    assert.match(sceneSys,/documentary/);
+    await act('restore');
+
+    // Disable scene context -> subsequent translation omits Scene background (and misses scene cache).
+    await ui.locator('#context-enabled').setChecked(false);
+    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('已暂停'));
+    const beforeOff=requests.length;
+    await act('start');await complete();
+    assert.ok(requests.length>beforeOff,'Disabling scene context must isolate cache key');
+    const offSys=requests.slice(beforeOff).map(r=>String(r.input.messages?.[0]?.content??'')).join('\n');
+    assert.ok(!offSys.includes('Scene background'));
+    await act('restore');
+
+    // 2. Player Controls: one-click AI recognize video background & cycle toggle.
+    const ytDocHtml=`<!doctype html><html><head><title>Starry Sea Band Documentary</title><meta name="description" content="Tour documentary following rock band Starry Sea."></head><body><div id="movie_player"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="ytp-right-controls"><button class="ytp-subtitles-button">CC</button></div></div></body></html>`;
+    await context.route('https://www.youtube.com/watch*',route=>route.fulfill({contentType:'text/html',body:ytDocHtml}));
+    await page.goto('https://www.youtube.com/watch?v=banddoc');await activate();
+    const controls=page.locator('#si-player-controls'),toggle=controls.locator('#toggle');
+    await until(async()=>await controls.count()===1);
+    await toggle.click();await until(async()=>await controls.locator('#context-ai').isEnabled());
+    await controls.locator('#context-ai').click();
+    await until(async()=>await controls.locator('#scene-context-val').textContent()==='乐队纪录片');
+    assert.match(await controls.locator('#feedback').textContent()??'',/已启用场景背景/);
+    await controls.locator('#scene-context').click();
+    await until(async()=>await controls.locator('#scene-context-val').textContent()==='已关闭');
+    await context.unroute('https://www.youtube.com/watch*');
   });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));
   console.log(`${results.length} browser tests passed. Screenshots and performance report: artifacts/`);
