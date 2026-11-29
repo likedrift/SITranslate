@@ -10,7 +10,7 @@ function boot(){
   const selectionBlocked='input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-si-owned]';
   const blockSelector='p,h1,h2,h3,h4,h5,h6,li,td,th,dt,dd,button,label,figcaption,blockquote,summary,caption';
   interface Record {node:Text;source:string;applied:string;ids:string[];texts:Map<string,string>;root:Element;annotation?:HTMLElement;version:number;state:'queued'|'translated'|'failed'}
-  interface Work {block:TextBlock;records:Record[];version:number;priority:number;attempted:boolean;tokens:number}
+  interface Work {block:TextBlock;records:Record[];version:number;priority:number;failures:number;tokens:number}
   let config:PublicConfig|undefined,taskId='',generation=0,startToken=0,sequence=0,active=false,processing=false;
   let status:PageStatus={...EMPTY_STATUS},observer:MutationObserver|undefined,muted=0;
   const records=new Map<Text,Record>();let pending:Work[]=[];const failed:Work[]=[];
@@ -39,7 +39,11 @@ function boot(){
   function split(text:string,max=1000){const pieces:string[]=[];let remaining=text;while(remaining.length>max){let cut=Math.max(remaining.lastIndexOf(' ',max),remaining.lastIndexOf('\n',max));if(cut<max*.6)cut=max;if(/[\uD800-\uDBFF]/.test(remaining.charAt(cut-1)))cut--;pieces.push(remaining.slice(0,cut));remaining=remaining.slice(cut);}if(remaining)pieces.push(remaining);return pieces;}
   function translatedValue(record:Record){
     const sourceParts=split(record.source);
-    return record.ids.map((id,i)=>(sourceParts[i].match(/^\s*/)?.[0]??'')+(record.texts.get(id)??'').trim()+(sourceParts[i].match(/\s*$/)?.[0]??'')).join('');
+    return record.ids.map((id,i)=>{
+      const text=(record.texts.get(id)??'').trim();
+      if(!text)return '';
+      return (sourceParts[i].match(/^\s*/)?.[0]??'')+text+(sourceParts[i].match(/\s*$/)?.[0]??'');
+    }).join('');
   }
   const bilingualBlockTags=new Set(['P','H1','H2','H3','H4','H5','H6','LI','BLOCKQUOTE','FIGCAPTION','DT','DD','TD','TH']);
   function isStandaloneBlockText(node:Text){
@@ -62,16 +66,18 @@ function boot(){
       else {
         record.node.data=record.source;record.applied=record.source;
         const clean=translation.trim();
-        const block=isStandaloneBlockText(record.node);
-        const span=document.createElement('span');span.dataset.siOwned='translation';span.lang=config?.target??'zh-Hans';
-        if(block){
-          span.textContent=clean;
-          span.style.cssText='display:block;margin-top:.32em;padding:.1em 0 .1em .65em;border-inline-start:2px solid color-mix(in srgb,currentColor 26%,transparent);color:inherit;opacity:.82;font-size:.93em;line-height:1.55;font-weight:400;overflow-wrap:anywhere;';
-        }else{
-          span.textContent=` ${clean}`;
-          span.style.cssText='color:inherit;opacity:.78;margin-inline-start:.3em;font-size:.93em;overflow-wrap:anywhere;';
+        if(clean){
+          const block=isStandaloneBlockText(record.node);
+          const span=document.createElement('span');span.dataset.siOwned='translation';span.lang=config?.target??'zh-Hans';
+          if(block){
+            span.textContent=clean;
+            span.style.cssText='display:block;margin-top:.32em;padding:.1em 0 .1em .65em;border-inline-start:2px solid color-mix(in srgb,currentColor 26%,transparent);color:inherit;opacity:.82;font-size:.93em;line-height:1.55;font-weight:400;overflow-wrap:anywhere;';
+          }else{
+            span.textContent=` ${clean}`;
+            span.style.cssText='color:inherit;opacity:.78;margin-inline-start:.3em;font-size:.93em;overflow-wrap:anywhere;';
+          }
+          record.node.after(span);record.annotation=span;
         }
-        record.node.after(span);record.annotation=span;
       }
     });record.state='translated';
   }
@@ -109,7 +115,7 @@ function boot(){
       const rect=container.getBoundingClientRect();const priority=rect.bottom>=0&&rect.top<=innerHeight?0:Math.abs(rect.top)+1000;
       const context=list.map(r=>r.source).join('').slice(0,2500);
       let segments:TextBlock['segments']=[],used:Record[]=[];let chars=0,tokens=0;
-      const flush=()=>{if(!segments.length)return;pending.push({block:{id:`b${++sequence}`,context,segments},records:[...new Set(used)],version:0,priority,attempted:false,tokens});status.total++;segments=[];used=[];chars=0;tokens=0;};
+      const flush=()=>{if(!segments.length)return;pending.push({block:{id:`b${++sequence}`,context,segments},records:[...new Set(used)],version:0,priority,failures:0,tokens});status.total++;segments=[];used=[];chars=0;tokens=0;};
       for(const record of list){const parts=split(record.source);for(let i=0;i<parts.length;i++){
         const estimated=estimateOutputTokens(parts[i]);
         if(chars+parts[i].length>6000||segments.length>=64||tokens+estimated>1800)flush();
@@ -122,7 +128,6 @@ function boot(){
   }
   async function requestBatch(work:Work[],run:number){
     const thisTask=taskId,requestId=crypto.randomUUID();
-    work.forEach(w=>w.attempted=true);
     const keepalive=setInterval(()=>message({type:'task:heartbeat'}).catch(()=>{}),15000);
     try{
       const result=await message<TranslationResult>({type:'translate',input:{kind:'page',requestId,taskId:thisTask,profileId:config!.profileId,target:config!.target,blocks:work.map(w=>w.block)}});
@@ -139,18 +144,20 @@ function boot(){
       }
     }catch(error){
       if(run!==generation||!active)return;
-      for(const w of work){failed.push(w);for(const r of w.records)if(same(r,w.version))r.state='failed';status.failed++;}
+      for(const w of work){w.failures++;failed.push(w);for(const r of w.records)if(same(r,w.version))r.state='failed';status.failed++;}
       status.message=error instanceof Error?error.message:'部分内容翻译失败。';
     }finally{clearInterval(keepalive);if(run===generation)publish();}
   }
   async function drain(run:number){
     if(processing||run!==generation||!active)return;processing=true;status.state='translating';publish();
     const worker=async()=>{while(active&&run===generation&&pending.length){
-      const batch:Work[]=[];let chars=0,contexts=0,count=0,tokens=0;
+      const batch:Work[]=[];let chars=0,contexts=0,count=0,tokens=0,maxBlocks=64,maxTokens=1800;
       while(pending.length){const next=pending[0],size=next.block.segments.reduce((n,s)=>n+s.text.length,0);
-        if(batch.length&&(chars+size>9000||contexts+next.block.context.length>10000||count+next.block.segments.length>192||batch.length>=64||tokens+next.tokens>1800))break;
+        const nextMaxBlocks=next.failures>=2?1:next.failures===1?4:64,nextMaxTokens=next.failures>=1?600:1800;
+        const limitBlocks=Math.min(maxBlocks,nextMaxBlocks),limitTokens=Math.min(maxTokens,nextMaxTokens);
+        if(batch.length&&(chars+size>9000||contexts+next.block.context.length>10000||count+next.block.segments.length>192||batch.length>=limitBlocks||tokens+next.tokens>limitTokens))break;
         pending.shift();if(!next.records.some(r=>same(r,next.version)))continue;
-        batch.push(next);chars+=size;contexts+=next.block.context.length;count+=next.block.segments.length;tokens+=next.tokens;
+        batch.push(next);chars+=size;contexts+=next.block.context.length;count+=next.block.segments.length;tokens+=next.tokens;maxBlocks=limitBlocks;maxTokens=limitTokens;
       }
       if(batch.length)await requestBatch(batch,run);else await yieldThread();
     }};

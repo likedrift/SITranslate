@@ -35,6 +35,26 @@ test('model output is mapped by IDs, and missing, duplicate or excessive outputs
   assert.throws(()=>parseSegments('{"segments":[{"id":"s1","text":"译文"},{"id":"s1","text":"另一译文"}]}',input.blocks));
   assert.throws(()=>parseSegments('not json',input.blocks));
   assert.throws(()=>parseSegments(JSON.stringify({segments:[{id:'s1',text:'x'.repeat(600)},{id:'s2',text:'ok'},{id:'s3',text:'ok'}]}),input.blocks));
+  assert.throws(()=>parseSegments(JSON.stringify({segments:[{id:'s1',text:'x'.repeat(300)},{id:'s2',text:'y'.repeat(300)},{id:'s3',text:'ok'}]}),input.blocks));
+  assert.throws(()=>parseSegments(JSON.stringify({segments:[{id:'unknown',text:'译文'},{id:'s1',text:'仔细阅读'},{id:'s2',text:'文档'},{id:'s3',text:'。'}]}),input.blocks));
+});
+test('multi-segment blocks accept absorbed empty segments, echoed block IDs, nested blocks, and block-level length bounds',()=>{
+  const inlineBlocks=[{id:'b1',context:'The improvements extend across all core features: more accurate diarization.',segments:[{id:'s1',text:'The '},{id:'s2',text:'improvements extend across all core features'},{id:'s3',text:': more accurate diarization.'}]}];
+  const absorbed=parseSegments(JSON.stringify({segments:[{id:'s1',text:''},{id:'s2',text:'这些改进涵盖所有核心功能'},{id:'s3',text:'：更精准的说话人分离。'}]}),inlineBlocks);
+  assert.deepEqual(absorbed,[{id:'s1',text:''},{id:'s2',text:'这些改进涵盖所有核心功能'},{id:'s3',text:'：更精准的说话人分离。'}]);
+  const nullAbsorbed=parseSegments(JSON.stringify({segments:[{id:'s1',text:null},{id:'s2',text:'这些改进涵盖所有核心功能'},{id:'s3',text:'：更精准的说话人分离。'}]}),inlineBlocks);
+  assert.equal(nullAbsorbed[0].text,'');
+  const withBlockEcho=parseSegments(JSON.stringify({segments:[{id:'b1',text:'整段上下文'},{id:'s1',text:' '},{id:'s2',text:'这些改进涵盖所有核心功能'},{id:'s3',text:'：更精准的说话人分离。'}]}),inlineBlocks);
+  assert.deepEqual(withBlockEcho.map(s=>s.id),['s1','s2','s3']);assert.equal(withBlockEcho[0].text,'');
+  const nested=parseSegments(JSON.stringify({blocks:[{id:'b1',segments:[{id:'s1',text:''},{id:'s2',text:'改进'},{id:'s3',text:'。'}]}]}),inlineBlocks);
+  assert.deepEqual(nested,[{id:'s1',text:''},{id:'s2',text:'改进'},{id:'s3',text:'。'}]);
+  assert.throws(()=>parseSegments(JSON.stringify({segments:[{id:'s1',text:''},{id:'s2',text:' '},{id:'s3',text:''}]}),inlineBlocks),/校验失败/);
+  const single=[{id:'b1',context:'Hello',segments:[{id:'s1',text:'Hello'}]}];
+  assert.throws(()=>parseSegments(JSON.stringify({segments:[{id:'s1',text:''}]}),single),/校验失败/);
+  assert.throws(()=>parseSegments(JSON.stringify({segments:[{id:'s1',text:null}]}),single),/校验失败/);
+  const longBlock=[{id:'b1',context:'The ' + 'word '.repeat(120),segments:[{id:'s1',text:'The '},{id:'s2',text:'word '.repeat(120)}]}];
+  const shifted=parseSegments(JSON.stringify({segments:[{id:'s1',text:'译'.repeat(520)},{id:'s2',text:'文'.repeat(80)}]}),longBlock);
+  assert.equal(shifted[0].text.length,520);
 });
 test('batch input rejects duplicate IDs and unbounded text before network',()=>{
   validateInput(input);
@@ -249,6 +269,36 @@ test('malformed responses stop after bounded subdivision and authentication is n
     await assert.rejects(new CompatibleAdapter().translate({...DEFAULT_SETTINGS.profiles[0],stream:false},input,new AbortController().signal),/不完整/);assert.ok(calls<=3);
     calls=0;globalThis.fetch=(async()=>{calls++;return new Response('',{status:401});}) as typeof fetch;
     await assert.rejects(new CompatibleAdapter().translate(DEFAULT_SETTINGS.profiles[0],input,new AbortController().signal),/API Key/);assert.equal(calls,1);
+  }finally{globalThis.fetch=original;}
+});
+test('multi-block segment validation errors subdivide by blocks without splitting single-block segments',async()=>{
+  const multiBlockInput:TranslationInput={kind:'page',profileId:'deepseek-default',taskId:'task',requestId:'request',target:'zh-Hans',blocks:[
+    {id:'b1',context:'The improvements extend.',segments:[{id:'s1',text:'The '},{id:'s2',text:'improvements extend.'}]},
+    {id:'b2',context:'Agent',segments:[{id:'s3',text:'Agent'}]},
+    {id:'b3',context:'User',segments:[{id:'s4',text:'User'}]},
+    {id:'b4',context:'Done.',segments:[{id:'s5',text:'Done.'}]}
+  ]};
+  const original=globalThis.fetch;const sizes:number[]=[];
+  globalThis.fetch=(async(_url,options)=>{
+    const blocks=JSON.parse(JSON.parse(String(options?.body)).messages[1].content).blocks;
+    sizes.push(blocks.length);
+    if(blocks.length>2){
+      // Simulate large-batch ID duplication glitch that resolves when split into smaller batches.
+      return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({segments:[{id:'s1',text:'a'},{id:'s1',text:'b'}]})}}],usage:{prompt_tokens:20,completion_tokens:10}}));
+    }
+    const segments=blocks.flatMap((b:any)=>b.segments.map((s:any)=>({id:s.id,text:s.text==='The '?'':'译:'+s.text})));
+    return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({segments})}}],usage:{prompt_tokens:10,completion_tokens:5}}));
+  }) as typeof fetch;
+  try{
+    const result=await new CompatibleAdapter().translate({...DEFAULT_SETTINGS.profiles[0],stream:false},multiBlockInput,new AbortController().signal);
+    assert.deepEqual(sizes,[4,2,2]);
+    assert.deepEqual(result.segments.map(s=>s.id),['s1','s2','s3','s4','s5']);
+    assert.equal(result.segments[0].text,'');
+    assert.equal(result.usage.requests,3);
+    let singleCalls=0;
+    globalThis.fetch=(async()=>{singleCalls++;return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({segments:[{id:'unknown',text:'bad'}]})}}]}));}) as typeof fetch;
+    await assert.rejects(new CompatibleAdapter().translate({...DEFAULT_SETTINGS.profiles[0],stream:false},input,new AbortController().signal),/校验失败/);
+    assert.equal(singleCalls,1);
   }finally{globalThis.fetch=original;}
 });
 test('empty or invalid status replies become idle and valid replies stay unchanged',()=>{

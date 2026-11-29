@@ -53,15 +53,56 @@ export function parseSegments(content: string, expected: TextBlock[]) {
   const clean = content.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
   let parsed: unknown;
   try { parsed = JSON.parse(clean); } catch { throw new Error('模型返回的格式不完整。请重试，或更换模型。'); }
-  const segments = (parsed as {segments?: unknown})?.segments;
+  const root = parsed as {segments?: unknown; blocks?: unknown};
+  const segments = Array.isArray(root?.segments)
+    ? root.segments
+    : Array.isArray(root?.blocks) && root.blocks.every(b => b && Array.isArray((b as {segments?: unknown}).segments))
+      ? root.blocks.flatMap(b => (b as {segments: unknown[]}).segments)
+      : undefined;
   if (!Array.isArray(segments)) throw new Error('模型没有返回有效译文。');
-  const wanted = new Map(expected.flatMap(b => b.segments).map(s => [s.id,s.text]));
+  const blockIds = new Set(expected.map(b => b.id));
+  const wanted = new Map<string, {text: string; blockIndex: number; blockSegments: number; blockLimit: number}>();
+  const blockLimits: number[] = [];
+  const blockNonEmpty: boolean[] = [];
+  const blockChars: number[] = [];
+  expected.forEach((b, blockIndex) => {
+    const sourceLen = b.segments.reduce((n, s) => n + s.text.length, 0);
+    const limit = Math.max(500, sourceLen * 12);
+    blockLimits.push(limit);
+    blockNonEmpty.push(false);
+    blockChars.push(0);
+    for (const s of b.segments) {
+      wanted.set(s.id, {text: s.text, blockIndex, blockSegments: b.segments.length, blockLimit: limit});
+    }
+  });
   const found = new Map<string,string>();
   for (const s of segments) {
-    if (!s || typeof s.id !== 'string' || typeof s.text !== 'string' || !wanted.has(s.id) || found.has(s.id) ||
-        !s.text.trim() || s.text.length > Math.max(500, wanted.get(s.id)!.length * 12)) throw new Error('译文片段校验失败，原文已保留。');
-    found.set(s.id,s.text);
+    if (!s || typeof s.id !== 'string') throw new Error('译文片段校验失败，原文已保留。');
+    const meta = wanted.get(s.id);
+    if (!meta) {
+      // Ignore extra entries echoing an input block ID (e.g. context translated as an extra row);
+      // all expected segment IDs remain strictly required below.
+      if (blockIds.has(s.id)) continue;
+      throw new Error('译文片段校验失败，原文已保留。');
+    }
+    const text = s.text === null && meta.blockSegments > 1 ? '' : s.text;
+    if (typeof text !== 'string' || found.has(s.id) || text.length > meta.blockLimit) {
+      throw new Error('译文片段校验失败，原文已保留。');
+    }
+    if (!text.trim()) {
+      // Single-segment blocks cannot become blank; multi-segment paragraphs may omit a short
+      // function-word segment (such as "The ") absorbed into an adjacent sibling segment.
+      if (meta.blockSegments === 1) throw new Error('译文片段校验失败，原文已保留。');
+      found.set(s.id, '');
+    } else {
+      blockNonEmpty[meta.blockIndex] = true;
+      blockChars[meta.blockIndex] += text.length;
+      found.set(s.id, text);
+    }
   }
   if (found.size !== wanted.size) throw new Error('译文缺少片段，原文已保留。');
+  for (let i = 0; i < expected.length; i++) {
+    if (!blockNonEmpty[i] || blockChars[i] > blockLimits[i]) throw new Error('译文片段校验失败，原文已保留。');
+  }
   return [...wanted.keys()].map(id => ({id,text:found.get(id)!}));
 }

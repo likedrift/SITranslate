@@ -7,6 +7,7 @@ export class ProviderError extends Error {
   constructor(message: string, readonly retryable = false) {super(message);}
 }
 export class IncompleteOutputError extends ProviderError {}
+export class SegmentValidationError extends ProviderError {}
 export class RateLimitError extends ProviderError {
   readonly rateLimited = true;
   constructor(message = '请求过于频繁，请稍后再试。') {super(message, true);}
@@ -69,10 +70,12 @@ export class CompatibleAdapter implements ProviderAdapter {
       calls++;
       try{return await this.once(profile,part,bounded,onText,collect);}
       catch(error){
-        if(!(error instanceof IncompleteOutputError)||depth>=2||calls>=7||bounded.aborted)throw error;
+        const splittable=error instanceof IncompleteOutputError||error instanceof SegmentValidationError;
+        if(!splittable||depth>=2||calls>=7||bounded.aborted)throw error;
         let left:TranslationInput['blocks'],right:TranslationInput['blocks'];
         if(part.blocks.length>1){const cut=Math.ceil(part.blocks.length/2);left=part.blocks.slice(0,cut);right=part.blocks.slice(cut);}
-        else {const block=part.blocks[0];if(block.segments.length<2)throw error;const cut=Math.ceil(block.segments.length/2);left=[{...block,segments:block.segments.slice(0,cut)}];right=[{...block,segments:block.segments.slice(cut)}];}
+        else if(error instanceof IncompleteOutputError){const block=part.blocks[0];if(block.segments.length<2)throw error;const cut=Math.ceil(block.segments.length/2);left=[{...block,segments:block.segments.slice(0,cut)}];right=[{...block,segments:block.segments.slice(cut)}];}
+        else throw error;
         const a=await attempt({...part,blocks:left},depth+1),b=await attempt({...part,blocks:right},depth+1);
         return {segments:[...a.segments,...b.segments],cached:false,usage};
       }
@@ -111,7 +114,7 @@ export class CompatibleAdapter implements ProviderAdapter {
     if(finishReason==='length')throw new IncompleteOutputError('模型输出被截断，缩小批次后仍未完成。可重试失败部分。');
     if(finishReason==='content_filter')throw new ProviderError('模型服务未返回这部分内容，原文已保留。');
     let segments;
-    try{segments=parseSegments(content,input.blocks);}catch(error){if(error instanceof Error&&/格式不完整|缺少片段/.test(error.message))throw new IncompleteOutputError('模型输出不完整，缩小批次后仍未完成。可重试失败部分。');throw error;}
+    try{segments=parseSegments(content,input.blocks);}catch(error){if(error instanceof Error&&/格式不完整|缺少片段/.test(error.message))throw new IncompleteOutputError('模型输出不完整，缩小批次后仍未完成。可重试失败部分。');if(error instanceof Error&&/校验失败|没有返回有效译文/.test(error.message))throw new SegmentValidationError(error.message);throw error;}
     return {segments,cached:false,usage:used};
   }
 }

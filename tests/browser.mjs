@@ -32,7 +32,7 @@ const server=http.createServer(async(req,res)=>{
     const blocks=JSON.parse(input.messages[1].content).blocks;requests.push({input,blocks,at:Date.now()});
     if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
     if(behavior==='auth'){res.writeHead(401);res.end('private diagnostic');return;}
-    let segments=blocks.flatMap(b=>b.segments).map(s=>({id:s.id,text:dictionary[s.text]??(behavior==='html'?'<img src=x onerror="window.hacked=true">':'译：'+s.text)}));
+    let segments=blocks.flatMap(b=>b.segments).map(s=>({id:s.id,text:behavior==='absorb'&&s.text==='Read '?'':behavior==='absorb'&&s.text==='documentation'?'仔细阅读文档':(dictionary[s.text]??(behavior==='html'?'<img src=x onerror="window.hacked=true">':'译：'+s.text))}));
     if(behavior==='invalid')segments=segments.slice(1);
     const truncated=behavior==='truncate'&&segments.length>6;
     const content=truncated?'{"segments":[':JSON.stringify({segments});
@@ -265,6 +265,19 @@ try{
   });
   await step('Output truncation automatically subdivides without writing incomplete translations',async()=>{
     await rpc('cache:clear');behavior='truncate';await act('start');await complete();assert.equal((await status()).failed,0);assert.equal(await page.locator('#plain').textContent(),'你好，世界。');await act('restore');behavior='normal';
+  });
+  await step('Absorbed empty inline segments render cleanly in replace and bilingual modes and restore intact',async()=>{
+    await rpc('cache:clear');behavior='absorb';await act('start');await complete();
+    assert.equal((await status()).failed,0);
+    assert.equal(await page.locator('#inline').textContent(),'仔细阅读文档 时请仔细。');
+    assert.equal(await page.locator('#link').textContent(),'仔细阅读文档');
+    await rpc('preferences:save',{target:'zh-Hans',display:'bilingual',profileId:'deepseek-default'});await act('display');
+    const annotations=await page.locator('#inline [data-si-owned=translation]').allTextContents();
+    assert.ok(annotations.length>0&&annotations.every(text=>text.trim().length>0));
+    await act('restore');
+    assert.equal(await page.locator('#inline').textContent(),'Read documentation carefully.');
+    await rpc('preferences:save',{target:'zh-Hans',display:'replace',profileId:'deepseek-default'});
+    behavior='normal';
   });
   await step('Stop cancels requests and prevents later DOM writes',async()=>{
     await rpc('cache:clear');delay=700;const before=requests.length;await act('start');await until(()=>requests.length>before);await act('stop');await new Promise(resolve=>setTimeout(resolve,900));assert.equal((await status()).state,'stopped');assert.equal(await page.locator('#plain').textContent(),'Hello world.');await act('restore');delay=0;
