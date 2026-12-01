@@ -2,7 +2,7 @@ import {EMPTY_STATUS,EMPTY_VIDEO_STATUS,isPageStatus,isVideoStatus,type Settings
 import {rpc,el,value,languageOptions,sitePattern,openSidePanelDirect} from './client';
 import {speechStatusOrIdle,type SpeechStatus} from '../core/speech';
 import type {CaptionLayout} from '../core/caption-layout';
-import {activeGlossary,hasSceneContent,type ContextDraft,type GlossaryStore} from '../core/glossary';
+import {activeGlossary,hasSceneContent,resolveEffectiveContext,type ContextDraft,type GlossaryStore,type PageContextEntry} from '../core/glossary';
 import {PAUSE_SCROLL_POPUP_NOTE,STREAM_OFF_WARNING} from '../core/live-hints';
 el('caption-pause-note').textContent=PAUSE_SCROLL_POPUP_NOTE;
 let settings:Settings;let busy=false;let currentTab:chrome.tabs.Tab|undefined;
@@ -137,7 +137,7 @@ async function init(){
   await refreshContext();
   paintCaption(await rpc<CaptionLayout>('caption:get'));
 }
-chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.glossaryStore?.newValue)paintContext(changes.glossaryStore.newValue);if(area==='local'&&changes.settings?.newValue){syncSettingsUI(changes.settings.newValue);}});
+chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='session'&&changes.pageContexts)void refreshContext();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.glossaryStore?.newValue){currentGlossaryStore=changes.glossaryStore.newValue;paintContext();}if(area==='local'&&changes.settings?.newValue){syncSettingsUI(changes.settings.newValue);}});
 chrome.permissions.onAdded.addListener(()=>void refreshSelection());
 chrome.permissions.onRemoved.addListener(()=>void refreshSelection());
 void init().catch(err=>error(err.message));
@@ -153,57 +153,100 @@ el('caption-mode').addEventListener('change',()=>void rpc('caption:save',{patch:
 el('caption-reading').addEventListener('change',()=>void rpc('caption:save',{patch:{readingMode:value('caption-reading')}}).catch(e=>error(e.message)));
 el('caption-lock').addEventListener('change',()=>void rpc('caption:save',{patch:{locked:el<HTMLInputElement>('caption-lock').checked}}).catch(e=>error(e.message)));
 el('caption-reset').addEventListener('click',()=>void rpc<CaptionLayout>('caption:reset').then(paintCaption).catch(e=>error(e.message)));
-function paintContext(store:GlossaryStore|undefined){
-  if(!store)return;
+let currentGlossaryStore:GlossaryStore|undefined;
+let currentPageContext:PageContextEntry|undefined;
+function paintContext(){
+  if(!currentGlossaryStore)return;
   const sel=el<HTMLSelectElement>('popup-context-select');
   sel.replaceChildren();
-  for(const p of store.profiles){
+  for(const p of currentGlossaryStore.profiles){
     const opt=document.createElement('option');opt.value=p.id;opt.textContent=p.name;sel.append(opt);
   }
-  sel.value=store.activeId;
-  const active=activeGlossary(store);
-  const enabled=store.enabled!==false;
+  sel.value=currentGlossaryStore.activeId;
+  el<HTMLInputElement>('popup-context-wiki').checked=currentGlossaryStore.wikiLookup===true;
+  const eff=resolveEffectiveContext(currentGlossaryStore,currentPageContext);
+  const pageBar=el('popup-page-ctx-bar');
+  pageBar.hidden=!currentPageContext;
+  if(currentPageContext){
+    el<HTMLInputElement>('popup-context-enabled').checked=currentPageContext.enabled;
+    const activeNow=eff.scope==='page';
+    setBadge('context-badge',activeNow?`本页·${currentPageContext.name.slice(0,5)}`:'',activeNow);
+    const preview=currentPageContext.background.trim()||currentPageContext.terms.trim();
+    el('popup-context-preview').textContent=currentPageContext.enabled
+      ?`本页临时生效（仅当前页，不影响其他页面）：${preview.slice(0,64)}${preview.length>64?'…':''}`
+      :`本页临时背景已暂停：${currentPageContext.name}`;
+    return;
+  }
+  const active=activeGlossary(currentGlossaryStore);
+  const enabled=currentGlossaryStore.enabled!==false;
   const has=hasSceneContent(active);
   el<HTMLInputElement>('popup-context-enabled').checked=enabled;
-  el<HTMLInputElement>('popup-context-wiki').checked=store.wikiLookup===true;
   setBadge('context-badge',enabled&&has?active.name.slice(0,8):'',enabled&&has);
   const preview=active.background.trim()||active.terms.trim();
   el('popup-context-preview').textContent=preview
-    ?`${enabled?'已生效：':'已暂停：'}${preview.slice(0,72)}${preview.length>72?'…':''}`
-    :'当前场景包为空。点击下方按钮可用你的模型自动提炼本页背景。';
+    ?`${enabled?'全局持久生效：':'全局持久已暂停：'}${preview.slice(0,68)}${preview.length>68?'…':''}`
+    :'未设置持久背景。点下方按钮可仅对当前页临时提炼背景，不会影响其他页面。';
 }
 async function refreshContext(){
-  try{const res=await rpc<{store:GlossaryStore}>('glossary:get');paintContext(res.store);}catch{}
+  try{
+    const res=await rpc<{store:GlossaryStore;pageContext?:PageContextEntry}>('glossary:get',{url:currentTab?.url??''});
+    currentGlossaryStore=res.store;
+    currentPageContext=res.pageContext;
+    paintContext();
+  }catch{}
 }
 el('popup-context-enabled').addEventListener('change',()=>{
   const enabled=el<HTMLInputElement>('popup-context-enabled').checked;
-  void rpc<GlossaryStore>('glossary:toggle',{enabled}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换场景背景。'));
+  if(currentPageContext){
+    void rpc<{pageContext?:PageContextEntry}>('glossary:page-toggle',{url:currentTab?.url??'',pageKey:currentPageContext.pageKey,enabled})
+      .then(res=>{currentPageContext=res.pageContext;paintContext();})
+      .catch(e=>error(e instanceof Error?e.message:'无法切换本页背景。'));
+    return;
+  }
+  void rpc<GlossaryStore>('glossary:toggle',{enabled}).then(store=>{currentGlossaryStore=store;paintContext();}).catch(e=>error(e instanceof Error?e.message:'无法切换场景背景。'));
 });
 el('popup-context-wiki').addEventListener('change',()=>{
   const wikiLookup=el<HTMLInputElement>('popup-context-wiki').checked;
-  void rpc<GlossaryStore>('glossary:toggle',{wikiLookup}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换维基百科检索。'));
+  void rpc<GlossaryStore>('glossary:toggle',{wikiLookup}).then(store=>{currentGlossaryStore=store;paintContext();}).catch(e=>error(e instanceof Error?e.message:'无法切换维基百科检索。'));
 });
 el('popup-context-select').addEventListener('change',()=>{
-  void rpc<GlossaryStore>('glossary:select',{id:value('popup-context-select')}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换场景包。'));
+  void rpc<GlossaryStore>('glossary:select',{id:value('popup-context-select')}).then(store=>{currentGlossaryStore=store;paintContext();}).catch(e=>error(e instanceof Error?e.message:'无法切换场景包。'));
+});
+el('popup-context-promote').addEventListener('click',()=>{
+  if(!currentPageContext)return;
+  void rpc<{store:GlossaryStore;pageContext:PageContextEntry}>('glossary:promote-page',{url:currentTab?.url??'',pageKey:currentPageContext.pageKey})
+    .then(res=>{
+      currentGlossaryStore=res.store;
+      paintContext();
+      el('popup-context-preview').textContent=`已存为持久场景包「${currentPageContext!.name}」，后续可在设置页管理。`;
+    })
+    .catch(e=>error(e instanceof Error?e.message:'保存为持久包失败。'));
+});
+el('popup-context-clear').addEventListener('click',()=>{
+  if(!currentPageContext)return;
+  void rpc<{pageContext?:PageContextEntry}>('glossary:page-toggle',{url:currentTab?.url??'',pageKey:currentPageContext.pageKey,clear:true})
+    .then(()=>{currentPageContext=undefined;paintContext();})
+    .catch(e=>error(e instanceof Error?e.message:'清除本页背景失败。'));
 });
 el('popup-context-generate').addEventListener('click',async()=>{
   const btn=el<HTMLButtonElement>('popup-context-generate');
   const useWiki=el<HTMLInputElement>('popup-context-wiki').checked;
   btn.disabled=true;error('');
-  el('popup-context-preview').textContent=useWiki?'正在优先检索维基百科并提炼当前页背景…':'正在读取当前页标题与标签并提炼背景…';
+  el('popup-context-preview').textContent=useWiki?'正在优先检索维基百科并提炼当前页临时背景…':'正在读取当前页标题与标签并提炼临时背景…';
   try{
-    const res=await rpc<{draft:ContextDraft;store?:GlossaryStore;wiki?:{title:string};wikiStatus?:string}>('glossary:generate',{useActiveTab:true,applyImmediately:true,useWiki});
-    if(res.store)paintContext(res.store);
-    else await refreshContext();
+    const res=await rpc<{draft:ContextDraft;pageContext?:PageContextEntry;store?:GlossaryStore;wiki?:{title:string};wikiStatus?:string}>('glossary:generate',{useActiveTab:true,applyToPage:true,useWiki});
+    if(res.store)currentGlossaryStore=res.store;
+    if(res.pageContext)currentPageContext=res.pageContext;
+    paintContext();
     const prefix=res.wiki?.title
-      ?`已参考维基百科《${res.wiki.title}》：`
+      ?`已参考维基百科《${res.wiki.title}》仅对本页生效：`
       :res.wikiStatus==='unreachable'
-        ?'维基百科暂不可达，已按本页保守提炼：'
+        ?'维基百科暂不可达，已按本页保守生效：'
         :res.wikiStatus==='not_found'
-          ?'维基未匹配到词条，已按本页保守提炼：'
-          :'已按本页提炼（建议点编辑核对）：';
-    const snippet=(res.draft.background||res.draft.terms).slice(0,60);
-    el('popup-context-preview').textContent=`${prefix}${snippet}${(res.draft.background||res.draft.terms).length>60?'…':''}`;
+          ?'维基未匹配到词条，已按本页保守生效：'
+          :'已仅对本页临时生效（不影响其他页面）：';
+    const snippet=(res.draft.background||res.draft.terms).slice(0,56);
+    el('popup-context-preview').textContent=`${prefix}${snippet}${(res.draft.background||res.draft.terms).length>56?'…':''}`;
   }catch(e){
     error(e instanceof Error?e.message:'自动提炼背景失败。');
     await refreshContext();

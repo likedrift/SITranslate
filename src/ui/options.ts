@@ -359,8 +359,18 @@ el('glossary-save').addEventListener('click',async()=>{
     creatingGlossary=false;
     renderGlossaries();
     clearSpeechContextDirty();
-    localStatus('glossary-feedback',id?'场景背景包已保存并全局生效。':`已新建并启用场景背景包「${name}」。`,'success');
+    localStatus('glossary-feedback',id?'持久场景背景包已保存并全局生效。':`已新建并启用持久场景包「${name}」。`,'success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'保存场景包失败。','error');}
+});
+el('glossary-clear').addEventListener('click',async()=>{
+  if(creatingGlossary){creatingGlossary=false;renderGlossaries();localStatus('glossary-feedback','已取消新建。');return;}
+  try{
+    glossaryStore=await rpc<GlossaryStore>('glossary:clear',{id:value('glossary-list')});
+    renderGlossaries();
+    el<HTMLTextAreaElement>('speech-context').value='';
+    clearSpeechContextDirty();
+    localStatus('glossary-feedback','已清空当前持久场景包内容，恢复为空白默认状态。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'清空场景包失败。','error');}
 });
 el('glossary-delete').addEventListener('click',async()=>{
   if(creatingGlossary){creatingGlossary=false;renderGlossaries();localStatus('glossary-feedback','已取消新建。');return;}

@@ -613,7 +613,12 @@ try{
     assert.ok(!offSys.includes('Scene background'));
     await act('restore');
 
-    // 2. Player Controls: one-click AI recognize video background (with channel/tags) & cycle toggle, plus Wiki toggle persistence.
+    // Clear persistent global pack back to clean empty default before testing per-video ephemeral AI context isolation.
+    await ui.locator('#glossary-clear').click();
+    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('已清空'));
+    assert.equal(await ui.locator('#glossary-background').inputValue(),'');
+
+    // 2. Player Controls: one-click AI recognize video background stays scoped to THIS video only (never mutates global pack or speechSettings, and resets on video switch).
     await ui.locator('#context-wiki').setChecked(true);
     await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('维基百科优先检索'));
     assert.equal((await rpc('glossary:get')).store.wikiLookup,true);
@@ -626,10 +631,19 @@ try{
     await until(async()=>await controls.count()===1);
     await toggle.click();await until(async()=>await controls.locator('#context-ai').isEnabled());
     await controls.locator('#context-ai').click();
-    await until(async()=>await controls.locator('#scene-context-val').textContent()==='乐队纪录片');
-    assert.match(await controls.locator('#feedback').textContent()??'',/已按本页信息启用场景背景/);
+    await until(async()=>await controls.locator('#scene-context-val').textContent()==='本片·乐队纪录片');
+    assert.match(await controls.locator('#feedback').textContent()??'',/仅对本视频启用临时背景/);
+    // Global persistent pack and speechSettings.context MUST remain empty (unpolluted).
+    const afterPlayerAi=await rpc('glossary:get');
+    assert.equal(afterPlayerAi.store.profiles[0].background,'');
+    assert.equal((await rpc('speech:settings-get')).context,'');
     await controls.locator('#scene-context').click();
     await until(async()=>await controls.locator('#scene-context-val').textContent()==='已关闭');
+    // Switching to another video must NOT inherit video A's ephemeral context.
+    await page.goto('https://www.youtube.com/watch?v=othervideo');await activate();
+    await until(async()=>await controls.count()===1);
+    await toggle.click();await until(async()=>await controls.locator('#scene-context').isEnabled());
+    assert.equal(await controls.locator('#scene-context-val').textContent(),'未配置');
     await context.unroute('https://www.youtube.com/watch*');
   });
   await step('Invalidated extension context cleans stale captions, shows Chinese recovery notice with reload action, and teardown unmounts cleanly',async()=>{

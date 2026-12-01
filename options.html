@@ -30,7 +30,7 @@
     </nav>
     <div class="aside-foot">
       <button type="button" id="open-welcome" class="text-button compact">打开新手引导</button>
-      <p class="version" id="app-version">VERSION 0.8.3</p>
+      <p class="version" id="app-version">VERSION 0.9.0</p>
     </div>
   </aside>
   <main>
@@ -142,11 +142,11 @@
           </label>
           <div class="wide field-group context-panel" id="context-box">
             <div class="section-heading-row">
-              <label for="glossary-background">场景背景与术语包（可选）</label>
-              <span class="section-tag">作用于字幕 / 语音 / 网页</span>
+              <label for="glossary-background">持久场景背景与术语包（可选）</label>
+              <span class="section-tag">仅手动保存后持久生效</span>
             </div>
             <label class="switch-row">
-              <span class="switch-text">翻译时启用当前场景背景<small class="inline-note">（放在静态 system 提示中，可命中缓存）</small></span>
+              <span class="switch-text">翻译时启用持久场景背景<small class="inline-note">（本页 AI 临时背景优先且不覆盖此处）</small></span>
               <span class="switch">
                 <input id="context-enabled" type="checkbox" role="switch" checked>
                 <span class="switch-ui" aria-hidden="true"></span>
@@ -164,6 +164,7 @@
               <input id="glossary-name" maxlength="60" placeholder="场景名称（如：某乐队纪录片 / 课程）">
               <button type="button" id="glossary-new" class="secondary">新建</button>
               <button type="button" id="glossary-save" class="secondary">保存包</button>
+              <button type="button" id="glossary-clear" class="text-button">清空</button>
               <button type="button" id="glossary-delete" class="text-button danger" disabled>删除</button>
             </div>
             <div class="context-ai-row">

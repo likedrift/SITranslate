@@ -11,7 +11,7 @@ import {streamSegment} from './core/stream-text';
 import {isLiveSubtitle,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
 import {DEFAULT_SPEECH,isStreaming,normalizeSpeech,type SpeechSettings} from './core/speech';
 import {FREE_LICENSE_STATUS,effectiveLicenseStatus,hasProFeature,verifyLicenseToken,type LicenseStatus} from './core/license';
-import {DEFAULT_GLOSSARIES,MAX_GLOSSARY_PROFILES,activeGlossary,buildContextDraftPrompt,buildTranslationContext,deleteGlossary,hasSceneContent,normalizeGlossaries,normalizeStyle,parseContextDraft,upsertGlossary,type ContextBriefSource,type ContextDraft,type GlossaryStore} from './core/glossary';
+import {DEFAULT_GLOSSARIES,MAX_GLOSSARY_PROFILES,activeGlossary,buildContextDraftPrompt,buildTranslationContext,clearGlossaryContent,deleteGlossary,hasSceneContent,normalizeGlossaries,normalizePageContextKey,normalizeStyle,parseContextDraft,resolveEffectiveContext,upsertGlossary,type ContextBriefSource,type ContextDraft,type GlossaryStore,type PageContextEntry} from './core/glossary';
 import {lookupWikiReference,type WikiLookupResult,type WikiReference} from './core/wiki';
 import {addVocabItem,normalizeVocab,removeVocabItem,type VocabItem} from './core/vocab';
 import {exportBackup,importBackup} from './core/backup';
@@ -35,6 +35,8 @@ const activeTabTranscript=new Map<number,string>();
 const summaryJobs=new Map<string,AbortController>();
 let cachedLicense:LicenseStatus={...FREE_LICENSE_STATUS};
 let glossaryStore:GlossaryStore=structuredClone(DEFAULT_GLOSSARIES);
+const pageContexts=new Map<string,PageContextEntry>();
+const MAX_PAGE_CONTEXTS=24;
 const videoTabs=new Set<number>();
 const write=(values:Record<string,unknown>)=> {storageWrites=storageWrites.catch(()=>{}).then(()=>chrome.storage.session.set(values));return storageWrites;};
 function persistTranscriptSoon(){
@@ -100,9 +102,14 @@ const initialized=(async()=>{
   await chrome.storage.session.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'});
   const local=await chrome.storage.local.get('settings');
   if(local.settings){try{validateSettings(local.settings);settings=local.settings;if(migrateDefaultProfile(settings))await chrome.storage.local.set({settings});}catch{ /* Keep recoverable defaults if an old configuration is malformed. */ }}
-  const session=await chrome.storage.session.get(['translationCache','jobHistory','taskBudgets']);
+  const session=await chrome.storage.session.get(['translationCache','jobHistory','taskBudgets','pageContexts']);
   cache.load(session.translationCache??[]);
   for(const [key,value] of Object.entries(session.taskBudgets??{}))taskBudget.set(key,value as {chars:number;limit:number});
+  if(session.pageContexts&&typeof session.pageContexts==='object'){
+    for(const [k,v] of Object.entries(session.pageContexts as Record<string,PageContextEntry>)){
+      if(k&&v&&typeof v==='object'&&typeof v.name==='string')pageContexts.set(k,v);
+    }
+  }
   const history=session.jobHistory??{};jobHistory=history;
   for(const key of Object.keys(history))if(['queued','running'].includes(history[key].state))history[key].state='interrupted';
   await write({jobHistory:history});
@@ -117,12 +124,41 @@ const initialized=(async()=>{
   glossaryStore=normalizeGlossaries(storedGloss.glossaryStore,String((storedGloss.speechSettings as SpeechSettings|undefined)?.context??''));
   await refreshLicenseStatus();
 })();
-function currentSceneContext(mode:'general'|'live'){
-  return buildTranslationContext(activeGlossary(glossaryStore),glossaryStore.enabled,mode);
+function getPageContextForUrl(url?:string):PageContextEntry|undefined{
+  const key=normalizePageContextKey(url??'');
+  return key?pageContexts.get(key):undefined;
 }
-function sceneContextSummary(){
-  const active=activeGlossary(glossaryStore);
-  return {enabled:glossaryStore.enabled,activeId:active.id,activeName:active.name,hasContent:hasSceneContent(active),count:glossaryStore.profiles.length};
+async function persistPageContexts(){
+  await write({pageContexts:Object.fromEntries(pageContexts)});
+}
+async function setPageContext(entry:PageContextEntry){
+  pageContexts.delete(entry.pageKey);
+  pageContexts.set(entry.pageKey,entry);
+  while(pageContexts.size>MAX_PAGE_CONTEXTS)pageContexts.delete(pageContexts.keys().next().value!);
+  await persistPageContexts();
+  notifyPlayersRefresh();
+}
+async function deletePageContext(pageKey:string){
+  if(!pageKey||!pageContexts.has(pageKey))return;
+  pageContexts.delete(pageKey);
+  await persistPageContexts();
+  notifyPlayersRefresh();
+}
+function currentSceneContext(mode:'general'|'live',url?:string){
+  const eff=resolveEffectiveContext(glossaryStore,getPageContextForUrl(url));
+  return eff.enabled&&eff.profile?buildTranslationContext(eff.profile,true,mode):'';
+}
+function sceneContextSummary(url?:string){
+  const eff=resolveEffectiveContext(glossaryStore,getPageContextForUrl(url));
+  const has=hasSceneContent(eff.profile);
+  return {
+    enabled:eff.enabled&&has,
+    activeId:eff.profile?.id??glossaryStore.activeId,
+    activeName:eff.activeName,
+    hasContent:has,
+    count:glossaryStore.profiles.length,
+    scope:eff.scope
+  };
 }
 function notifyPlayersRefresh(){
   void chrome.tabs.query({}).then(tabs=>Promise.all(tabs.filter(t=>t.id!==undefined&&isSupportedPlayerPage(t.url??'')).map(t=>chrome.tabs.sendMessage(t.id!,{type:'player:refresh'},{frameId:0}).catch(()=>{})))).catch(()=>{});
@@ -208,7 +244,23 @@ async function generateContextBrief(
   await updateUsage(res.usage);
   return {draft:parseContextDraft(res.content),wiki,wikiStatus};
 }
-async function applyGeneratedDraft(draft:ContextDraft):Promise<GlossaryStore>{
+async function savePageDraft(url:string,draft:ContextDraft,wikiTitle?:string):Promise<PageContextEntry>{
+  const pageKey=normalizePageContextKey(url);
+  if(!pageKey)throw new Error('当前页面不支持绑定临时背景，请在普通网页或视频页使用。');
+  const entry:PageContextEntry={
+    pageKey,
+    name:draft.name,
+    background:draft.background,
+    style:draft.style,
+    terms:draft.terms,
+    enabled:true,
+    ...(wikiTitle?{wikiTitle}:{}),
+    updatedAt:Date.now()
+  };
+  await setPageContext(entry);
+  return entry;
+}
+async function promoteDraftToPersistent(draft:ContextDraft):Promise<GlossaryStore>{
   const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
   const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
   const current=normalizeGlossaries(data.glossaryStore,speechSaved.context);
@@ -233,7 +285,7 @@ const trusted=(sender:chrome.runtime.MessageSender)=> sender.id===chrome.runtime
 let captionWrites=Promise.resolve<unknown>(undefined);
 async function captionLayout():Promise<CaptionLayout>{return normalizeCaption((await chrome.storage.local.get('captionLayout')).captionLayout);}
 function saveCaption(patch:Partial<CaptionLayout>,reset=false){const next=captionWrites.catch(()=>{}).then(async()=>{const s=reset?structuredClone(DEFAULT_CAPTION):{...await captionLayout(),...patch};validateCaption(s);await chrome.storage.local.set({captionLayout:s});const targets=videoTabs.size?[...videoTabs]:(await chrome.tabs.query({active:true})).filter(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??'')).map(t=>t.id!);await Promise.all(targets.map(id=>chrome.tabs.sendMessage(id,{type:'video:layout',layout:s},{frameId:0}).catch(()=>{})));return s;});captionWrites=next;return next;}
-const speech=createSpeechController({ready:initialized,config:safeConfig,onGlossarySync:store=>{glossaryStore=store;notifyPlayersRefresh();},onTabAttach:id=>{videoTabs.add(id);},onTranscript:entry=>{void chrome.tabs.get(entry.tabId).then(tab=>appendTranscript({tabId:entry.tabId,sessionId:`speech-${entry.sessionId}`,title:tab.title,url:entry.url??tab.url,sourceType:'speech',entryId:entry.id,startMs:entry.startMs,endMs:entry.endMs,source:entry.source,translation:entry.translation}),()=>appendTranscript({tabId:entry.tabId,sessionId:`speech-${entry.sessionId}`,url:entry.url,sourceType:'speech',entryId:entry.id,startMs:entry.startMs,endMs:entry.endMs,source:entry.source,translation:entry.translation}));},translate:async(input,tabId,observer)=>{const tab=await chrome.tabs.get(tabId);return translate(input,{id:chrome.runtime.id,tab,frameId:0,url:tab.url},observer,true);},cancel:taskId=>{for(const job of jobs.values())if(job.taskId===taskId)job.controller.abort();}});
+const speech=createSpeechController({ready:initialized,config:safeConfig,onGlossarySync:store=>{glossaryStore=store;notifyPlayersRefresh();},speechTermsForTab:url=>{const entry=getPageContextForUrl(url);return entry?.enabled?entry.terms:undefined;},onTabAttach:id=>{videoTabs.add(id);},onTranscript:entry=>{void chrome.tabs.get(entry.tabId).then(tab=>appendTranscript({tabId:entry.tabId,sessionId:`speech-${entry.sessionId}`,title:tab.title,url:entry.url??tab.url,sourceType:'speech',entryId:entry.id,startMs:entry.startMs,endMs:entry.endMs,source:entry.source,translation:entry.translation}),()=>appendTranscript({tabId:entry.tabId,sessionId:`speech-${entry.sessionId}`,url:entry.url,sourceType:'speech',entryId:entry.id,startMs:entry.startMs,endMs:entry.endMs,source:entry.source,translation:entry.translation}));},translate:async(input,tabId,observer)=>{const tab=await chrome.tabs.get(tabId);return translate(input,{id:chrome.runtime.id,tab,frameId:0,url:tab.url},observer,true);},cancel:taskId=>{for(const job of jobs.values())if(job.taskId===taskId)job.controller.abort();}});
 const pageSender=(sender:chrome.runtime.MessageSender)=> sender.id===chrome.runtime.id && sender.tab?.id!==undefined && /^https?:\/\//.test(sender.url??'');
 function errorText(error:unknown){return error instanceof Error?error.message:'操作失败，请重试。';}
 async function recordJob(key:string,state:string) {
@@ -279,7 +331,7 @@ async function translate(input:TranslationInput,sender:chrome.runtime.MessageSen
     if(input.profileId!==settings.activeProfileId)input={...input,profileId:settings.activeProfileId};
   }
   if(input.kind!=='test'){
-    const sc=currentSceneContext(isLiveSubtitle(input)?'live':'general');
+    const sc=currentSceneContext(isLiveSubtitle(input)?'live':'general',sender.url??sender.tab?.url);
     if(sc)input={...input,sceneContext:sc};
   }
   const profile=settings.profiles.find(p=>p.id===input.profileId);
@@ -368,11 +420,12 @@ async function selectionState(url:string){
   return {enabled:configured&&await chrome.permissions.contains({origins:[pattern]}),supported:true};
 }
 async function playerStatus(tabId:number):Promise<PlayerState>{
-  const [voice,video,commands,layout]=await Promise.all([
+  const [voice,video,commands,layout,tab]=await Promise.all([
     speech.statusForTab(tabId),
     chrome.tabs.sendMessage(tabId,{type:'video:player-status'},{frameId:0}).catch(()=>undefined),
     chrome.commands.getAll(),
-    captionLayout()
+    captionLayout(),
+    chrome.tabs.get(tabId).catch(()=>undefined)
   ]);
   return {
     speech:voice,
@@ -381,7 +434,7 @@ async function playerStatus(tabId:number):Promise<PlayerState>{
     showOriginal:layout.showOriginal,
     captionStyle:layout.style??'glass',
     fontSize:layout.fontSize,
-    sceneContext:sceneContextSummary()
+    sceneContext:sceneContextSummary(tab?.url)
   };
 }
 async function route(message:any,sender:chrome.runtime.MessageSender){
@@ -403,6 +456,11 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       return playerStatus(tabId);
     }
     if(message.type==='player:context-cycle'){
+      const pageEntry=getPageContextForUrl(sender.url);
+      if(pageEntry){
+        await setPageContext({...pageEntry,enabled:!pageEntry.enabled,updatedAt:Date.now()});
+        return playerStatus(tabId);
+      }
       const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
       const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
       const current=normalizeGlossaries(data.glossaryStore,speechSaved.context);
@@ -435,7 +493,7 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       const tags=Array.isArray(message.tags)?message.tags.map((x:unknown)=>String(x??'').slice(0,40)).filter(Boolean).slice(0,12):[];
       const description=String(message.description??'').slice(0,1500);
       const {draft,wiki,wikiStatus}=await generateContextBrief({title,url:sender.url,channel,collection,tags,description},{useWiki:glossaryStore.wikiLookup});
-      await applyGeneratedDraft(draft);
+      await savePageDraft(sender.url??'',draft,wiki?.title);
       return {state:await playerStatus(tabId),draft,wiki:wiki?{lang:wiki.lang,title:wiki.title,url:wiki.url}:undefined,wikiStatus};
     }
     if(message.type!=='player:action'||!['speech','captions'].includes(message.mode)||!['start','stop'].includes(message.action))throw new Error('不支持的播放器操作。');
@@ -657,7 +715,46 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
       const fallback=String((data.speechSettings as SpeechSettings|undefined)?.context??'');
       glossaryStore=normalizeGlossaries(data.glossaryStore,fallback);
-      return {store:glossaryStore,license:currentLicense()};
+      const pageUrl=typeof message.url==='string'?message.url:'';
+      const pageKey=normalizePageContextKey(pageUrl);
+      const pageContext=pageKey?pageContexts.get(pageKey):undefined;
+      return {store:glossaryStore,pageContext,pageKey,license:currentLicense()};
+    }
+    case 'glossary:clear':{
+      const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
+      const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
+      const current=normalizeGlossaries(data.glossaryStore,speechSaved.context);
+      const targetId=typeof message.id==='string'&&message.id?message.id:current.activeId;
+      const next=clearGlossaryContent(current,targetId);
+      const active=activeGlossary(next);
+      const termsChanged=active.terms!==speechSaved.context;
+      const validatedSpeech=normalizeSpeech({...speechSaved,context:active.terms});
+      glossaryStore=next;
+      if(termsChanged)await speech.stopIfRunning('术语包已清空，请重新开始实时语音。');
+      await chrome.storage.local.set({glossaryStore:next,speechSettings:validatedSpeech});
+      await speech.refreshGlossary();
+      notifyPlayersRefresh();
+      return next;
+    }
+    case 'glossary:page-toggle':{
+      const pageKey=normalizePageContextKey(String(message.url??''))||String(message.pageKey??'');
+      if(!pageKey)return {pageContext:undefined};
+      if(message.clear){
+        await deletePageContext(pageKey);
+        return {pageContext:undefined};
+      }
+      const existing=pageContexts.get(pageKey);
+      if(!existing)return {pageContext:undefined};
+      const updated:PageContextEntry={...existing,enabled:Boolean(message.enabled),updatedAt:Date.now()};
+      await setPageContext(updated);
+      return {pageContext:updated};
+    }
+    case 'glossary:promote-page':{
+      const pageKey=normalizePageContextKey(String(message.url??''))||String(message.pageKey??'');
+      const existing=pageKey?pageContexts.get(pageKey):undefined;
+      if(!existing)throw new Error('当前页面没有可保存的临时背景。');
+      const store=await promoteDraftToPersistent({name:existing.name,background:existing.background,style:existing.style,terms:existing.terms});
+      return {store,pageContext:existing};
     }
     case 'glossary:toggle':{
       const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
@@ -676,7 +773,7 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     case 'glossary:generate':{
       const hint=typeof message.hint==='string'?message.hint.trim():'';
       let meta:{title?:string;url?:string;channel?:string;collection?:string;tags?:string[];description?:string}={};
-      if(message.useActiveTab){
+      if(message.useActiveTab||message.applyToPage){
         const tabs=await chrome.tabs.query({active:true,lastFocusedWindow:true});
         const target=tabs.find(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??''))
           ??(await chrome.tabs.query({active:true})).find(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??''));
@@ -685,9 +782,9 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       const useWiki=typeof message.useWiki==='boolean'?message.useWiki:glossaryStore.wikiLookup;
       const {draft,wiki,wikiStatus}=await generateContextBrief({...meta,userHint:hint},{useWiki});
       const wikiMeta=wiki?{lang:wiki.lang,title:wiki.title,url:wiki.url}:undefined;
-      if(message.applyImmediately){
-        const store=await applyGeneratedDraft(draft);
-        return {draft,store,sourceTitle:meta.title??'',wiki:wikiMeta,wikiStatus};
+      if(message.applyToPage||message.applyImmediately){
+        const pageContext=await savePageDraft(meta.url??'',draft,wiki?.title);
+        return {draft,pageContext,store:glossaryStore,sourceTitle:meta.title??'',wiki:wikiMeta,wikiStatus};
       }
       return {draft,sourceTitle:meta.title??'',wiki:wikiMeta,wikiStatus};
     }

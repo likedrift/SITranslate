@@ -30,6 +30,28 @@ export interface ContextDraft {
   terms: string;
 }
 
+/** Ephemeral AI-generated context bound strictly to one page/video key in session storage. */
+export interface PageContextEntry {
+  pageKey: string;
+  name: string;
+  background: string;
+  style: ContextStyle;
+  terms: string;
+  enabled: boolean;
+  wikiTitle?: string;
+  updatedAt: number;
+}
+
+export type ContextScope = 'page' | 'global' | 'none';
+
+export interface EffectiveContext {
+  scope: ContextScope;
+  enabled: boolean;
+  activeName: string;
+  profile?: GlossaryProfile;
+  pageEntry?: PageContextEntry;
+}
+
 export const MAX_GLOSSARY_PROFILES = 24;
 export const MAX_GLOSSARY_TERMS_CHARS = 2000;
 export const MAX_GLOSSARY_BACKGROUND_CHARS = 600;
@@ -166,6 +188,85 @@ export function deleteGlossary(store: GlossaryStore, id: string): GlossaryStore 
   if (nextProfiles.length === store.profiles.length) return store;
   const activeId = nextProfiles.some(p => p.id === store.activeId) ? store.activeId : nextProfiles[0].id;
   return { activeId, enabled: store.enabled, wikiLookup: store.wikiLookup, profiles: nextProfiles };
+}
+
+/** Clears content of a persistent pack back to clean placeholder state without deleting the slot. */
+export function clearGlossaryContent(store: GlossaryStore, id: string, now = Date.now()): GlossaryStore {
+  const next = structuredClone(store);
+  const target = next.profiles.find(p => p.id === id) ?? activeGlossary(next);
+  if (!target) return next;
+  if (target.id === 'default') target.name = '默认场景';
+  target.background = '';
+  target.style = 'natural';
+  target.terms = '';
+  target.updatedAt = now;
+  return next;
+}
+
+/**
+ * Computes a canonical page/video identity key so ephemeral AI context stays bound
+ * to the exact video/article and auto-invalidates on SPA video switch or other tabs.
+ */
+export function normalizePageContextKey(rawUrl: string): string {
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { return ''; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+  const host = u.hostname.toLowerCase();
+  if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+    if (u.pathname === '/watch') {
+      const v = u.searchParams.get('v')?.trim();
+      if (v) return `youtube:v:${v.slice(0, 64)}`;
+    }
+    const m = u.pathname.match(/^\/(shorts|live|embed)\/([^/?#]+)/);
+    if (m) return `youtube:${m[1]}:${m[2].slice(0, 64)}`;
+  }
+  if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
+    if (host === 'live.bilibili.com') {
+      const room = u.pathname.match(/^\/(\d+)/)?.[1];
+      if (room) return `bilibili:live:${room}`;
+    }
+    const bv = u.pathname.match(/\/video\/(BV[a-zA-Z0-9]+|av\d+)/i)?.[1];
+    if (bv) {
+      const p = u.searchParams.get('p')?.trim();
+      return p && /^\d+$/.test(p) && p !== '1' ? `bilibili:${bv}:p${p}` : `bilibili:${bv}`;
+    }
+  }
+  if (host === 'twitch.tv' || host.endsWith('.twitch.tv')) {
+    const vod = u.pathname.match(/^\/videos\/(\d+)/)?.[1];
+    if (vod) return `twitch:vod:${vod}`;
+    const chan = u.pathname.match(/^\/([a-zA-Z0-9_]+)/)?.[1];
+    if (chan) return `twitch:${chan.toLowerCase()}`;
+  }
+  const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
+  return `${u.protocol}//${host}${cleanPath}`.slice(0, 240);
+}
+
+/** Resolves effective translation context: page-scoped ephemeral entry takes precedence over global persistent pack. */
+export function resolveEffectiveContext(
+  globalStore: GlossaryStore,
+  pageEntry?: PageContextEntry
+): EffectiveContext {
+  if (pageEntry) {
+    const profile: GlossaryProfile = {
+      id: `page:${pageEntry.pageKey}`,
+      name: pageEntry.name,
+      background: pageEntry.background,
+      style: normalizeStyle(pageEntry.style),
+      terms: pageEntry.terms,
+      updatedAt: pageEntry.updatedAt
+    };
+    const has = hasSceneContent(profile);
+    if (pageEntry.enabled && has) {
+      return { scope: 'page', enabled: true, activeName: pageEntry.name, profile, pageEntry };
+    }
+    return { scope: 'none', enabled: false, activeName: pageEntry.name, profile, pageEntry };
+  }
+  const active = activeGlossary(globalStore);
+  const has = hasSceneContent(active);
+  if (globalStore.enabled && has) {
+    return { scope: 'global', enabled: true, activeName: active.name, profile: active };
+  }
+  return { scope: 'none', enabled: globalStore.enabled, activeName: active.name, profile: active };
 }
 
 /**

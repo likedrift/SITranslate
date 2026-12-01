@@ -1,4 +1,4 @@
-import {DEFAULT_SPEECH,IDLE_SPEECH,isSpeechStatus,normalizeSpeech,speechAuthRule,speechStatusOrIdle,vadSilenceMs,type SpeechStatus,type SpeechSettings} from './core/speech';
+import {DEFAULT_SPEECH,IDLE_SPEECH,isSpeechStatus,isStreaming,normalizeSpeech,speechAuthRule,speechStatusOrIdle,vadSilenceMs,type SpeechStatus,type SpeechSettings} from './core/speech';
 import {normalizeGlossaries,type GlossaryStore} from './core/glossary';
 import {liveInterruptHint} from './core/live-hints';
 import type {PublicConfig,TranslationInput,TranslationResult,TranslationObserver} from './core/types';
@@ -11,7 +11,7 @@ const SKIP_AFTER_MS=12000,EXPIRE_AFTER_MS=15000,TRANSLATION_TIMEOUT_MS=12000;
 const LATEST_LIMIT=128,SOURCE_META_LIMIT=32,FINAL_ITEM_LIMIT=64;
 /** Health, finals and paint share one full snapshot. Lifecycle and failures flush immediately. */
 export const SPEECH_PERSIST_INTERVAL_MS=15_000;
-export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number)=>void;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;onGlossarySync?:(store:GlossaryStore)=>void}){
+export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number)=>void;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;onGlossarySync?:(store:GlossaryStore)=>void;speechTermsForTab?:(url?:string)=>string|undefined}){
   let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],busy=false,epoch=0,context='',shownOrder=-1;
   const utterances=new Utterances(),latest=new Map<string,string>(),translatedPieces=new Map<string,string>(),finalItems=new Set<string>();
   const diagnostics=new SpeechDiagnostics(),sourceMeta=new Map<string,{firstAt:number;receivedAt:number;sourceEndAt?:number}>();
@@ -139,11 +139,14 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     finally{clearTimeout(timeout);if(run===epoch){inflight=undefined;busy=false;void pump();}}
   }
   async function start(test=false,targetTabId?:number){
-    await stop();const saved=await chrome.storage.local.get('speechSettings');const settings=normalizeSpeech(saved.speechSettings??DEFAULT_SPEECH);
-    speechGlossary=liveGlossary(settings.context);
-    if(!settings.apiKey.trim())throw new Error('请先在设置的「实时语音」中填写百炼 API Key。');
-    config=await deps.config(settings.profileId);if(!test&&!config.ready)throw new Error('请先配置文字翻译模型。');
+    await stop();const saved=await chrome.storage.local.get('speechSettings');const baseSettings=normalizeSpeech(saved.speechSettings??DEFAULT_SPEECH);
+    if(!baseSettings.apiKey.trim())throw new Error('请先在设置的「实时语音」中填写百炼 API Key。');
+    config=await deps.config(baseSettings.profileId);if(!test&&!config.ready)throw new Error('请先配置文字翻译模型。');
     const tab=targetTabId===undefined?(await chrome.tabs.query({active:true,currentWindow:true}))[0]:await chrome.tabs.get(targetTabId);if(!test&&(tab?.id===undefined||!/^https?:\/\//.test(tab.url??'')))throw new Error('请在要翻译的视频网页中开始。');
+    const pageTerms=!test&&deps.speechTermsForTab?deps.speechTermsForTab(tab.url):undefined;
+    const effectiveTerms=pageTerms!==undefined?pageTerms.slice(0,isStreaming(baseSettings.model)?400:2000):baseSettings.context;
+    const settings:SpeechSettings={...baseSettings,context:effectiveTerms};
+    speechGlossary=liveGlossary(settings.context);
     testing=test;state={...IDLE_SPEECH,state:'connecting',sessionId:crypto.randomUUID(),recognitionId:crypto.randomUUID(),pageUrl:test?undefined:tab.url,tabId:test?-1:tab.id!,message:test?'正在测试语音连接…':'正在连接语音服务…'};context='';shownOrder=-1;await persist(true);
     try{
       if(!test)await attachCaption();

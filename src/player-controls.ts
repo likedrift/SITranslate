@@ -193,7 +193,8 @@ function boot(){
     const currentFont=state?.fontSize??22;
     fontVal.textContent=`${currentFont}px`;
     const sc=state?.sceneContext;
-    ctxVal.textContent=!sc?'未配置':!sc.enabled?'已关闭':sc.hasContent?sc.activeName.slice(0,8):'未配置';
+    ctxVal.textContent=!sc?'未配置':!sc.enabled?(sc.hasContent?'已关闭':'未配置'):sc.scope==='page'?`本片·${sc.activeName.slice(0,6)}`:sc.activeName.slice(0,8);
+    ctxBtn.title=sc?.scope==='page'?'当前为本片临时背景（仅此视频有效），点击开关':'点击切换或关闭翻译场景背景';
     ctxBtn.setAttribute('aria-checked',String(!!(sc?.enabled&&sc.hasContent)));
     ctxAiVal.textContent=aiBusy?'提炼中…':'一键提炼';
     const disabled=invalidated||busy||!state;
@@ -304,10 +305,10 @@ function boot(){
       });
       state=res.state;noticeTone='info';
       notice=res.wiki?.title
-        ?`已参考维基百科《${res.wiki.title}》启用「${res.draft.name}」。`
+        ?`已参考维基百科《${res.wiki.title}》仅对本视频启用「${res.draft.name}」（不影响其他页面）。`
         :res.wikiStatus==='unreachable'
-          ?`维基百科暂不可达，已按本页信息保守启用「${res.draft.name}」。`
-          :`已按本页信息启用场景背景「${res.draft.name}」（可在设置中微调）。`;
+          ?`维基百科暂不可达，已仅对本视频保守启用「${res.draft.name}」。`
+          :`已仅对本视频启用临时背景「${res.draft.name}」（不影响其他页面）。`;
     }catch(error){
       noticeTone='error';notice=error instanceof Error?error.message:'提炼本片背景失败。';
     }finally{

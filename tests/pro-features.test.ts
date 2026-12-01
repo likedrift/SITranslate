@@ -6,7 +6,7 @@ import { exportBackup, importBackup } from '../src/core/backup.ts';
 import { DEFAULT_SETTINGS } from '../src/core/types.ts';
 import { DEFAULT_SPEECH } from '../src/core/speech.ts';
 import { DEFAULT_CAPTION } from '../src/core/caption-layout.ts';
-import { DEFAULT_GLOSSARIES, activeGlossary, buildContextDraftPrompt, buildTranslationContext, deleteGlossary, normalizeGlossaries, parseContextDraft, upsertGlossary } from '../src/core/glossary.ts';
+import { DEFAULT_GLOSSARIES, activeGlossary, buildContextDraftPrompt, buildTranslationContext, clearGlossaryContent, deleteGlossary, normalizeGlossaries, normalizePageContextKey, parseContextDraft, resolveEffectiveContext, upsertGlossary } from '../src/core/glossary.ts';
 import { extractWikiQueries, isRelevantWikiMatch, lookupWikiReference, preferredWikiLangs } from '../src/core/wiki.ts';
 import { systemPrompt } from '../src/core/provider.ts';
 import { cacheKey } from '../src/core/cache.ts';
@@ -353,4 +353,47 @@ test('repository version follows SemVer 2.0.0 and stays synchronized across pack
   assert.equal(manifest.version, pkg.version);
   assert.ok(optionsHtml.includes(`VERSION ${pkg.version}`));
   assert.ok(changelog.includes(`## [${pkg.version}]`));
+});
+
+test('page-scoped ephemeral context isolates different videos/pages from global persistent packs and clearGlossaryContent resets default cleanly', () => {
+  assert.equal(normalizePageContextKey('https://www.youtube.com/watch?v=abc123&t=42s'), 'youtube:v:abc123');
+  assert.equal(normalizePageContextKey('https://www.youtube.com/watch?v=def456'), 'youtube:v:def456');
+  assert.equal(normalizePageContextKey('https://www.bilibili.com/video/BV1xx411c7mD/?p=2&spm_id_from=333'), 'bilibili:BV1xx411c7mD:p2');
+  assert.equal(normalizePageContextKey('https://live.bilibili.com/998877?visit_id=1'), 'bilibili:live:998877');
+  assert.equal(normalizePageContextKey('https://www.twitch.tv/streamer_one'), 'twitch:streamer_one');
+  assert.equal(normalizePageContextKey('https://example.com/docs/intro/?utm=1#top'), 'https://example.com/docs/intro');
+  assert.equal(normalizePageContextKey('chrome://extensions'), '');
+
+  const globalWithPack = upsertGlossary(DEFAULT_GLOSSARIES, {
+    id: 'default',
+    name: '全局乐队包',
+    background: '固定乐队持久背景',
+    style: 'documentary',
+    terms: 'Band=乐队',
+    enabled: true
+  });
+  const pageEntry = {
+    pageKey: 'youtube:v:abc123',
+    name: '本片临时',
+    background: '仅当前视频临时背景',
+    style: 'colloquial' as const,
+    terms: 'Clip=切片',
+    enabled: true,
+    updatedAt: 1
+  };
+  // Page entry overrides global pack on its own page.
+  const onPage = resolveEffectiveContext(globalWithPack, pageEntry);
+  assert.equal(onPage.scope, 'page');
+  assert.equal(onPage.activeName, '本片临时');
+  // Disabling page entry suppresses context on that page without falling back to unrelated global pack.
+  const pausedPage = resolveEffectiveContext(globalWithPack, { ...pageEntry, enabled: false });
+  assert.equal(pausedPage.scope, 'none');
+  assert.equal(pausedPage.enabled, false);
+  // Another page without a pageEntry falls back cleanly to global pack (or none if global cleared).
+  assert.equal(resolveEffectiveContext(globalWithPack, undefined).scope, 'global');
+  const cleared = clearGlossaryContent(globalWithPack, 'default');
+  assert.equal(activeGlossary(cleared).name, '默认场景');
+  assert.equal(activeGlossary(cleared).background, '');
+  assert.equal(activeGlossary(cleared).terms, '');
+  assert.equal(resolveEffectiveContext(cleared, undefined).scope, 'none');
 });

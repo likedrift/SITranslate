@@ -15,6 +15,7 @@ export interface PlayerState {
     activeName: string;
     hasContent: boolean;
     count: number;
+    scope?: 'page' | 'global' | 'none';
   };
 }
 

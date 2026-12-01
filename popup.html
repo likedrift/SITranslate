@@ -111,8 +111,12 @@
             <span class="switch-ui" aria-hidden="true"></span>
           </span>
         </label>
-        <label>当前场景包<select id="popup-context-select"></select></label>
-        <p id="popup-context-preview" class="status">配置乐队/作品/领域背景与专词对照，可显著提升字幕与网页译准度。</p>
+        <label>全局持久场景包<select id="popup-context-select"></select></label>
+        <p id="popup-context-preview" class="status">未设置持久背景。点下方按钮可仅对当前页临时提炼背景，不会影响其他页面。</p>
+        <div class="row" id="popup-page-ctx-bar" hidden>
+          <button class="text-button" id="popup-context-promote" type="button">存为持久包</button>
+          <button class="text-button danger" id="popup-context-clear" type="button">清除本页</button>
+        </div>
         <div class="fold-actions">
           <button class="secondary" id="popup-context-generate" type="button">AI 识别当前页背景</button>
           <button class="text-button" id="popup-context-edit" type="button">编辑</button>
