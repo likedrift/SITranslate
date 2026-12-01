@@ -53,7 +53,9 @@
 
   --select-chevron: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%235c606b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>");
   --chevron-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23000' d='M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z'/></svg>");
-  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", monospace;
+  font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
@@ -325,11 +327,12 @@ progress::-moz-progress-bar { background: var(--primary-solid); border-radius: 9
   content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--live);
 }
 .kbd-button {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
-  border: 1px solid var(--outline-variant); border-radius: var(--radius-sm); padding: 2px 8px;
+  font-family: inherit; font-size: 12px; line-height: 1.2;
+  border: 1px solid var(--outline-variant); border-radius: var(--radius-sm); padding: 3px 8px;
   background: var(--surface-container); color: var(--muted); min-height: 24px;
   transition: background-color .15s ease, border-color .15s ease, color .15s ease;
 }
+.kbd-button[data-bound=true] { font-family: var(--font-mono); }
 .kbd-button:hover { background: var(--surface-container-high); border-color: var(--outline); color: var(--text); }
 
 /* Shared collapsible fold (borderless inside accordion, subtle luminance shift) */
@@ -389,15 +392,15 @@ details.fold > .fold-body {
 }
 .diagnostics-dump {
   margin: 0; padding: 8px 10px; border-radius: var(--radius-md); background: var(--surface-container);
-  color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--muted); font-family: var(--font-mono);
+  font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .popup footer {
   display: flex; justify-content: space-between; align-items: center; gap: var(--space-2);
-  color: var(--tertiary); font-size: 11.5px; padding-top: 10px; border-top: 1px solid var(--outline-variant);
+  color: var(--tertiary); font-size: 12px; padding-top: 10px; border-top: 1px solid var(--outline-variant);
 }
 kbd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
+  font-family: var(--font-mono); font-size: 12px;
   border: 1px solid var(--outline-variant); border-radius: var(--radius-sm); padding: 2px 6px;
   background: var(--surface-container); color: var(--text);
 }

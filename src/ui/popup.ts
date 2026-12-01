@@ -103,7 +103,9 @@ async function paintShortcut(){
   try{
     const commands=await chrome.commands.getAll();
     const key=commands.find(c=>c.name==='translate-page')?.shortcut;
-    el('shortcut-key').textContent=key||'未绑定快捷键';
+    const node=el('shortcut-key');
+    node.textContent=key||'未绑定快捷键';
+    node.dataset.bound=String(Boolean(key));
   }catch{}
 }
 function syncSettingsUI(s:Settings){
