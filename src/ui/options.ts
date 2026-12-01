@@ -316,15 +316,15 @@ el('context-enabled').addEventListener('change',async()=>{
   try{
     glossaryStore=await rpc<GlossaryStore>('glossary:toggle',{enabled});
     renderGlossaries();
-    localStatus('glossary-feedback',enabled?'已启用当前场景背景（作用于字幕、语音与网页翻译）。':'已暂停使用场景背景。','success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换场景背景失败。','error');}
+    localStatus('glossary-feedback',enabled?'已启用背景记忆（作用于字幕、语音与网页翻译）。':'已暂停使用背景记忆。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换背景记忆失败。','error');}
 });
 el('context-wiki').addEventListener('change',async()=>{
   const wikiLookup=el<HTMLInputElement>('context-wiki').checked;
   try{
     glossaryStore=await rpc<GlossaryStore>('glossary:toggle',{wikiLookup});
     renderGlossaries();
-    localStatus('glossary-feedback',wikiLookup?'已开启维基百科优先检索（仅在点击 AI 提炼背景时查询）。':'已关闭维基百科检索，将仅依据页面或手动线索提炼。','success');
+    localStatus('glossary-feedback',wikiLookup?'已开启维基百科检索（仅在点击 AI 提炼背景时查询）。':'已关闭维基百科检索。','success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换维基百科检索失败。','error');}
 });
 el('glossary-list').addEventListener('change',async()=>{
@@ -335,8 +335,8 @@ el('glossary-list').addEventListener('change',async()=>{
     const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
     if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
     clearSpeechContextDirty();
-    localStatus('glossary-feedback',`已切换至场景包「${active?.name??''}」。`,'success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换场景包失败。','error');}
+    localStatus('glossary-feedback',`已切换至「${active?.name??''}」。`,'success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换背景记忆失败。','error');}
 });
 el('glossary-new').addEventListener('click',()=>{
   creatingGlossary=true;
@@ -346,11 +346,11 @@ el('glossary-new').addEventListener('click',()=>{
   el<HTMLTextAreaElement>('speech-context').value='';
   el<HTMLButtonElement>('glossary-delete').disabled=true;
   el<HTMLInputElement>('glossary-name').focus();
-  localStatus('glossary-feedback','请输入新场景包名称、背景与术语，或点「AI 提炼背景」，再点击「保存包」。','dirty');
+  localStatus('glossary-feedback','请输入名称、背景与术语，或点「AI 提炼背景」，再点「保存」。','dirty');
 });
 el('glossary-save').addEventListener('click',async()=>{
   const id=creatingGlossary?undefined:value('glossary-list');
-  const name=value('glossary-name').trim()||(creatingGlossary?`场景背景 ${(glossaryStore?.profiles.length??1)+1}`:'');
+  const name=value('glossary-name').trim()||(creatingGlossary?`背景记忆 ${(glossaryStore?.profiles.length??1)+1}`:'');
   const background=value('glossary-background').trim();
   const style=value('glossary-style') as ContextStyle;
   const enabled=el<HTMLInputElement>('context-enabled').checked;
@@ -359,8 +359,8 @@ el('glossary-save').addEventListener('click',async()=>{
     creatingGlossary=false;
     renderGlossaries();
     clearSpeechContextDirty();
-    localStatus('glossary-feedback',id?'持久场景背景包已保存并全局生效。':`已新建并启用持久场景包「${name}」。`,'success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'保存场景包失败。','error');}
+    localStatus('glossary-feedback',id?'背景记忆已保存并生效。':`已新建并启用背景记忆「${name}」。`,'success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'保存背景记忆失败。','error');}
 });
 el('glossary-clear').addEventListener('click',async()=>{
   if(creatingGlossary){creatingGlossary=false;renderGlossaries();localStatus('glossary-feedback','已取消新建。');return;}
@@ -369,8 +369,8 @@ el('glossary-clear').addEventListener('click',async()=>{
     renderGlossaries();
     el<HTMLTextAreaElement>('speech-context').value='';
     clearSpeechContextDirty();
-    localStatus('glossary-feedback','已清空当前持久场景包内容，恢复为空白默认状态。','success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'清空场景包失败。','error');}
+    localStatus('glossary-feedback','已清空当前背景记忆内容。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'清空背景记忆失败。','error');}
 });
 el('glossary-delete').addEventListener('click',async()=>{
   if(creatingGlossary){creatingGlossary=false;renderGlossaries();localStatus('glossary-feedback','已取消新建。');return;}
@@ -380,8 +380,8 @@ el('glossary-delete').addEventListener('click',async()=>{
     const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
     if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
     clearSpeechContextDirty();
-    localStatus('glossary-feedback','已删除该场景包。','success');
-  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'删除场景包失败。','error');}
+    localStatus('glossary-feedback','已删除该条背景记忆。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'删除背景记忆失败。','error');}
 });
 el('context-generate').addEventListener('click',async()=>{
   const btn=el<HTMLButtonElement>('context-generate');
@@ -405,7 +405,7 @@ el('context-generate').addEventListener('click',async()=>{
           :res.sourceTitle
             ?`来源：${res.sourceTitle.slice(0,28)}`
             :'';
-    localStatus('glossary-feedback',`已生成背景简报${wikiNote?`（${wikiNote}）`:''}，核对人名与专词后点击「保存包」生效。`,'dirty');
+    localStatus('glossary-feedback',`已生成背景简报${wikiNote?`（${wikiNote}）`:''}，核对无误后点击「保存」即可写入记忆。`,'dirty');
   }catch(err){
     localStatus('glossary-feedback',err instanceof Error?err.message:'提炼背景失败。','error');
   }finally{

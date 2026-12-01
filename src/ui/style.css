@@ -169,6 +169,7 @@ select:focus-visible, textarea:focus-visible {
 .danger.text-button:hover:not(:disabled) { background: var(--danger-container); }
 
 .row { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.page-ctx-bar { margin-left: -8px; gap: 4px; }
 .field-status { color: var(--muted); font-size: 12px; font-weight: 400; min-height: 1.25em; line-height: 1.45; }
 .field-status:empty { min-height: 0; display: none; }
 .field-group { display: flex; flex-direction: column; gap: 6px; }

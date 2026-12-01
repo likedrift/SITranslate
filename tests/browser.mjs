@@ -590,7 +590,7 @@ try{
     assert.equal(await ui.locator('#glossary-style').inputValue(),'documentary');
     assert.match(await ui.locator('#speech-context').inputValue(),/Soundcheck=试音/);
     await ui.locator('#glossary-save').click();
-    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('全局生效'));
+    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('已保存并生效'));
 
     // Translate article with scene context enabled -> system prompt carries Scene background & style.
     await rpc('cache:clear');
@@ -620,7 +620,7 @@ try{
 
     // 2. Player Controls: one-click AI recognize video background stays scoped to THIS video only (never mutates global pack or speechSettings, and resets on video switch).
     await ui.locator('#context-wiki').setChecked(true);
-    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('维基百科优先检索'));
+    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('已开启维基百科检索'));
     assert.equal((await rpc('glossary:get')).store.wikiLookup,true);
     await ui.locator('#context-wiki').setChecked(false);
     await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('已关闭维基百科检索'));
@@ -632,7 +632,7 @@ try{
     await toggle.click();await until(async()=>await controls.locator('#context-ai').isEnabled());
     await controls.locator('#context-ai').click();
     await until(async()=>await controls.locator('#scene-context-val').textContent()==='本片·乐队纪录片');
-    assert.match(await controls.locator('#feedback').textContent()??'',/仅对本视频启用临时背景/);
+    assert.match(await controls.locator('#feedback').textContent()??'',/仅对本视频启用/);
     // Global persistent pack and speechSettings.context MUST remain empty (unpolluted).
     const afterPlayerAi=await rpc('glossary:get');
     assert.equal(afterPlayerAi.store.profiles[0].background,'');

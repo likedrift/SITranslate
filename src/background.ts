@@ -752,7 +752,7 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     case 'glossary:promote-page':{
       const pageKey=normalizePageContextKey(String(message.url??''))||String(message.pageKey??'');
       const existing=pageKey?pageContexts.get(pageKey):undefined;
-      if(!existing)throw new Error('当前页面没有可保存的临时背景。');
+      if(!existing)throw new Error('当前页面没有可写入记忆的背景。');
       const store=await promoteDraftToPersistent({name:existing.name,background:existing.background,style:existing.style,terms:existing.terms});
       return {store,pageContext:existing};
     }

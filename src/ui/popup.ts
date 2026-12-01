@@ -173,8 +173,8 @@ function paintContext(){
     setBadge('context-badge',activeNow?`本页·${currentPageContext.name.slice(0,5)}`:'',activeNow);
     const preview=currentPageContext.background.trim()||currentPageContext.terms.trim();
     el('popup-context-preview').textContent=currentPageContext.enabled
-      ?`本页临时生效（仅当前页，不影响其他页面）：${preview.slice(0,64)}${preview.length>64?'…':''}`
-      :`本页临时背景已暂停：${currentPageContext.name}`;
+      ?`仅本页生效：${preview.slice(0,68)}${preview.length>68?'…':''}`
+      :`本页背景已暂停：${currentPageContext.name}`;
     return;
   }
   const active=activeGlossary(currentGlossaryStore);
@@ -184,8 +184,8 @@ function paintContext(){
   setBadge('context-badge',enabled&&has?active.name.slice(0,8):'',enabled&&has);
   const preview=active.background.trim()||active.terms.trim();
   el('popup-context-preview').textContent=preview
-    ?`${enabled?'全局持久生效：':'全局持久已暂停：'}${preview.slice(0,68)}${preview.length>68?'…':''}`
-    :'未设置持久背景。点下方按钮可仅对当前页临时提炼背景，不会影响其他页面。';
+    ?`${enabled?'记忆生效中：':'常用记忆已暂停：'}${preview.slice(0,68)}${preview.length>68?'…':''}`
+    :'未设置常用记忆。点下方按钮可仅对当前页识别背景。';
 }
 async function refreshContext(){
   try{
@@ -218,9 +218,9 @@ el('popup-context-promote').addEventListener('click',()=>{
     .then(res=>{
       currentGlossaryStore=res.store;
       paintContext();
-      el('popup-context-preview').textContent=`已存为持久场景包「${currentPageContext!.name}」，后续可在设置页管理。`;
+      el('popup-context-preview').textContent=`已写入记忆「${currentPageContext!.name}」，之后其他页面也能用。`;
     })
-    .catch(e=>error(e instanceof Error?e.message:'保存为持久包失败。'));
+    .catch(e=>error(e instanceof Error?e.message:'写入记忆失败。'));
 });
 el('popup-context-clear').addEventListener('click',()=>{
   if(!currentPageContext)return;
@@ -232,19 +232,19 @@ el('popup-context-generate').addEventListener('click',async()=>{
   const btn=el<HTMLButtonElement>('popup-context-generate');
   const useWiki=el<HTMLInputElement>('popup-context-wiki').checked;
   btn.disabled=true;error('');
-  el('popup-context-preview').textContent=useWiki?'正在优先检索维基百科并提炼当前页临时背景…':'正在读取当前页标题与标签并提炼临时背景…';
+  el('popup-context-preview').textContent=useWiki?'正在查维基百科并识别当前页背景…':'正在识别当前页背景…';
   try{
     const res=await rpc<{draft:ContextDraft;pageContext?:PageContextEntry;store?:GlossaryStore;wiki?:{title:string};wikiStatus?:string}>('glossary:generate',{useActiveTab:true,applyToPage:true,useWiki});
     if(res.store)currentGlossaryStore=res.store;
     if(res.pageContext)currentPageContext=res.pageContext;
     paintContext();
     const prefix=res.wiki?.title
-      ?`已参考维基百科《${res.wiki.title}》仅对本页生效：`
+      ?`已参考维基百科《${res.wiki.title}》，仅本页生效：`
       :res.wikiStatus==='unreachable'
-        ?'维基百科暂不可达，已按本页保守生效：'
+        ?'维基百科暂不可达，已仅对本页生效：'
         :res.wikiStatus==='not_found'
-          ?'维基未匹配到词条，已按本页保守生效：'
-          :'已仅对本页临时生效（不影响其他页面）：';
+          ?'未搜到对应词条，已仅对本页生效：'
+          :'已识别，仅对本页生效：';
     const snippet=(res.draft.background||res.draft.terms).slice(0,56);
     el('popup-context-preview').textContent=`${prefix}${snippet}${(res.draft.background||res.draft.terms).length>56?'…':''}`;
   }catch(e){

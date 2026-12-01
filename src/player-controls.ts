@@ -305,10 +305,10 @@ function boot(){
       });
       state=res.state;noticeTone='info';
       notice=res.wiki?.title
-        ?`已参考维基百科《${res.wiki.title}》仅对本视频启用「${res.draft.name}」（不影响其他页面）。`
+        ?`已参考维基百科《${res.wiki.title}》，仅对本视频生效。`
         :res.wikiStatus==='unreachable'
-          ?`维基百科暂不可达，已仅对本视频保守启用「${res.draft.name}」。`
-          :`已仅对本视频启用临时背景「${res.draft.name}」（不影响其他页面）。`;
+          ?`维基百科暂不可达，已仅对本视频启用「${res.draft.name}」。`
+          :`已仅对本视频启用「${res.draft.name}」（不影响其他页面）。`;
     }catch(error){
       noticeTone='error';notice=error instanceof Error?error.message:'提炼本片背景失败。';
     }finally{
