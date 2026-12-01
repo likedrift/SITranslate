@@ -668,6 +668,38 @@ try{
     await until(async()=>await controls.count()===0);
     await context.unroute('https://www.youtube.com/watch*');
   });
+  await step('Non-secure HTTP pages (without crypto.randomUUID or navigator.clipboard) translate whole pages and selections cleanly',async()=>{
+    const httpHtml='<!doctype html><html><head><title>Maintenance</title></head><body><h1>ただいまシステムメンテナンス中です</h1><p id="jp-body">システムのメンテナンスを実施させていただいております。</p></body></html>';
+    await rpc('selection:save',{origins:['https://*/*','http://*/*']});
+    await context.route('http://sorry.example.test/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:httpHtml}));
+    try{
+      await page.goto('http://sorry.example.test/maintenance.html');await activate();
+      const env=await page.evaluate(()=>({secure:window.isSecureContext,hasRandomUUID:typeof crypto?.randomUUID==='function'}));
+      assert.equal(env.secure,false,'Fixture must exercise a genuine non-secure HTTP context');
+      assert.equal(env.hasRandomUUID,false,'crypto.randomUUID must be absent on non-secure HTTP pages');
+      await act('start');
+      await complete();
+      const s=await status();
+      assert.equal(s.failed,0);
+      assert.ok(s.total>=2&&s.completed===s.total,`Expected all blocks translated on HTTP page, got ${s.completed}/${s.total}`);
+      assert.equal(await page.locator('h1').textContent(),'译：ただいまシステムメンテナンス中です');
+      assert.equal(await page.locator('#jp-body').textContent(),'译：システムのメンテナンスを実施させていただいております。');
+      await act('restore');
+      // Selection translation must also open the floating card and render translation on non-secure HTTP pages.
+      const before=requests.length;
+      await page.locator('#jp-body').evaluate(el=>{
+        const range=document.createRange();range.selectNodeContents(el);
+        const sel=getSelection();sel.removeAllRanges();sel.addRange(range);
+        el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));
+      });
+      await page.locator('[data-si-owned=panel]').waitFor();
+      const box=await page.locator('[data-si-owned=panel]').boundingBox();
+      await page.mouse.click(box.x+box.width/2,box.y+box.height/2);
+      await until(()=>requests.length===before+1);
+      await until(async()=>{const cdp=await context.newCDPSession(page);try{return (await cdp.send('Accessibility.getFullAXTree')).nodes.some(n=>n.name?.value==='译：システムのメンテナンスを実施させていただいております。');}finally{await cdp.detach();}});
+      await page.keyboard.press('Escape');
+    }finally{await context.unroute('http://sorry.example.test/**');}
+  });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));
   console.log(`${results.length} browser tests passed. Screenshots and performance report: artifacts/`);
 }catch(error){await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results,error:error.stack,browserErrors},null,2));await page.screenshot({path:'artifacts/failure.png'}).catch(()=>{});throw error;}

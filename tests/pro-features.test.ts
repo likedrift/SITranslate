@@ -13,6 +13,7 @@ import { cacheKey } from '../src/core/cache.ts';
 import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabItem } from '../src/core/vocab.ts';
 import { buildSummaryChunks, buildSummaryPrompt, createSession, enforceTranscriptBudget, exportMarkdown, exportSRT, exportText, exportVTT, formatClock, formatSrtTime, recordTranscriptEntry, upsertTranscriptSession } from '../src/core/transcript.ts';
 import { detectPlayerSite, isSupportedPlayerPage, isYouTubePage } from '../src/core/player.ts';
+import { randomId } from '../src/core/text.ts';
 
 test('Ed25519 offline license signs, verifies lifetime/annual/expired tokens, and rejects tampering', async () => {
   const pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair;
@@ -396,4 +397,25 @@ test('page-scoped ephemeral context isolates different videos/pages from global 
   assert.equal(activeGlossary(cleared).background, '');
   assert.equal(activeGlossary(cleared).terms, '');
   assert.equal(resolveEffectiveContext(cleared, undefined).scope, 'none');
+});
+
+test('randomId generates valid distinct UUID v4 even in non-secure HTTP contexts where crypto.randomUUID is unavailable', () => {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const normal = randomId();
+  assert.match(normal, uuidRe);
+
+  const origCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: { getRandomValues: (arr: Uint8Array) => origCrypto.getRandomValues(arr) }
+  });
+  try {
+    const a = randomId();
+    const b = randomId();
+    assert.match(a, uuidRe);
+    assert.match(b, uuidRe);
+    assert.notEqual(a, b);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: origCrypto });
+  }
 });

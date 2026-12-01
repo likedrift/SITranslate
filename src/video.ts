@@ -1,4 +1,5 @@
 import {EMPTY_VIDEO_STATUS,NO_VIDEO_CAPTION_MESSAGE,type PublicConfig,type TranslationResult,type VideoStatus} from './core/types';
+import {randomId} from './core/text';
 import {detectPlayerSite,type PlayerSite} from './core/player';
 import {cueIndex,activeSubtitle,subtitleText,YouTubeCaptionTracker,type SubtitleCue} from './core/subtitles';
 import {DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPages,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
@@ -46,7 +47,7 @@ function boot(){
     return r.data;
   }
   const notifyPlayer=()=>{if(chrome.runtime?.id)void rpc({type:'player:changed'}).catch(()=>{});};
-  function cancel(){if(task&&chrome.runtime?.id)void rpc({type:'task:cancel',taskId:task}).catch(()=>{});task=`subtitle-${crypto.randomUUID()}`;generation++;working=false;for(const e of entries.values())if(e.state==='running')e.state='pending';}
+  function cancel(){if(task&&chrome.runtime?.id)void rpc({type:'task:cancel',taskId:task}).catch(()=>{});task=`subtitle-${randomId()}`;generation++;working=false;for(const e of entries.values())if(e.state==='running')e.state='pending';}
   function listen(target:EventTarget,event:string,fn:()=>void){target.addEventListener(event,fn);disposers.push(()=>target.removeEventListener(event,fn));}
   function stop(message='字幕翻译已停止。'){
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
@@ -352,7 +353,7 @@ function boot(){
       if(!pending.length)return;
       ytTracker.markDispatched();
       working=true;const run=generation,thisTask=task;
-      const requestId=crypto.randomUUID();ytStreamRequestId=pending.length===1?requestId:'';ytStreamText='';
+      const requestId=randomId();ytStreamRequestId=pending.length===1?requestId:'';ytStreamText='';
       const timeout=setTimeout(()=>{if(run===generation){cancel();ytStreamRequestId='';ytStreamText='';ytTracker.markFailed(pending.map(p=>p.text));lastError=status.message='字幕翻译超时，保留原文。可点击重试。';render();}},15000);
       try{
         const result=await rpc<TranslationResult>({type:'translate',input:{kind:'subtitle',taskId:thisTask,requestId,profileId:config.profileId,target:config.target,
@@ -373,7 +374,7 @@ function boot(){
     const selected=[...entries.values()].filter(e=>e.state==='pending'&&e.cue.end>now&&e.cue.start<=horizon).slice(0,6);
     if(!selected.length)return;
     working=true;const run=generation,thisTask=task;selected.forEach(e=>e.state='running');
-    const requestId=crypto.randomUUID(),timeout=setTimeout(()=>{if(run===generation){cancel();selected.forEach(e=>e.state='failed');lastError=status.message='字幕翻译超时，保留原文。可点击重试。';render();}},15000);
+    const requestId=randomId(),timeout=setTimeout(()=>{if(run===generation){cancel();selected.forEach(e=>e.state='failed');lastError=status.message='字幕翻译超时，保留原文。可点击重试。';render();}},15000);
     try{
       const result=await rpc<TranslationResult>({type:'translate',input:{kind:'subtitle',taskId:thisTask,requestId,profileId:config.profileId,target:config.target,
         blocks:selected.map((e,i)=>({id:`cue-${i}`,context:e.cue.context,segments:[{id:`caption-${i}`,text:e.cue.text}]}))}});
@@ -397,7 +398,7 @@ function boot(){
     if(!track&&!domSite){video=undefined;status.state='error';status.message=NO_VIDEO_CAPTION_MESSAGE;return;}
     siteMode=track?undefined:domSite;
     youtube=!!siteMode;
-    transcriptSessionId=`video-${crypto.randomUUID()}`;
+    transcriptSessionId=`video-${randomId()}`;
     originalMode=track?.mode;
     if(track){track.mode='hidden';status.source=track.label||track.language||'视频字幕轨道';}
     else status.source=siteMode==='bilibili'?'B 站当前字幕':siteMode==='twitch'?'Twitch 当前字幕':'YouTube 当前字幕';

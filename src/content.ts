@@ -1,5 +1,5 @@
 import {EMPTY_STATUS, LANGUAGES, type PublicConfig, type PageStatus, type TextBlock, type TranslationResult, type DisplayMode} from './core/types';
-import {estimateOutputTokens} from './core/text';
+import {estimateOutputTokens, randomId} from './core/text';
 
 // Isolated-world singleton: repeated injection must not add listeners or lose restore records.
 const scope=globalThis as typeof globalThis & {__siTranslate?:boolean};
@@ -135,9 +135,10 @@ function boot(){
     for(const shadow of shadowRoots)await collect(shadow,run);
   }
   async function requestBatch(work:Work[],run:number){
-    const thisTask=taskId,requestId=crypto.randomUUID();
+    const thisTask=taskId;
     const keepalive=setInterval(()=>message({type:'task:heartbeat'}).catch(()=>{}),15000);
     try{
+      const requestId=randomId();
       const result=await message<TranslationResult>({type:'translate',input:{kind:'page',requestId,taskId:thisTask,profileId:config!.profileId,target:config!.target,blocks:work.map(w=>w.block)}});
       if(run!==generation||!active)return;
       const output=new Map(result.segments.map(s=>[s.id,s.text]));let start=performance.now();
@@ -169,7 +170,9 @@ function boot(){
       }
       if(batch.length)await requestBatch(batch,run);else await yieldThread();
     }};
-    try{await Promise.all([worker(),worker()]);}finally{if(run===generation){processing=false;status.state=active&&config?.dynamic?'watching':active?'done':'stopped';publish(true);}}
+    try{await Promise.all([worker(),worker()]);}
+    catch(error){if(run===generation&&active)status.message=error instanceof Error?error.message:'翻译执行异常，请重试。';}
+    finally{if(run===generation){processing=false;status.state=active&&config?.dynamic?'watching':active?'done':'stopped';publish(true);}}
     if(run===generation&&pending.length&&active)void drain(run);
   }
   async function processChanges(){
@@ -377,6 +380,20 @@ function boot(){
     b.addEventListener('click',()=>void translateSelection());
     b.addEventListener('pointerdown',event=>event.preventDefault());panelRoot!.append(b);positionPanel();
   }
+  async function copyText(text:string){
+    if(navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta=document.createElement('textarea');
+    ta.value=text;ta.setAttribute('readonly','');ta.dataset.siOwned='panel';
+    ta.style.cssText='position:fixed;top:-9999px;left:-9999px;opacity:0;';
+    document.body.append(ta);
+    ta.select();
+    const ok=document.execCommand('copy');
+    ta.remove();
+    if(!ok)throw new Error('copy failed');
+  }
   function showResult(text:string,error=false,loading=false){
     if(!panelRoot)return;
     const focused=!!panelRoot.activeElement,existing=panelRoot.querySelector('.card');
@@ -408,7 +425,7 @@ function boot(){
     if(!loading){const actions=document.createElement('div');actions.className='actions';
       if(!error){
         const copyBtn=button('复制',()=>{
-          navigator.clipboard.writeText(text).then(()=>{
+          copyText(text).then(()=>{
             copyBtn.textContent='已复制 ✓';copyBtn.classList.add('copied');
             const hint=card.querySelector('.hint');if(hint)hint.textContent='已复制到剪贴板';
             if(copyResetTimer)clearTimeout(copyResetTimer);
@@ -434,7 +451,7 @@ function boot(){
   }
   async function translateSelection(next?:PublicConfig){
     if(selectionTask)message({type:'task:cancel',taskId:selectionTask}).catch(()=>{});
-    const localTask=`selection-${crypto.randomUUID()}`,requestId=crypto.randomUUID();selectionTask=localTask;selectionRequest=requestId;selectionPhase='loading';
+    const localTask=`selection-${randomId()}`,requestId=randomId();selectionTask=localTask;selectionRequest=requestId;selectionPhase='loading';
     if(!panelRoot)createPanel();showResult('正在连接模型…',false,true);
     let heartbeat:ReturnType<typeof setInterval>|undefined;
     try{

@@ -8,6 +8,15 @@
 
 ---
 
+## [0.9.1] - 2026-12-02
+
+### 修复（Fixed）
+- **修复非安全 `http://` 网页整页翻译静默卡在 `0 / N` 且划词点击无弹窗的问题**：
+  - 浏览器在普通 `http://` 非安全上下文（非 `localhost`）中不提供 `crypto.randomUUID` 与 `navigator.clipboard`，导致页面脚本生成请求 ID 时在 `try` 之外抛出异常，整页翻译直接落入 `已完成 · 等待新增内容 (0 / N)`，划词点击后不弹出译文卡片；
+  - 在 `src/core/text.ts` 新增兼容全上下文的 `randomId()`（优先 `crypto.randomUUID`，在 HTTP 页面自动降级至 `crypto.getRandomValues` 生成标准 UUID v4），覆盖网页、划词与视频字幕脚本；
+  - 为整页翻译 `requestBatch` / `drain` 补全异常兜底，杜绝静默吞错；为划词结果卡片补充 HTTP 页面 `execCommand('copy')` 复制降级；
+  - 扩展更新/重载时，`rehydrateOpenTabs` 对已授权划词的打开标签页自动重新注入页面脚本，无需手动刷新即可恢复划词。
+
 ## [0.9.0] - 2026-12-02
 
 ### 新增与架构升级（Added & Changed）

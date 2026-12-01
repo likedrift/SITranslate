@@ -922,6 +922,9 @@ async function rehydrateOpenTabs(){
       if(isSupportedPlayerPage(tab.url??'')){
         await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},files:['player-controls.js']});
       }
+      if((await selectionState(tab.url??'')).enabled){
+        await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['content.js']});
+      }
     }catch{ /* Ignore restricted or discarded tabs. */ }
   }));
 }
