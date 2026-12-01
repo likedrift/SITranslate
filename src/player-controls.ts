@@ -11,7 +11,7 @@ function boot(){
   host.style.cssText='position:relative;display:inline-block;width:48px;height:100%;vertical-align:top;overflow:visible;';
   const root=host.attachShadow({mode:'open'});
   root.innerHTML=`<style>
-    :host{all:initial;display:block;width:100%;height:100%;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;color:#ededef;text-align:left;line-height:1.4;font-size:13px;-webkit-font-smoothing:antialiased}
+    :host{all:initial;display:block;width:100%;height:100%;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;color:#ededef;text-align:left;line-height:1.4;font-size:13px;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
     button{all:unset;box-sizing:border-box;font:inherit;color:inherit;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease,opacity .15s ease}
     button:focus-visible{outline:2px solid #6b94f2;outline-offset:-2px}
@@ -26,8 +26,8 @@ function boot(){
     .panel-head{display:flex;align-items:center;gap:8px;height:36px;padding:0 4px 8px 8px;margin-bottom:4px;border-bottom:1px solid rgba(255,255,255,.07)}
     .mini-mark{display:grid;place-items:center;width:18px;height:18px;border-radius:5px;background:#3b6ad4;color:#fff;flex-shrink:0}
     .mini-mark svg{display:block}
-    h2{font-size:13.5px;font-weight:600;margin:0;line-height:1.2;letter-spacing:-0.01em;color:#ededef}
-    .status-pill{margin-left:auto;display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#9a9fa8;line-height:1;white-space:nowrap}
+    h2{font-size:14px;font-weight:600;margin:0;line-height:1.2;letter-spacing:-0.01em;color:#ededef}
+    .status-pill{margin-left:auto;display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#9a9fa8;line-height:1;white-space:nowrap}
     .status-pill::before{content:"";width:6px;height:6px;border-radius:50%;background:#686d76;flex-shrink:0;transition:background-color .15s ease,box-shadow .15s ease}
     .status-pill[data-live=true]{color:#6ee7b7}
     .status-pill[data-live=true]::before{background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.18)}
@@ -53,8 +53,8 @@ function boot(){
     .stepper{display:inline-flex;align-items:center;gap:2px;margin-left:auto;background:rgba(255,255,255,.06);border-radius:6px;padding:2px}
     .step-btn{display:grid;place-items:center;width:22px;height:22px;border-radius:5px;font-size:13px;font-weight:500;color:#cbd5e1;line-height:1}
     .step-btn:hover:not(:disabled){background:rgba(255,255,255,.12);color:#fff}
-    .step-val{min-width:34px;text-align:center;font-size:11.5px;font-weight:500;color:#d4d7de;font-variant-numeric:tabular-nums}
-    #feedback{margin:6px 4px 2px;padding:7px 10px;border-radius:8px;font-size:11.5px;line-height:1.45;overflow-wrap:anywhere;background:rgba(255,255,255,.05);color:#cbd5e1}
+    .step-val{min-width:34px;text-align:center;font-size:12px;font-weight:500;color:#d4d7de;font-variant-numeric:tabular-nums}
+    #feedback{margin:6px 4px 2px;padding:7px 10px;border-radius:8px;font-size:12px;line-height:1.45;overflow-wrap:anywhere;background:rgba(255,255,255,.05);color:#cbd5e1}
     #feedback[data-tone=warn]{background:rgba(251,191,36,.12);color:#fde68a}
     #feedback[data-tone=error]{background:rgba(248,113,113,.13);color:#fecaca}
     #feedback:empty{display:none}
@@ -123,6 +123,7 @@ function boot(){
         <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg></span>
         <span class="row-label">AI 识别本片背景</span>
         <span id="context-ai-val" class="row-value">一键提炼</span>
+        <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
       </button>
       <button id="open-sidepanel" class="menu-row" type="button" title="打开双语字幕时间轴与导出侧边栏">
         <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></span>
