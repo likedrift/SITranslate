@@ -6,6 +6,7 @@ import path from 'node:path';
 import {performance} from 'node:perf_hooks';
 
 const root=process.cwd(),results=[],requests=[];
+const pkgVersion=JSON.parse(await readFile('package.json','utf8')).version;
 let behavior='normal',delay=0;
 const fixture=await readFile('tests/fixtures/article.html','utf8');
 const selectionFixture=await readFile('tests/fixtures/selection.html','utf8');
@@ -97,7 +98,7 @@ try{
   await step('Configure provider through the actual settings UI',async()=>{
     await until(async()=>await ui.locator('#stream').isChecked()&&await ui.locator('#dynamic').isChecked()&&await ui.locator('#cache-enabled').isChecked());
     await ui.locator('#profile-type').selectOption('compatible');await ui.locator('#base-url').fill(origin+'/v1');await ui.locator('#api-key').fill('test-key-not-a-real-secret');await ui.locator('#model').fill('mock-translator');
-    assert.match(await ui.locator('#app-version').innerText(),/VERSION 0\.7\.0/);
+    assert.equal(await ui.locator('#app-version').innerText(),`VERSION ${pkgVersion}`);
     await ui.locator('#settings-form').evaluate(form=>form.requestSubmit());await until(async()=>await ui.locator('#feedback').textContent()==='设置已保存。');
     const settings=await rpc('settings:get');assert.equal(settings.profiles[0].baseUrl,origin+'/v1');
     await activate();await popup.reload();await until(async()=>await popup.locator('#video-start').textContent()==='翻译视频字幕');assert.equal(await popup.locator('#video-start').isDisabled(),false);

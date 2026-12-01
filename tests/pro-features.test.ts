@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { signLicenseToken, verifyLicenseToken, toBase64Url, hasProFeature, effectiveLicenseStatus, OFFICIAL_PUBLIC_KEY_B64URL } from '../src/core/license.ts';
 import { exportBackup, importBackup } from '../src/core/backup.ts';
 import { DEFAULT_SETTINGS } from '../src/core/types.ts';
@@ -341,4 +342,15 @@ test('Wikipedia lookup extracts clean queries, rejects mismatched/disambiguation
   const offline = await lookupWikiReference({ userHint: 'Radiohead' }, { fetchImpl: failingFetch });
   assert.equal(offline.status, 'unreachable');
   assert.equal(offline.reference, undefined);
+});
+
+test('repository version follows SemVer 2.0.0 and stays synchronized across package.json, manifest.json, options.html, and CHANGELOG.md', async () => {
+  const pkg = JSON.parse(await readFile('package.json', 'utf8'));
+  const manifest = JSON.parse(await readFile('public/manifest.json', 'utf8'));
+  const optionsHtml = await readFile('options.html', 'utf8');
+  const changelog = await readFile('CHANGELOG.md', 'utf8');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(manifest.version, pkg.version);
+  assert.ok(optionsHtml.includes(`VERSION ${pkg.version}`));
+  assert.ok(changelog.includes(`## [${pkg.version}]`));
 });

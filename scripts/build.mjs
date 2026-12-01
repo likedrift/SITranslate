@@ -33,7 +33,11 @@ await build({configFile:false, define, publicDir:false, build:{outDir:'dist',emp
   lib:{entry:'src/player-controls.ts',name:'SiPlayerControls',formats:['iife'],fileName:()=> 'player-controls.js'},
   rollupOptions:{output:{inlineDynamicImports:true}}}});
 
+const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const rawManifest = JSON.parse(await readFile('dist/manifest.json', 'utf8'));
+if (!/^\d+\.\d+\.\d+$/.test(String(pkg.version)) || pkg.version !== rawManifest.version) {
+  throw new Error(`Version mismatch or invalid SemVer: package.json=${pkg.version}, manifest.json=${rawManifest.version}`);
+}
 if (Array.isArray(rawManifest.host_permissions)) {
   rawManifest.host_permissions = buildMode === 'prod'
     ? rawManifest.host_permissions.filter(p => !DEV_LOOPBACK_WS.includes(p))
