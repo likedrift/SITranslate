@@ -5,25 +5,83 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify-and-package:
+    name: Typecheck, Unit Tests & Package
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
-          version: 11
+          version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm run verify:release
       - run: pnpm run check
       - run: pnpm test
       - run: pnpm run build -- --zip
+      - run: pnpm run verify:release -- --check-dist
       - run: pnpm run build:pro -- --zip
+      - run: pnpm run verify:release -- --check-dist
       - uses: actions/upload-artifact@v4
         with:
           name: si-translate-packages
-          path: artifacts/si-translate-*.zip
+          path: |
+            artifacts/si-translate-*.zip
+            artifacts/build-sizes.json
+          retention-days: 14
+
+  browser-e2e:
+    name: Headless Browser & Speech E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install Playwright Chromium & system deps
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            pnpm exec playwright install --with-deps chromium
+          else
+            pnpm exec playwright install-deps chromium
+          fi
+      - run: pnpm run build
+      - run: pnpm run test:browser
+      - run: pnpm run test:speech
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-failure-diagnostics
+          path: |
+            artifacts/browser-tests.json
+            artifacts/speech-tests.json
+            artifacts/*.png
+          if-no-files-found: ignore
+          retention-days: 7

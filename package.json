@@ -9,6 +9,7 @@
     "build:dev": "node scripts/build.mjs --mode=dev",
     "build:pro": "node scripts/build.mjs --edition=pro",
     "check": "tsc --noEmit",
+    "verify:release": "node scripts/verify-release.mjs",
     "test": "node --import tsx --test tests/*.test.ts",
     "test:browser": "node tests/browser.mjs",
     "test:speech": "node tests/speech-browser.mjs"
