@@ -810,10 +810,29 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   }
   route(message,sender).then(data=>sendResponse({ok:true,data}),error=>sendResponse({ok:false,error:errorText(error)}));return true;
 });
+async function rehydrateOpenTabs(){
+  const tabs=await chrome.tabs.query({}).catch(()=>[] as chrome.tabs.Tab[]);
+  await Promise.all(tabs.filter(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??'')).map(async tab=>{
+    const tabId=tab.id!;
+    try{
+      await chrome.scripting.executeScript({
+        target:{tabId,frameIds:[0]},
+        func:()=>{
+          document.dispatchEvent(new CustomEvent('si-translate:teardown'));
+          document.querySelectorAll('[data-si-owned="video"],[data-si-owned="player"],[data-si-owned="panel"]').forEach(node=>node.remove());
+        }
+      });
+      if(isSupportedPlayerPage(tab.url??'')){
+        await chrome.scripting.executeScript({target:{tabId,frameIds:[0]},files:['player-controls.js']});
+      }
+    }catch{ /* Ignore restricted or discarded tabs. */ }
+  }));
+}
 chrome.runtime.onInstalled.addListener(async details=>{
   await initialized;await chrome.contextMenus.removeAll();
   chrome.contextMenus.create({id:'translate-selection',title:'用思译翻译选中文字',contexts:['selection'],documentUrlPatterns:['http://*/*','https://*/*']});
   await registerSelection();
+  await rehydrateOpenTabs();
   if(details.reason==='install')await chrome.storage.local.set({onboardingPending:true});
 });
 chrome.runtime.onStartup.addListener(()=>{initialized.then(registerSelection).catch(()=>{});});

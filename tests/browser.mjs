@@ -632,6 +632,28 @@ try{
     await until(async()=>await controls.locator('#scene-context-val').textContent()==='已关闭');
     await context.unroute('https://www.youtube.com/watch*');
   });
+  await step('Invalidated extension context cleans stale captions, shows Chinese recovery notice with reload action, and teardown unmounts cleanly',async()=>{
+    const ytHtml=`<!doctype html><html><head><title>Reload Recovery Fixture</title></head><body><div id="movie_player"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div data-si-owned="video">Stale caption</div><div class="ytp-right-controls"><button class="ytp-subtitles-button">CC</button></div></div></body></html>`;
+    await context.route('https://www.youtube.com/watch*',route=>route.fulfill({contentType:'text/html',body:ytHtml}));
+    await page.goto('https://www.youtube.com/watch?v=invalidation');await activate();
+    const controls=page.locator('#si-player-controls'),toggle=controls.locator('#toggle');
+    await until(async()=>await controls.count()===1);
+    await toggle.click();await until(async()=>await controls.locator('#captions').isEnabled());
+    // Simulate Chrome invalidating the extension context on reload in this tab's isolated world.
+    await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{chrome.runtime.sendMessage=()=>{throw new Error('Extension context invalidated.');};}}),tabId);
+    await controls.locator('#captions').click();
+    await until(async()=>await controls.locator('#status-pill').textContent()==='需刷新恢复');
+    assert.equal(await page.locator('[data-si-owned="video"]').count(),0,'Stale caption overlay must be removed on context invalidation');
+    const fb=await controls.locator('#feedback').textContent()??'';
+    assert.match(fb,/扩展已更新或重新加载/);
+    assert.doesNotMatch(fb,/Extension context invalidated/i);
+    assert.equal(await controls.locator('#reload-page').isVisible(),true);
+    assert.equal(await toggle.getAttribute('data-active'),'false');
+    // Dispatching si-translate:teardown cleans up the orphaned player controls cleanly.
+    await page.evaluate(()=>document.dispatchEvent(new CustomEvent('si-translate:teardown')));
+    await until(async()=>await controls.count()===0);
+    await context.unroute('https://www.youtube.com/watch*');
+  });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));
   console.log(`${results.length} browser tests passed. Screenshots and performance report: artifacts/`);
 }catch(error){await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results,error:error.stack,browserErrors},null,2));await page.screenshot({path:'artifacts/failure.png'}).catch(()=>{});throw error;}

@@ -30,9 +30,23 @@ function boot(){
   let pageIndex=0,pageKey='',pageAt=0,pageCount=1;
   let drag:{x:number;y:number;pointerId:number;box:CaptionBox;area:CaptionBox;before:CaptionLayout;full:boolean;corner?:CaptionCorner;minHeight:number;moved:boolean}|undefined;
   const disposers:(()=>void)[]=[];
-  async function rpc<T=unknown>(value:unknown):Promise<T>{const r=await chrome.runtime.sendMessage(value);if(!r?.ok)throw new Error(r?.error??'扩展连接中断。');return r.data;}
-  const notifyPlayer=()=>{void rpc({type:'player:changed'}).catch(()=>{});};
-  function cancel(){if(task)void rpc({type:'task:cancel',taskId:task}).catch(()=>{});task=`subtitle-${crypto.randomUUID()}`;generation++;working=false;for(const e of entries.values())if(e.state==='running')e.state='pending';}
+  function isContextInvalidated(error:unknown){
+    const msg=error instanceof Error?error.message:String(error??'');
+    return !chrome.runtime?.id||/Extension context invalidated/i.test(msg);
+  }
+  async function rpc<T=unknown>(value:unknown):Promise<T>{
+    if(!chrome.runtime?.id){stop('扩展已更新或重新加载，请刷新页面后重试。');throw new Error('扩展已更新或重新加载，请刷新页面后重试。');}
+    let r:any;
+    try{r=await chrome.runtime.sendMessage(value);}
+    catch(error){
+      if(isContextInvalidated(error)){stop('扩展已更新或重新加载，请刷新页面后重试。');throw new Error('扩展已更新或重新加载，请刷新页面后重试。');}
+      throw new Error('扩展连接中断。');
+    }
+    if(!r?.ok)throw new Error(r?.error??'扩展连接中断。');
+    return r.data;
+  }
+  const notifyPlayer=()=>{if(chrome.runtime?.id)void rpc({type:'player:changed'}).catch(()=>{});};
+  function cancel(){if(task&&chrome.runtime?.id)void rpc({type:'task:cancel',taskId:task}).catch(()=>{});task=`subtitle-${crypto.randomUUID()}`;generation++;working=false;for(const e of entries.values())if(e.state==='running')e.state='pending';}
   function listen(target:EventTarget,event:string,fn:()=>void){target.addEventListener(event,fn);disposers.push(()=>target.removeEventListener(event,fn));}
   function stop(message='字幕翻译已停止。'){
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
@@ -459,4 +473,7 @@ function boot(){
   });
   // The background owns navigation: a same-page refresh preserves the existing capture.
   window.addEventListener('pagehide',()=>stop());
+  const onTeardown=()=>{stop('扩展已更新或重新加载，字幕翻译已停止。');scope.__siVideoTranslate=false;};
+  document.addEventListener('si-translate:teardown',onTeardown);
+  document.addEventListener('si-translate:teardown-video',onTeardown);
 }

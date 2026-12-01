@@ -24,9 +24,17 @@ function boot(){
   async function refreshSelection(){try{const state=await message<{enabled:boolean}>({type:'selection:state'});selectionEnabled=state.enabled;if(!selectionEnabled)closePanel();}catch{selectionEnabled=false;}}
 
   async function message<T=unknown>(value:unknown):Promise<T>{
-    let response;try{response=await chrome.runtime.sendMessage(value);}catch{throw new Error('扩展连接中断，请重新打开页面或点击重试。');}
+    if(!chrome.runtime?.id)throw new Error('扩展已更新或重新加载，请刷新网页后重试。');
+    let response;
+    try{response=await chrome.runtime.sendMessage(value);}
+    catch(error){
+      const msg=error instanceof Error?error.message:String(error??'');
+      if(!chrome.runtime?.id||/Extension context invalidated/i.test(msg))throw new Error('扩展已更新或重新加载，请刷新网页后重试。');
+      throw new Error('扩展连接中断，请重新打开页面或点击重试。');
+    }
     if(!response?.ok)throw new Error(response?.error??'翻译连接中断，请重试。');return response.data as T;
   }
+  document.addEventListener('si-translate:teardown',()=>{closePanel();selectionEnabled=false;scope.__siTranslate=false;});
   function publish(immediate=false){
     if(statusTimer)clearTimeout(statusTimer);
     const send=()=>{statusTimer=undefined;message({type:'page:status',status}).catch(()=>{});};

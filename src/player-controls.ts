@@ -58,10 +58,10 @@ function boot(){
     #feedback[data-tone=warn]{background:rgba(251,191,36,.12);color:#fde68a}
     #feedback[data-tone=error]{background:rgba(248,113,113,.13);color:#fecaca}
     #feedback:empty{display:none}
-    .links{display:flex;align-items:center;margin-top:4px;padding:0 6px}
+    .links{display:flex;align-items:center;gap:12px;margin-top:4px;padding:0 6px}
     .links:not(:has(button:not([hidden]))){display:none}
-    #shortcuts{font-size:11.5px;padding:3px 0;color:#6b94f2;line-height:1.3}
-    #shortcuts:hover{color:#93b4f7;text-decoration:underline}
+    #shortcuts,#reload-page{font-size:12px;padding:3px 0;color:#6b94f2;line-height:1.3}
+    #shortcuts:hover,#reload-page:hover{color:#93b4f7;text-decoration:underline}
     @media(prefers-reduced-motion:reduce){*{transition:none!important}}
   </style>
   <button id="toggle" type="button" aria-label="思译翻译" title="思译翻译" aria-haspopup="dialog" aria-expanded="false" aria-controls="panel">
@@ -132,7 +132,7 @@ function boot(){
       </button>
     </div>
     <p id="feedback" role="status" aria-live="polite"></p>
-    <div class="links"><button id="shortcuts" type="button" hidden>设置快捷键</button></div>
+    <div class="links"><button id="shortcuts" type="button" hidden>设置快捷键</button><button id="reload-page" type="button" hidden>刷新当前页面</button></div>
   </section>`;
   const get=<T extends HTMLElement>(id:string)=>root.getElementById(id) as T;
   const toggle=get<HTMLButtonElement>('toggle'),panel=get<HTMLElement>('panel'),statusPill=get<HTMLElement>('status-pill');
@@ -142,9 +142,34 @@ function boot(){
   const ctxBtn=get<HTMLButtonElement>('scene-context'),ctxVal=get<HTMLElement>('scene-context-val');
   const ctxAiBtn=get<HTMLButtonElement>('context-ai'),ctxAiVal=get<HTMLElement>('context-ai-val');
   const feedback=get<HTMLElement>('feedback');
-  let state:PlayerState|undefined,busy=false,aiBusy=false,opened=false,refreshing=false,again=false,frame=0,notice='',noticeTone:'info'|'warn'|'error'='error',poll:ReturnType<typeof setInterval>|undefined;
+  const reloadBtn=get<HTMLButtonElement>('reload-page');
+  let state:PlayerState|undefined,busy=false,aiBusy=false,invalidated=false,opened=false,refreshing=false,again=false,frame=0,notice='',noticeTone:'info'|'warn'|'error'='error',poll:ReturnType<typeof setInterval>|undefined;
+  const INVALIDATED_NOTICE='扩展已更新或重新加载，原实时翻译已自动停止。请刷新当前页面以恢复控制。';
   const active=(value:string|undefined)=>value==='active'||value==='connecting'||value==='loading';
-  async function rpc<T=unknown>(message:unknown):Promise<T>{const r=await chrome.runtime.sendMessage(message);if(!r?.ok)throw new Error(r?.error??'扩展已更新，请刷新网页。');return r.data;}
+  function isContextInvalidated(error:unknown){
+    const msg=error instanceof Error?error.message:String(error??'');
+    return !chrome.runtime?.id||/Extension context invalidated/i.test(msg);
+  }
+  function handleInvalidated(){
+    invalidated=true;state=undefined;busy=false;aiBusy=false;
+    if(poll){clearInterval(poll);poll=undefined;}
+    // Immediately retire any orphaned caption overlay left behind by the previous extension context.
+    document.dispatchEvent(new CustomEvent('si-translate:teardown-video'));
+    document.querySelectorAll('[data-si-owned="video"]').forEach(node=>node.remove());
+    noticeTone='warn';notice=INVALIDATED_NOTICE;
+    render();
+  }
+  async function rpc<T=unknown>(message:unknown):Promise<T>{
+    if(invalidated||!chrome.runtime?.id){handleInvalidated();throw new Error(INVALIDATED_NOTICE);}
+    let r:any;
+    try{r=await chrome.runtime.sendMessage(message);}
+    catch(error){
+      if(isContextInvalidated(error)){handleInvalidated();throw new Error(INVALIDATED_NOTICE);}
+      throw new Error('扩展连接中断，请刷新网页后重试。');
+    }
+    if(!r?.ok)throw new Error(r?.error??'扩展已更新，请刷新网页。');
+    return r.data;
+  }
   function positionPanel(){
     if(!opened)return;const anchor=toggle.getBoundingClientRect();
     const spaceAbove=anchor.top-20,spaceBelow=innerHeight-anchor.bottom-20;
@@ -154,11 +179,11 @@ function boot(){
     panel.style.top=openBelow?`${Math.min(innerHeight-panel.offsetHeight-8,anchor.bottom+10)}px`:`${Math.max(8,anchor.top-panel.offsetHeight-12)}px`;
   }
   function render(){
-    const voiceOn=active(state?.speech.state),captionsOn=active(state?.captions.state),isLive=voiceOn||captionsOn;
+    const voiceOn=!invalidated&&active(state?.speech.state),captionsOn=!invalidated&&active(state?.captions.state),isLive=voiceOn||captionsOn;
     toggle.dataset.active=String(isLive);
-    toggle.title=voiceOn?'思译：实时语音翻译中':captionsOn?'思译：网站字幕翻译中':'思译翻译';
+    toggle.title=invalidated?'思译：扩展已重载，请刷新页面恢复':voiceOn?'思译：实时语音翻译中':captionsOn?'思译：网站字幕翻译中':'思译翻译';
     statusPill.dataset.live=String(isLive);
-    statusPill.textContent=voiceOn?(state?.speech.state==='connecting'?'语音连接中':'语音运行中'):captionsOn?(state?.captions.state==='loading'?'字幕读取中':'字幕运行中'):'未开启';
+    statusPill.textContent=invalidated?'需刷新恢复':voiceOn?(state?.speech.state==='connecting'?'语音连接中':'语音运行中'):captionsOn?(state?.captions.state==='loading'?'字幕读取中':'字幕运行中'):'未开启';
     speech.setAttribute('aria-checked',String(voiceOn));
     captions.setAttribute('aria-checked',String(captionsOn));
     bilingual.setAttribute('aria-checked',String(state?.showOriginal!==false));
@@ -170,29 +195,37 @@ function boot(){
     ctxVal.textContent=!sc?'未配置':!sc.enabled?'已关闭':sc.hasContent?sc.activeName.slice(0,8):'未配置';
     ctxBtn.setAttribute('aria-checked',String(!!(sc?.enabled&&sc.hasContent)));
     ctxAiVal.textContent=aiBusy?'提炼中…':'一键提炼';
-    const disabled=busy||!state;
+    const disabled=invalidated||busy||!state;
     speech.disabled=captions.disabled=bilingual.disabled=styleBtn.disabled=ctxBtn.disabled=disabled;
     ctxAiBtn.disabled=disabled||aiBusy;
+    get<HTMLButtonElement>('open-sidepanel').disabled=invalidated;
+    get<HTMLButtonElement>('settings').disabled=invalidated;
     fontDec.disabled=disabled||currentFont<=14;
     fontInc.disabled=disabled||currentFont>=40;
-    const activation=state?.speech.needsActivation?(state.shortcut?`当前标签页需要音频授权，请按 ${state.shortcut} 开始实时翻译；之后可在此开关。`:'当前标签页需要音频授权，请先设置“开始 / 停止实时语音翻译”快捷键，再按快捷键启动。'):'';
-    const errMsg=[state?.speech,state?.captions].find(s=>s?.state==='error')?.message||'';
+    const activation=!invalidated&&state?.speech.needsActivation?(state.shortcut?`当前标签页需要音频授权，请按 ${state.shortcut} 开始实时翻译；之后可在此开关。`:'当前标签页需要音频授权，请先设置“开始 / 停止实时语音翻译”快捷键，再按快捷键启动。'):'';
+    const errMsg=invalidated?'':[state?.speech,state?.captions].find(s=>s?.state==='error')?.message||'';
     const infoMsg=captionsOn&&state?.captions.message&&/开启字幕|等待播放器/.test(state.captions.message)?state.captions.message:'';
-    feedback.textContent=notice||activation||errMsg||infoMsg||'';
-    feedback.dataset.tone=notice?noticeTone:activation?'warn':errMsg?'error':'info';
-    get('shortcuts').hidden=!state?.speech.needsActivation;
+    feedback.textContent=invalidated?INVALIDATED_NOTICE:(notice||activation||errMsg||infoMsg||'');
+    feedback.dataset.tone=invalidated?'warn':notice?noticeTone:activation?'warn':errMsg?'error':'info';
+    get('shortcuts').hidden=invalidated||!state?.speech.needsActivation;
+    reloadBtn.hidden=!invalidated;
     positionPanel();
   }
   async function refresh(){
+    if(invalidated){render();return;}
     if(refreshing){again=true;return;}refreshing=true;
-    try{do{again=false;const next=await rpc<PlayerState>({type:'player:status'});if((!active(state?.speech.state)&&active(next.speech.state))||(!active(state?.captions.state)&&active(next.captions.state)))notice='';state=next;render();}while(again);}catch(error){notice=error instanceof Error?error.message:'无法读取翻译状态。';render();}finally{refreshing=false;}
+    try{do{again=false;const next=await rpc<PlayerState>({type:'player:status'});if((!active(state?.speech.state)&&active(next.speech.state))||(!active(state?.captions.state)&&active(next.captions.state)))notice='';state=next;render();}while(again&&!invalidated);}catch(error){if(!invalidated){noticeTone='error';notice=error instanceof Error?error.message:'无法读取翻译状态。';render();}}finally{refreshing=false;}
   }
   function open(value:boolean){
     opened=value;panel.hidden=!value;toggle.setAttribute('aria-expanded',String(value));
     // The browser top layer keeps this menu above draggable captions and outside player clipping.
     if(value){panel.showPopover();positionPanel();}else panel.hidePopover();
     if(poll)clearInterval(poll);poll=undefined;
-    if(value){void refresh();poll=setInterval(()=>{if(document.visibilityState==='visible')void refresh();},1000);}
+    if(value){
+      if(invalidated||!chrome.runtime?.id){handleInvalidated();return;}
+      void refresh();
+      poll=setInterval(()=>{if(document.visibilityState==='visible'&&!invalidated)void refresh();},1000);
+    }
   }
   toggle.addEventListener('click',event=>{if(event.isTrusted)open(!opened);});
   async function action(mode:'speech'|'captions'){
@@ -280,25 +313,28 @@ function boot(){
       aiBusy=false;render();
     }
   });
-  get('open-sidepanel').addEventListener('click',event=>{if(event.isTrusted)void rpc({type:'player:sidepanel'}).then(()=>open(false)).catch(error=>{noticeTone='error';notice=String(error.message);render();});});
+  reloadBtn.addEventListener('click',event=>{if(event.isTrusted)location.reload();});
+  get('open-sidepanel').addEventListener('click',event=>{if(event.isTrusted)void rpc({type:'player:sidepanel'}).then(()=>open(false)).catch(error=>{if(!invalidated){noticeTone='error';notice=String(error.message);render();}});});
   for(const name of ['click','mousedown','mouseup','pointerdown','pointerup','keyup'])root.addEventListener(name,event=>event.stopPropagation());
   root.addEventListener('keydown',event=>{event.stopPropagation();if((event as KeyboardEvent).key==='Escape'){event.preventDefault();open(false);toggle.focus();}});
-  document.addEventListener('pointerdown',event=>{if(opened&&!event.composedPath().includes(host))open(false);},{capture:true});
-  document.addEventListener('keydown',event=>{if(opened&&event.key==='Escape'){event.preventDefault();event.stopPropagation();open(false);toggle.focus();}},{capture:true});
+  const onDocPointerDown=(event:Event)=>{if(opened&&!event.composedPath().includes(host))open(false);};
+  const onDocKeyDown=(event:KeyboardEvent)=>{if(opened&&event.key==='Escape'){event.preventDefault();event.stopPropagation();open(false);toggle.focus();}};
+  document.addEventListener('pointerdown',onDocPointerDown,{capture:true});
+  document.addEventListener('keydown',onDocKeyDown,{capture:true});
   panel.addEventListener('toggle',()=>{if(opened&&!panel.matches(':popover-open'))open(false);});
   window.addEventListener('resize',positionPanel);document.addEventListener('scroll',positionPanel,{capture:true,passive:true});
   const BAR_SELECTOR='#movie_player .ytp-right-controls, .html5-video-player .ytp-right-controls, .bpx-player-control-bottom-right, .web-player-controller-wrap .right-area, .player-controls__right-control-group';
-  let lastUrl=location.href;
+  let lastUrl=location.href,tornDown=false;
   function findVisibleBar(){
     const list=[...document.querySelectorAll(BAR_SELECTOR)];
     return list.find(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0;})??list[0];
   }
   function checkNav(){
-    if(location.href===lastUrl)return;
+    if(tornDown||location.href===lastUrl)return;
     lastUrl=location.href;open(false);notice='';schedule();void refresh();
   }
   function mount(){
-    frame=0;const bar=findVisibleBar();
+    frame=0;if(tornDown)return;const bar=findVisibleBar();
     if(bar&&host.parentElement!==bar){
       const isYT=bar.matches('.ytp-right-controls');
       host.className=isYT?'ytp-button':'si-player-btn';
@@ -307,11 +343,33 @@ function boot(){
     }
     else if(!bar&&host.isConnected){host.remove();open(false);}
   }
-  const schedule=()=>{if(!frame)frame=requestAnimationFrame(mount);};
-  new MutationObserver(()=>{checkNav();if(!host.isConnected||!host.parentElement?.matches('.ytp-right-controls, .bpx-player-control-bottom-right, .web-player-controller-wrap .right-area, .player-controls__right-control-group'))schedule();}).observe(document.documentElement,{childList:true,subtree:true});
+  const schedule=()=>{if(!tornDown&&!frame)frame=requestAnimationFrame(mount);};
+  const mo=new MutationObserver(()=>{if(tornDown)return;checkNav();if(!host.isConnected||!host.parentElement?.matches('.ytp-right-controls, .bpx-player-control-bottom-right, .web-player-controller-wrap .right-area, .player-controls__right-control-group'))schedule();});
+  mo.observe(document.documentElement,{childList:true,subtree:true});
+  const onYtNav=()=>{if(tornDown)return;lastUrl=location.href;open(false);notice='';schedule();void refresh();};
+  const onVis=()=>{if(!tornDown&&document.visibilityState==='visible'){schedule();void refresh();}};
+  const onMsg=(message:any,sender:chrome.runtime.MessageSender)=>{if(!tornDown&&sender.id===chrome.runtime.id&&message?.type==='player:refresh')void refresh();};
   window.addEventListener('popstate',checkNav);
-  document.addEventListener('yt-navigate-finish',()=>{lastUrl=location.href;open(false);notice='';schedule();void refresh();});
-  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){schedule();void refresh();}});
-  chrome.runtime.onMessage.addListener((message,sender)=>{if(sender.id===chrome.runtime.id&&message?.type==='player:refresh')void refresh();});
+  document.addEventListener('yt-navigate-finish',onYtNav);
+  document.addEventListener('visibilitychange',onVis);
+  chrome.runtime.onMessage.addListener(onMsg);
+  function teardown(){
+    if(tornDown)return;tornDown=true;
+    if(poll){clearInterval(poll);poll=undefined;}
+    if(frame){cancelAnimationFrame(frame);frame=0;}
+    mo.disconnect();
+    document.removeEventListener('pointerdown',onDocPointerDown,{capture:true});
+    document.removeEventListener('keydown',onDocKeyDown,{capture:true});
+    window.removeEventListener('resize',positionPanel);
+    document.removeEventListener('scroll',positionPanel,{capture:true});
+    window.removeEventListener('popstate',checkNav);
+    document.removeEventListener('yt-navigate-finish',onYtNav);
+    document.removeEventListener('visibilitychange',onVis);
+    try{chrome.runtime.onMessage.removeListener(onMsg);}catch{}
+    try{if(opened)panel.hidePopover();}catch{}
+    host.remove();
+    scope.__siPlayerControls=false;
+  }
+  document.addEventListener('si-translate:teardown',teardown,{once:true});
   render();mount();
 }

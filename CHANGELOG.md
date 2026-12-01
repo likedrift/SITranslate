@@ -8,6 +8,13 @@
 
 ---
 
+## [0.8.2] - 2026-12-02
+
+### 修复（Fixed）
+- 修复在 `chrome://extensions` 重载或更新扩展后，已打开的视频页残留「语音运行中」与旧字幕浮层、点击关闭仅显示原始英文 `Extension context invalidated.` 的体验缺陷：
+  - 新后台在 `onInstalled` 时主动向已打开网页派发 `si-translate:teardown` 清理残留字幕/浮层，并在 YouTube / B 站 / Twitch 页面自动热重挂最新播放器控制栏；
+  - `player-controls.ts`、`video.ts`、`content.ts` 拦截上下文失效错误，立即移除残留字幕、重置假死运行状态、停止无效轮询，改为清晰的中文说明并提供一键「刷新当前页面」按钮。
+
 ## [0.8.1] - 2026-12-02
 
 ### 修复（Fixed）
