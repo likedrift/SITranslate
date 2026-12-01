@@ -11,7 +11,8 @@ import {streamSegment} from './core/stream-text';
 import {isLiveSubtitle,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
 import {DEFAULT_SPEECH,isStreaming,normalizeSpeech,type SpeechSettings} from './core/speech';
 import {FREE_LICENSE_STATUS,effectiveLicenseStatus,hasProFeature,verifyLicenseToken,type LicenseStatus} from './core/license';
-import {DEFAULT_GLOSSARIES,MAX_GLOSSARY_PROFILES,activeGlossary,buildContextDraftPrompt,buildTranslationContext,deleteGlossary,hasSceneContent,normalizeGlossaries,normalizeStyle,parseContextDraft,upsertGlossary,type ContextDraft,type GlossaryStore} from './core/glossary';
+import {DEFAULT_GLOSSARIES,MAX_GLOSSARY_PROFILES,activeGlossary,buildContextDraftPrompt,buildTranslationContext,deleteGlossary,hasSceneContent,normalizeGlossaries,normalizeStyle,parseContextDraft,upsertGlossary,type ContextBriefSource,type ContextDraft,type GlossaryStore} from './core/glossary';
+import {lookupWikiReference,type WikiLookupResult,type WikiReference} from './core/wiki';
 import {addVocabItem,normalizeVocab,removeVocabItem,type VocabItem} from './core/vocab';
 import {exportBackup,importBackup} from './core/backup';
 import {buildSummaryChunks,buildSummaryPrompt,createSession,recordTranscriptEntry,upsertTranscriptSession,type TranscriptSession,type TranscriptSourceType} from './core/transcript';
@@ -126,21 +127,42 @@ function sceneContextSummary(){
 function notifyPlayersRefresh(){
   void chrome.tabs.query({}).then(tabs=>Promise.all(tabs.filter(t=>t.id!==undefined&&isSupportedPlayerPage(t.url??'')).map(t=>chrome.tabs.sendMessage(t.id!,{type:'player:refresh'},{frameId:0}).catch(()=>{})))).catch(()=>{});
 }
-async function extractTabMetadata(tabId:number):Promise<{title:string;url:string;description:string}>{
+async function extractTabMetadata(tabId:number):Promise<{title:string;url:string;channel:string;collection:string;tags:string[];description:string}>{
   const tab=await chrome.tabs.get(tabId);
   const url=tab.url??'';
   const fallbackTitle=tab.title??'';
-  if(!/^https?:\/\//.test(url))return {title:fallbackTitle,url,description:''};
+  if(!/^https?:\/\//.test(url))return {title:fallbackTitle,url,channel:'',collection:'',tags:[],description:''};
   const res=await chrome.scripting.executeScript({target:{tabId},func:()=>{
-    const pick=(selectors:string[])=>{
+    const pick=(selectors:string[],minLen=1)=>{
       for(const s of selectors){
         const node=document.querySelector(s);
         const text=node?.textContent?.trim();
-        if(text&&text.length>12)return text;
+        if(text&&text.length>=minLen)return text;
       }
       return '';
     };
     const metaDesc=document.querySelector<HTMLMetaElement>('meta[property="og:description"],meta[name="description"]')?.content?.trim()??'';
+    const metaAuthor=document.querySelector<HTMLMetaElement>('meta[name="author"],meta[itemprop="author"]')?.content?.trim()??'';
+    const metaKeywords=(document.querySelector<HTMLMetaElement>('meta[name="keywords"]')?.content??'').split(/[,，、]+/).map(s=>s.trim()).filter(s=>s.length>=2&&s.length<=40);
+    const channel=pick([
+      'ytd-channel-name a',
+      '#owner #channel-name',
+      '.up-detail-top .up-name',
+      '.up-name',
+      '.room-owner-username',
+      'h1.tw-title',
+      '[data-a-target="user-channel-header-item"]'
+    ],1)||metaAuthor;
+    const collection=pick([
+      '.video-pod__header .title',
+      '.base-video-sections-v1 .first-line-title',
+      '.part-title',
+      'ytd-playlist-panel-renderer .title'
+    ],2);
+    const domTags=[...document.querySelectorAll('.tag-link, .video-tag-container a, a[href*="/hashtag/"], [data-a-target="stream-game-link"], .tw-tag')]
+      .map(el=>el.textContent?.replace(/^#/,'').trim()??'')
+      .filter(s=>s.length>=2&&s.length<=40);
+    const tags=[...new Set([...domTags,...metaKeywords])].slice(0,12);
     const siteDesc=pick([
       '#description-inline-expander',
       'ytd-text-inline-expander #snippet-text',
@@ -149,25 +171,42 @@ async function extractTabMetadata(tabId:number):Promise<{title:string;url:string
       '[data-a-target="stream-title"]',
       'article p',
       'main p'
-    ]);
+    ],12);
     const h1=document.querySelector('h1')?.textContent?.trim()??'';
     const title=document.title?.trim()||h1;
-    const description=[siteDesc,metaDesc].filter(Boolean).join('\n').slice(0,1200);
-    return {title,description};
+    const description=[siteDesc,metaDesc].filter(Boolean).join('\n').slice(0,1500);
+    return {title,channel:channel.slice(0,100),collection:collection.slice(0,120),tags,description};
   }}).catch(()=>[]);
-  const data=res?.[0]?.result as {title?:string;description?:string}|undefined;
-  return {title:data?.title||fallbackTitle,url,description:data?.description??''};
+  const data=res?.[0]?.result as {title?:string;channel?:string;collection?:string;tags?:string[];description?:string}|undefined;
+  return {
+    title:data?.title||fallbackTitle,
+    url,
+    channel:data?.channel??'',
+    collection:data?.collection??'',
+    tags:Array.isArray(data?.tags)?data.tags:[],
+    description:data?.description??''
+  };
 }
-async function generateContextBrief(source:{title?:string;url?:string;description?:string;userHint?:string}):Promise<ContextDraft>{
+async function generateContextBrief(
+  source:ContextBriefSource,
+  options:{useWiki?:boolean}={}
+):Promise<{draft:ContextDraft;wiki?:WikiReference;wikiStatus:WikiLookupResult['status']|'disabled'}>{
   const profile=settings.profiles.find(p=>p.id===settings.activeProfileId);
   if(!profile?.apiKey)throw new Error('请先在设置中配置文字模型 API Key。');
   if(!await chrome.permissions.contains({origins:[endpointFor(profile.baseUrl).permission]}))throw new Error('API 服务尚未获得访问授权，请先在设置中保存配置。');
+  let wiki:WikiReference|undefined;
+  let wikiStatus:WikiLookupResult['status']|'disabled'='disabled';
+  if(options.useWiki){
+    const lookup=await lookupWikiReference(source);
+    wiki=lookup.reference;
+    wikiStatus=lookup.status;
+  }
   const targetName=LANGUAGES.find(([id])=>id===settings.target)?.[1]??settings.target;
-  const prompt=buildContextDraftPrompt(source,targetName);
+  const prompt=buildContextDraftPrompt({...source,...(wiki?{wiki}:{})},targetName);
   const controller=new AbortController();
   const res=await generateNotes(profile,prompt,controller.signal);
   await updateUsage(res.usage);
-  return parseContextDraft(res.content);
+  return {draft:parseContextDraft(res.content),wiki,wikiStatus};
 }
 async function applyGeneratedDraft(draft:ContextDraft):Promise<GlossaryStore>{
   const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
@@ -391,10 +430,13 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     }
     if(message.type==='player:context-generate'){
       const title=String(message.title??sender.tab?.title??'').slice(0,200);
-      const description=String(message.description??'').slice(0,1200);
-      const draft=await generateContextBrief({title,url:sender.url,description});
+      const channel=String(message.channel??'').slice(0,100);
+      const collection=String(message.collection??'').slice(0,120);
+      const tags=Array.isArray(message.tags)?message.tags.map((x:unknown)=>String(x??'').slice(0,40)).filter(Boolean).slice(0,12):[];
+      const description=String(message.description??'').slice(0,1500);
+      const {draft,wiki,wikiStatus}=await generateContextBrief({title,url:sender.url,channel,collection,tags,description},{useWiki:glossaryStore.wikiLookup});
       await applyGeneratedDraft(draft);
-      return {state:await playerStatus(tabId),draft};
+      return {state:await playerStatus(tabId),draft,wiki:wiki?{lang:wiki.lang,title:wiki.title,url:wiki.url}:undefined,wikiStatus};
     }
     if(message.type!=='player:action'||!['speech','captions'].includes(message.mode)||!['start','stop'].includes(message.action))throw new Error('不支持的播放器操作。');
     if(message.mode==='speech')await speech.controlTab(tabId,message.action);
@@ -621,7 +663,11 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
       const fallback=String((data.speechSettings as SpeechSettings|undefined)?.context??'');
       const current=normalizeGlossaries(data.glossaryStore,fallback);
-      const next:GlossaryStore={...current,enabled:Boolean(message.enabled)};
+      const next:GlossaryStore={
+        ...current,
+        ...(typeof message.enabled==='boolean'?{enabled:message.enabled}:{}),
+        ...(typeof message.wikiLookup==='boolean'?{wikiLookup:message.wikiLookup}:{})
+      };
       glossaryStore=next;
       await chrome.storage.local.set({glossaryStore:next});
       notifyPlayersRefresh();
@@ -629,19 +675,21 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     }
     case 'glossary:generate':{
       const hint=typeof message.hint==='string'?message.hint.trim():'';
-      let meta:{title?:string;url?:string;description?:string}={};
+      let meta:{title?:string;url?:string;channel?:string;collection?:string;tags?:string[];description?:string}={};
       if(message.useActiveTab){
         const tabs=await chrome.tabs.query({active:true,lastFocusedWindow:true});
         const target=tabs.find(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??''))
           ??(await chrome.tabs.query({active:true})).find(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??''));
         if(target?.id!==undefined)meta=await extractTabMetadata(target.id);
       }
-      const draft=await generateContextBrief({...meta,userHint:hint});
+      const useWiki=typeof message.useWiki==='boolean'?message.useWiki:glossaryStore.wikiLookup;
+      const {draft,wiki,wikiStatus}=await generateContextBrief({...meta,userHint:hint},{useWiki});
+      const wikiMeta=wiki?{lang:wiki.lang,title:wiki.title,url:wiki.url}:undefined;
       if(message.applyImmediately){
         const store=await applyGeneratedDraft(draft);
-        return {draft,store,sourceTitle:meta.title??''};
+        return {draft,store,sourceTitle:meta.title??'',wiki:wikiMeta,wikiStatus};
       }
-      return {draft,sourceTitle:meta.title??''};
+      return {draft,sourceTitle:meta.title??'',wiki:wikiMeta,wikiStatus};
     }
     case 'glossary:save':{
       const data=await chrome.storage.local.get(['glossaryStore','speechSettings']);
@@ -721,7 +769,7 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       let importedGlossaries=res.bundle.glossaries;
       if(importedGlossaries&&importedGlossaries.profiles.length>1&&!hasProFeature(lic,'glossary_profiles')){
         const active=activeGlossary(importedGlossaries);
-        importedGlossaries={activeId:active.id,enabled:importedGlossaries.enabled,profiles:[active]};
+        importedGlossaries={activeId:active.id,enabled:importedGlossaries.enabled,wikiLookup:importedGlossaries.wikiLookup,profiles:[active]};
       }
       const speechNext=normalizeSpeech({...res.bundle.speechSettings,...(importedGlossaries?{context:activeGlossary(importedGlossaries).terms}:{})});
       if(importedGlossaries)glossaryStore=importedGlossaries;

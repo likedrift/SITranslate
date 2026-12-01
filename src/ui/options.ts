@@ -236,7 +236,7 @@ el('speech-form').addEventListener('submit',event=>{event.preventDefault();void 
 el('speech-test').addEventListener('click',()=>void saveSpeech(true));
 el('speech-form').addEventListener('input',event=>{
   const id=(event.target as HTMLElement)?.id;
-  if(['glossary-name','glossary-background','glossary-style','context-hint','context-enabled'].includes(id))return;
+  if(['glossary-name','glossary-background','glossary-style','context-hint','context-enabled','context-wiki'].includes(id))return;
   if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');
 });
 el('speech-vad').addEventListener('change',()=>{if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');});
@@ -294,6 +294,7 @@ function renderGlossaries(){
   sel.value=glossaryStore.activeId;
   const current=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId)??glossaryStore.profiles[0];
   el<HTMLInputElement>('context-enabled').checked=glossaryStore.enabled!==false;
+  el<HTMLInputElement>('context-wiki').checked=glossaryStore.wikiLookup===true;
   el<HTMLInputElement>('glossary-name').value=current?.name??'';
   el<HTMLTextAreaElement>('glossary-background').value=current?.background??'';
   el<HTMLSelectElement>('glossary-style').value=current?.style??'natural';
@@ -317,6 +318,14 @@ el('context-enabled').addEventListener('change',async()=>{
     renderGlossaries();
     localStatus('glossary-feedback',enabled?'已启用当前场景背景（作用于字幕、语音与网页翻译）。':'已暂停使用场景背景。','success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换场景背景失败。','error');}
+});
+el('context-wiki').addEventListener('change',async()=>{
+  const wikiLookup=el<HTMLInputElement>('context-wiki').checked;
+  try{
+    glossaryStore=await rpc<GlossaryStore>('glossary:toggle',{wikiLookup});
+    renderGlossaries();
+    localStatus('glossary-feedback',wikiLookup?'已开启维基百科优先检索（仅在点击 AI 提炼背景时查询）。':'已关闭维基百科检索，将仅依据页面或手动线索提炼。','success');
+  }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换维基百科检索失败。','error');}
 });
 el('glossary-list').addEventListener('change',async()=>{
   creatingGlossary=false;
@@ -367,17 +376,26 @@ el('glossary-delete').addEventListener('click',async()=>{
 el('context-generate').addEventListener('click',async()=>{
   const btn=el<HTMLButtonElement>('context-generate');
   const hint=value('context-hint').trim();
+  const useWiki=el<HTMLInputElement>('context-wiki').checked;
   btn.disabled=true;
-  localStatus('glossary-feedback','正在调用你的模型提炼背景简报与专词表…');
+  localStatus('glossary-feedback',useWiki?'正在优先检索维基百科并调用模型提炼简报…':'正在调用你的模型提炼背景简报与专词表…');
   const heartbeat=setInterval(()=>void rpc('task:heartbeat').catch(()=>{}),15000);
   try{
-    const res=await rpc<{draft:ContextDraft;sourceTitle?:string}>('glossary:generate',{hint,useActiveTab:!hint});
+    const res=await rpc<{draft:ContextDraft;sourceTitle?:string;wiki?:{lang:string;title:string;url:string};wikiStatus?:string}>('glossary:generate',{hint,useActiveTab:!hint,useWiki});
     el<HTMLInputElement>('glossary-name').value=res.draft.name;
     el<HTMLTextAreaElement>('glossary-background').value=res.draft.background;
     el<HTMLSelectElement>('glossary-style').value=res.draft.style;
     el<HTMLTextAreaElement>('speech-context').value=res.draft.terms;
-    const from=res.sourceTitle?`（来源：${res.sourceTitle.slice(0,28)}）`:'';
-    localStatus('glossary-feedback',`已生成背景简报${from}，核对微调后点击「保存包」生效。`,'dirty');
+    const wikiNote=res.wiki?.title
+      ?`已参考维基百科《${res.wiki.title}》`
+      :res.wikiStatus==='not_found'
+        ?'维基百科未匹配到确切词条，已保守提炼'
+        :res.wikiStatus==='unreachable'
+          ?'维基百科暂不可达，已仅按已有线索提炼'
+          :res.sourceTitle
+            ?`来源：${res.sourceTitle.slice(0,28)}`
+            :'';
+    localStatus('glossary-feedback',`已生成背景简报${wikiNote?`（${wikiNote}）`:''}，核对人名与专词后点击「保存包」生效。`,'dirty');
   }catch(err){
     localStatus('glossary-feedback',err instanceof Error?err.message:'提炼背景失败。','error');
   }finally{

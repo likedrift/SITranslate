@@ -18,7 +18,7 @@ const server=http.createServer(async(req,res)=>{
   if(req.url==='/subtitles.vtt'){res.setHeader('Content-Type','text/vtt; charset=utf-8');res.end(vtt);return;}
   if(req.url==='/v1/chat/completions'){
     let body='';for await(const chunk of req)body+=chunk;const input=JSON.parse(body);
-    if(String(input.messages?.[0]?.content??'').includes('compact translation context brief')){
+    if(String(input.messages?.[0]?.content??'').includes('translation context brief')){
       const draftJson=JSON.stringify({name:'乐队纪录片',background:'这是一部关于日本四人摇滚乐队「星海乐队」的巡演纪录片，成员包括主唱小葵与吉他手阿明。',style:'documentary',terms:'Starry Sea=星海乐队\nSoundcheck=试音'});
       if(input.stream){
         res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
@@ -612,8 +612,13 @@ try{
     assert.ok(!offSys.includes('Scene background'));
     await act('restore');
 
-    // 2. Player Controls: one-click AI recognize video background & cycle toggle.
-    const ytDocHtml=`<!doctype html><html><head><title>Starry Sea Band Documentary</title><meta name="description" content="Tour documentary following rock band Starry Sea."></head><body><div id="movie_player"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="ytp-right-controls"><button class="ytp-subtitles-button">CC</button></div></div></body></html>`;
+    // 2. Player Controls: one-click AI recognize video background (with channel/tags) & cycle toggle, plus Wiki toggle persistence.
+    await ui.locator('#context-wiki').setChecked(true);
+    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('维基百科优先检索'));
+    assert.equal((await rpc('glossary:get')).store.wikiLookup,true);
+    await ui.locator('#context-wiki').setChecked(false);
+    await until(async()=>(await ui.locator('#glossary-feedback').textContent()??'').includes('已关闭维基百科检索'));
+    const ytDocHtml=`<!doctype html><html><head><title>Starry Sea Band Documentary</title><meta name="description" content="Tour documentary following rock band Starry Sea."><meta name="keywords" content="Starry Sea,Rock Band,Documentary"></head><body><div id="owner"><div id="channel-name">Starry Sea Official</div></div><div id="movie_player"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="ytp-right-controls"><button class="ytp-subtitles-button">CC</button></div></div></body></html>`;
     await context.route('https://www.youtube.com/watch*',route=>route.fulfill({contentType:'text/html',body:ytDocHtml}));
     await page.goto('https://www.youtube.com/watch?v=banddoc');await activate();
     const controls=page.locator('#si-player-controls'),toggle=controls.locator('#toggle');
@@ -621,7 +626,7 @@ try{
     await toggle.click();await until(async()=>await controls.locator('#context-ai').isEnabled());
     await controls.locator('#context-ai').click();
     await until(async()=>await controls.locator('#scene-context-val').textContent()==='乐队纪录片');
-    assert.match(await controls.locator('#feedback').textContent()??'',/已启用场景背景/);
+    assert.match(await controls.locator('#feedback').textContent()??'',/已按本页信息启用场景背景/);
     await controls.locator('#scene-context').click();
     await until(async()=>await controls.locator('#scene-context-val').textContent()==='已关闭');
     await context.unroute('https://www.youtube.com/watch*');

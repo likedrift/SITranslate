@@ -163,6 +163,7 @@ function paintContext(store:GlossaryStore|undefined){
   const enabled=store.enabled!==false;
   const has=hasSceneContent(active);
   el<HTMLInputElement>('popup-context-enabled').checked=enabled;
+  el<HTMLInputElement>('popup-context-wiki').checked=store.wikiLookup===true;
   setBadge('context-badge',enabled&&has?active.name.slice(0,8):'',enabled&&has);
   const preview=active.background.trim()||active.terms.trim();
   el('popup-context-preview').textContent=preview
@@ -176,17 +177,31 @@ el('popup-context-enabled').addEventListener('change',()=>{
   const enabled=el<HTMLInputElement>('popup-context-enabled').checked;
   void rpc<GlossaryStore>('glossary:toggle',{enabled}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换场景背景。'));
 });
+el('popup-context-wiki').addEventListener('change',()=>{
+  const wikiLookup=el<HTMLInputElement>('popup-context-wiki').checked;
+  void rpc<GlossaryStore>('glossary:toggle',{wikiLookup}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换维基百科检索。'));
+});
 el('popup-context-select').addEventListener('change',()=>{
   void rpc<GlossaryStore>('glossary:select',{id:value('popup-context-select')}).then(paintContext).catch(e=>error(e instanceof Error?e.message:'无法切换场景包。'));
 });
 el('popup-context-generate').addEventListener('click',async()=>{
   const btn=el<HTMLButtonElement>('popup-context-generate');
+  const useWiki=el<HTMLInputElement>('popup-context-wiki').checked;
   btn.disabled=true;error('');
-  el('popup-context-preview').textContent='正在读取当前网页标题与简介并提炼背景…';
+  el('popup-context-preview').textContent=useWiki?'正在优先检索维基百科并提炼当前页背景…':'正在读取当前页标题与标签并提炼背景…';
   try{
-    const res=await rpc<{draft:ContextDraft;store?:GlossaryStore}>('glossary:generate',{useActiveTab:true,applyImmediately:true});
+    const res=await rpc<{draft:ContextDraft;store?:GlossaryStore;wiki?:{title:string};wikiStatus?:string}>('glossary:generate',{useActiveTab:true,applyImmediately:true,useWiki});
     if(res.store)paintContext(res.store);
     else await refreshContext();
+    const prefix=res.wiki?.title
+      ?`已参考维基百科《${res.wiki.title}》：`
+      :res.wikiStatus==='unreachable'
+        ?'维基百科暂不可达，已按本页保守提炼：'
+        :res.wikiStatus==='not_found'
+          ?'维基未匹配到词条，已按本页保守提炼：'
+          :'已按本页提炼（建议点编辑核对）：';
+    const snippet=(res.draft.background||res.draft.terms).slice(0,60);
+    el('popup-context-preview').textContent=`${prefix}${snippet}${(res.draft.background||res.draft.terms).length>60?'…':''}`;
   }catch(e){
     error(e instanceof Error?e.message:'自动提炼背景失败。');
     await refreshContext();

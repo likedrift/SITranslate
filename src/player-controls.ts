@@ -240,17 +240,40 @@ function boot(){
   });
   ctxAiBtn.addEventListener('click',async event=>{
     if(!event.isTrusted||!state||aiBusy)return;
-    aiBusy=true;noticeTone='info';notice='正在根据当前视频信息提炼场景背景…';render();
-    const pickDesc=()=>{
-      for(const s of ['#description-inline-expander','ytd-text-inline-expander #snippet-text','.desc-info-text','.basic-desc-info','[data-a-target="stream-title"]']){
+    aiBusy=true;noticeTone='info';notice='正在提炼本片背景（仅基于真实线索/维基百科）…';render();
+    const pickText=(selectors:string[],minLen=1)=>{
+      for(const s of selectors){
         const t=document.querySelector(s)?.textContent?.trim();
-        if(t&&t.length>12)return t;
+        if(t&&t.length>=minLen)return t;
       }
-      return document.querySelector<HTMLMetaElement>('meta[property="og:description"],meta[name="description"]')?.content?.trim()??'';
+      return '';
     };
+    const channel=pickText(['ytd-channel-name a','#owner #channel-name','.up-detail-top .up-name','.up-name','.room-owner-username','h1.tw-title','[data-a-target="user-channel-header-item"]'],1)
+      ||(document.querySelector<HTMLMetaElement>('meta[name="author"],meta[itemprop="author"]')?.content?.trim()??'');
+    const collection=pickText(['.video-pod__header .title','.base-video-sections-v1 .first-line-title','.part-title','ytd-playlist-panel-renderer .title'],2);
+    const domTags=[...document.querySelectorAll('.tag-link, .video-tag-container a, a[href*="/hashtag/"], [data-a-target="stream-game-link"], .tw-tag')]
+      .map(el=>el.textContent?.replace(/^#/,'').trim()??'')
+      .filter(s=>s.length>=2&&s.length<=40);
+    const metaKeywords=(document.querySelector<HTMLMetaElement>('meta[name="keywords"]')?.content??'').split(/[,，、]+/).map(s=>s.trim()).filter(s=>s.length>=2&&s.length<=40);
+    const tags=[...new Set([...domTags,...metaKeywords])].slice(0,12);
+    const siteDesc=pickText(['#description-inline-expander','ytd-text-inline-expander #snippet-text','.desc-info-text','.basic-desc-info','[data-a-target="stream-title"]'],12);
+    const metaDesc=document.querySelector<HTMLMetaElement>('meta[property="og:description"],meta[name="description"]')?.content?.trim()??'';
+    const description=[siteDesc,metaDesc].filter(Boolean).join('\n').slice(0,1500);
     try{
-      const res=await rpc<{state:PlayerState;draft:{name:string}}>({type:'player:context-generate',title:document.title,description:pickDesc().slice(0,1200)});
-      state=res.state;noticeTone='info';notice=`已启用场景背景「${res.draft.name}」。`;
+      const res=await rpc<{state:PlayerState;draft:{name:string};wiki?:{title:string;lang:string};wikiStatus?:string}>({
+        type:'player:context-generate',
+        title:document.title,
+        channel:channel.slice(0,100),
+        collection:collection.slice(0,120),
+        tags,
+        description
+      });
+      state=res.state;noticeTone='info';
+      notice=res.wiki?.title
+        ?`已参考维基百科《${res.wiki.title}》启用「${res.draft.name}」。`
+        :res.wikiStatus==='unreachable'
+          ?`维基百科暂不可达，已按本页信息保守启用「${res.draft.name}」。`
+          :`已按本页信息启用场景背景「${res.draft.name}」（可在设置中微调）。`;
     }catch(error){
       noticeTone='error';notice=error instanceof Error?error.message:'提炼本片背景失败。';
     }finally{

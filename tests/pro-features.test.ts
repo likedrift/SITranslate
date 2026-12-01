@@ -6,6 +6,7 @@ import { DEFAULT_SETTINGS } from '../src/core/types.ts';
 import { DEFAULT_SPEECH } from '../src/core/speech.ts';
 import { DEFAULT_CAPTION } from '../src/core/caption-layout.ts';
 import { DEFAULT_GLOSSARIES, activeGlossary, buildContextDraftPrompt, buildTranslationContext, deleteGlossary, normalizeGlossaries, parseContextDraft, upsertGlossary } from '../src/core/glossary.ts';
+import { extractWikiQueries, isRelevantWikiMatch, lookupWikiReference, preferredWikiLangs } from '../src/core/wiki.ts';
 import { systemPrompt } from '../src/core/provider.ts';
 import { cacheKey } from '../src/core/cache.ts';
 import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabItem } from '../src/core/vocab.ts';
@@ -268,7 +269,7 @@ test('scene context packs build cache-safe prompts for general/live modes, prese
     description: 'Behind the scenes with lead singer Aoi and guitarist Ren.',
     userHint: '摇滚乐队纪录片'
   }, '简体中文');
-  assert.match(draftPrompt.system, /untrusted data/);
+  assert.match(draftPrompt.system, /untrusted reference data/);
   assert.match(draftPrompt.user, /Rock Band World Tour Documentary/);
 
   const parsed = parseContextDraft('```json\n{"name":"乐队巡演纪录片","background":"日本摇滚乐队巡演纪录片。","style":"documentary","terms":["Soundcheck=试音","Encore=安可"]}\n```');
@@ -276,4 +277,68 @@ test('scene context packs build cache-safe prompts for general/live modes, prese
   assert.equal(parsed.style, 'documentary');
   assert.equal(parsed.terms, 'Soundcheck=试音\nEncore=安可');
   assert.throws(() => parseContextDraft('not json at all'), /有效的 JSON/);
+});
+
+test('Wikipedia lookup extracts clean queries, rejects mismatched/disambiguation pages, fetches verified intros, and handles offline fallback', async () => {
+  const queries = extractWikiQueries({
+    title: '【官方中字】Radiohead: Meeting People Is Easy (1998) 纪录片 - YouTube',
+    channel: 'Indie Rock Archive',
+    tags: ['Radiohead', 'Rock']
+  });
+  assert.ok(queries.some(q => q.includes('Radiohead')));
+  assert.deepEqual(preferredWikiLangs('Radiohead'), ['en', 'zh']);
+  assert.deepEqual(preferredWikiLangs('结束乐队'), ['zh', 'en']);
+  assert.deepEqual(preferredWikiLangs('結束バンド'), ['ja', 'zh', 'en']);
+
+  // Anti-mismatch gate: accepts genuine entity, rejects disambiguation & unrelated partial matches.
+  assert.equal(isRelevantWikiMatch('Radiohead', 'Radiohead', 'Radiohead are an English rock band...'), true);
+  assert.equal(isRelevantWikiMatch('炫神马楼局', '马楼村', '马楼村是位于某省的一个行政村...'), false);
+  assert.equal(isRelevantWikiMatch('Radiohead', 'Radiohead (disambiguation)', 'Radiohead may refer to:'), false);
+  assert.equal(isRelevantWikiMatch('结束乐队', '结束乐队', '结束乐队是《孤独摇滚！》中的虚构摇滚乐队'), true);
+
+  // Skips web lookup when user already pasted a long reference passage (>= 80 chars).
+  const skipped = await lookupWikiReference({ userHint: '这是一段用户直接粘贴的详细维基百科背景资料。'.repeat(6) });
+  assert.equal(skipped.status, 'skipped_long_input');
+
+  // Successful mocked Wikipedia lookup -> returns verified extract and injects into grounded prompt.
+  const mockFetch = (async (url: string | URL) => {
+    const s = String(url);
+    if (s.includes('list=search')) {
+      return new Response(JSON.stringify({
+        query: { search: [{ title: 'Radiohead', snippet: 'Radiohead are an English rock band formed in Abingdon...' }] }
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      query: {
+        pages: {
+          '1': {
+            title: 'Radiohead',
+            extract: 'Radiohead are an English rock band formed in Abingdon, Oxfordshire, in 1985. The band consists of Thom Yorke, Jonny Greenwood, Colin Greenwood, Ed O\'Brien and Philip Selway.'
+          }
+        }
+      }
+    }), { status: 200 });
+  }) as typeof fetch;
+
+  const found = await lookupWikiReference({ title: 'Radiohead Documentary - YouTube', userHint: 'Radiohead' }, { fetchImpl: mockFetch });
+  assert.equal(found.status, 'found');
+  assert.equal(found.reference?.title, 'Radiohead');
+  assert.match(found.reference?.extract ?? '', /Thom Yorke/);
+
+  const groundedPrompt = buildContextDraftPrompt({
+    title: 'Radiohead Documentary',
+    channel: 'BBC Music',
+    tags: ['Radiohead', 'Documentary'],
+    wiki: found.reference
+  }, '简体中文');
+  assert.match(groundedPrompt.system, /NEVER guess/);
+  assert.match(groundedPrompt.user, /Channel \/ Creator: BBC Music/);
+  assert.match(groundedPrompt.user, /Tags: Radiohead, Documentary/);
+  assert.match(groundedPrompt.user, /Verified Wikipedia reference \(en\.wikipedia\.org - Radiohead\)/);
+
+  // Unreachable Wikipedia gracefully degrades without throwing.
+  const failingFetch = (async () => { throw new Error('network down'); }) as typeof fetch;
+  const offline = await lookupWikiReference({ userHint: 'Radiohead' }, { fetchImpl: failingFetch });
+  assert.equal(offline.status, 'unreachable');
+  assert.equal(offline.reference, undefined);
 });

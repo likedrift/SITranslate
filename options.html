@@ -152,6 +152,13 @@
                 <span class="switch-ui" aria-hidden="true"></span>
               </span>
             </label>
+            <label class="switch-row">
+              <span class="switch-text">提炼背景时优先检索维基百科（Wiki）<small class="inline-note">（仅点提炼时查 zh/en/ja Wiki，防瞎编串台）</small></span>
+              <span class="switch">
+                <input id="context-wiki" type="checkbox" role="switch">
+                <span class="switch-ui" aria-hidden="true"></span>
+              </span>
+            </label>
             <div class="glossary-bar">
               <select id="glossary-list" aria-label="场景背景包"></select>
               <input id="glossary-name" maxlength="60" placeholder="场景名称（如：某乐队纪录片 / 课程）">
@@ -160,7 +167,7 @@
               <button type="button" id="glossary-delete" class="text-button danger" disabled>删除</button>
             </div>
             <div class="context-ai-row">
-              <input id="context-hint" maxlength="400" placeholder="输入主题线索（如：某某乐队纪录片），或留空读取当前网页/视频">
+              <input id="context-hint" maxlength="2000" placeholder="输入主题线索（如：Radiohead 纪录片），或直接粘贴百科/简介原文提纯；留空自动读当前页">
               <button type="button" id="context-generate" class="secondary">AI 提炼背景</button>
             </div>
             <div class="context-meta-grid">
