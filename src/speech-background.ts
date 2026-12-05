@@ -8,16 +8,24 @@ import {liveContext,liveGlossary,liveRequestContext,isLiveContextLeak} from './c
 import {RateLimitError} from './core/provider';
 import {rateLimitBackoffMs} from './core/rate-limit';
 const SKIP_AFTER_MS=12000,EXPIRE_AFTER_MS=15000,TRANSLATION_TIMEOUT_MS=12000;
-const LATEST_LIMIT=128,SOURCE_META_LIMIT=32,FINAL_ITEM_LIMIT=64;
+const LATEST_LIMIT=128,SOURCE_META_LIMIT=32,FINAL_ITEM_LIMIT=64,MAX_LIVE_PIPELINE=2;
 /** Health, finals and paint share one full snapshot. Lifecycle and failures flush immediately. */
 export const SPEECH_PERSIST_INTERVAL_MS=15_000;
-export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number)=>void;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;onGlossarySync?:(store:GlossaryStore)=>void;speechTermsForTab?:(url?:string)=>string|undefined}){
-  let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],busy=false,epoch=0,context='',shownOrder=-1;
+interface InflightJob{
+  item:SpeechPiece;parts:SpeechPiece[];traceId:string;traceIds:string[];version:string;
+  started:number;queueMs:number;networkAt:number;firstTextAt:number;latestPartial?:string;
+  settled?:{ok:boolean;translation?:string;doneAt:number;cached?:boolean;rateLimited?:boolean;expired?:boolean;stale?:boolean};
+}
+export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number)=>void;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;onGlossarySync?:(store:GlossaryStore)=>void;speechTermsForTab?:(url?:string)=>string|undefined;pipelineConcurrency?:number}){
+  const maxPipeline=Math.max(1,Math.min(MAX_LIVE_PIPELINE,deps.pipelineConcurrency??MAX_LIVE_PIPELINE));
+  let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],epoch=0,context='',shownOrder=-1;
+  let inflightJobs:InflightJob[]=[],pipelineLimit=maxPipeline,cleanStreak=0,rateLimitUntil=0,draining=false;
   const utterances=new Utterances(),latest=new Map<string,string>(),translatedPieces=new Map<string,string>(),finalItems=new Set<string>();
   const diagnostics=new SpeechDiagnostics(),sourceMeta=new Map<string,{firstAt:number;receivedAt:number;sourceEndAt?:number}>();
   let counters={asrEvents:0,asrIntermediate:0,asrStableIntermediate:0};
-  let inflight:{id:string;version:string;traceId:string;traceIds:string[]}|undefined,tailTimer:ReturnType<typeof setTimeout>|undefined;
+  let tailTimer:ReturnType<typeof setTimeout>|undefined,rateLimitTimer:ReturnType<typeof setTimeout>|undefined;
   function clearTailTimer(){if(tailTimer!==undefined){clearTimeout(tailTimer);tailTimer=undefined;}}
+  function clearRateLimitTimer(){if(rateLimitTimer!==undefined){clearTimeout(rateLimitTimer);rateLimitTimer=undefined;}}
   function scheduleTailFlush(now=Date.now()){
     clearTailTimer();
     if(!['connecting','active'].includes(state.state))return;
@@ -32,7 +40,6 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   function enqueue(pieces:SpeechPiece[]){for(let piece of pieces){if(translatedPieces.get(piece.id)===piece.text)continue;const meta=sourceMeta.get(piece.id.slice(0,piece.id.lastIndexOf(':'))),traceId=crypto.randomUUID();piece={...piece,traceId,sourceEndAt:meta?.sourceEndAt};diagnostics.add({id:traceId,createdAt:piece.at,sourceChars:piece.text.length,...(meta?{commitMs:Math.max(0,piece.at-meta.receivedAt)}:{}),...(meta?.sourceEndAt!==undefined?{asrMs:Math.max(0,meta.receivedAt-meta.sourceEndAt)}:{})});const prior=queue;latest.delete(piece.id);latest.set(piece.id,piece.text);queue=enqueuePiece([...queue],{...piece,context:liveContext(context,piece.context??'')});for(const old of prior)for(const id of pieceTraceIds(old)){if(queue.some(p=>pieceTraceIds(p).includes(id)))continue;const part=pieceParts(old).find(p=>p.traceId===id);diagnostics.update(id,{outcome:part?.id===piece.id?'stale':'skipped'});}while(latest.size>LATEST_LIMIT){const key=latest.keys().next().value!;latest.delete(key);translatedPieces.delete(key);}}void pump();}
   let lock=Promise.resolve<unknown>(undefined),testing=false,rateLimitStreak=0,speechGlossary='';
   async function refreshGlossary(){const saved=await chrome.storage.local.get('speechSettings');speechGlossary=liveGlossary((saved.speechSettings as {context?:unknown}|undefined)?.context);}
-  const wait=(ms:number)=>new Promise<void>(resolve=>{setTimeout(resolve,ms);});
   const loaded=deps.ready.then(async()=>{const data=await chrome.storage.session.get(['speechState','speechConfig','speechDiagnostics']);if(isSpeechStatus(data.speechState))state=data.speechState;if(data.speechConfig)config=data.speechConfig;if(data.speechDiagnostics){diagnostics.load(data.speechDiagnostics.rows);counters={...counters,...data.speechDiagnostics.counters};}
     await refreshGlossary();
     const contexts=await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.OFFSCREEN_DOCUMENT]});
@@ -53,11 +60,15 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   const caption=(data:Record<string,unknown>)=>state.tabId<0?Promise.resolve():chrome.tabs.sendMessage(state.tabId,{type:'video:live-caption',sessionId:state.sessionId,recognitionId:state.recognitionId,...data},{frameId:0}).catch(()=>{});
   const running=()=>['active','connecting'].includes(state.state);
   const samePage=(url:string)=>!!state.pageUrl&&url.split('#')[0]===state.pageUrl.split('#')[0];
+  function resetPipeline(){
+    clearTailTimer();clearRateLimitTimer();
+    inflightJobs=[];queue=[];rateLimitStreak=0;rateLimitUntil=0;pipelineLimit=maxPipeline;cleanStreak=0;draining=false;
+  }
   async function suspendRecognition(){
     if(!running()||state.resumePending)return;
-    epoch++;clearTailTimer();deps.cancel(`subtitle-live-${state.sessionId}`);
+    epoch++;deps.cancel(`subtitle-live-${state.sessionId}`);
     for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';
-    queue=[];busy=false;inflight=undefined;utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();context='';shownOrder=-1;rateLimitStreak=0;
+    resetPipeline();utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();context='';shownOrder=-1;
     state={...state,state:'connecting',recognitionId:crypto.randomUUID(),resumePending:true,lastSource:'',lastTranslation:'',sourceTime:undefined,timing:undefined,message:'正在同步播放位置，随后自动继续翻译…'};
     await command({action:'suspend',sessionId:state.sessionId,recognitionId:state.recognitionId});
     await caption({reset:true});await persist(true);
@@ -74,69 +85,157 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     if(attached===false)throw new Error('字幕恢复失败。');
   }
   async function stop(message='实时语音翻译已停止。',error=false,hint=''){
-    epoch++;rateLimitStreak=0;speechGlossary='';clearTailTimer();inflight=undefined;for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';queue=[];busy=false;utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();deps.cancel(`subtitle-live-${state.sessionId}`);
+    epoch++;speechGlossary='';for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';resetPipeline();utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();deps.cancel(`subtitle-live-${state.sessionId}`);
     try{if((await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.OFFSCREEN_DOCUMENT]})).length){await command({action:'stop'});await chrome.offscreen.closeDocument();}}catch{ /* Closing a tab may have already released capture. */ }
     await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[891]});
     await caption(hint?{stop:true,hint:hint.slice(0,200)}:{stop:true});state={...state,state:error?'error':'stopped',resumePending:false,message};await chrome.action.setBadgeText({tabId:state.tabId>=0?state.tabId:undefined,text:''}).catch(()=>{});await persist(true);return state;
   }
-  async function pump(){
-    if(busy||state.state!=='active'||testing)return;const item=queue.shift();if(!item)return;
-    const parts=pieceParts(item),traces=pieceTraceIds(item),note=(patch:Partial<SpeechTrace>)=>{for(const id of traces)diagnostics.update(id,patch);};
-    if(Date.now()-item.at>SKIP_AFTER_MS){note({outcome:'skipped'});state.message='翻译跟不上语速，已跳过过期片段。';void persist();void pump();return;}
-    if(parts.every(part=>translatedPieces.get(part.id)===part.text)){void pump();return;}
-    busy=true;const run=epoch,sessionId=state.sessionId,tabId=state.tabId,started=Date.now(),queueMs=started-item.at,requestId=crypto.randomUUID(),traceId=item.traceId!;let networkAt=started,firstTextAt=0;
-    for(const part of parts)if(part.traceId)diagnostics.update(part.traceId,{queueMs:Math.max(0,started-part.at)});
-    inflight={id:item.id,version:requestId,traceId,traceIds:traces};
-    const timeout=setTimeout(()=>{if(run===epoch){deps.cancel(`subtitle-live-${sessionId}`);note({outcome:'failed'});for(const queued of queue)for(const id of pieceTraceIds(queued))diagnostics.update(id,{outcome:'skipped'});epoch++;queue=[];busy=false;inflight=undefined;void caption({failed:true,pieceId:item.id,version:requestId});state.message='文字翻译超时，已跳过，继续识别。';void persist(true);}},TRANSLATION_TIMEOUT_MS);
-    const unchanged=()=>parts.every(part=>latest.get(part.id)===part.text);
-    const valid=()=>run===epoch&&state.state==='active'&&unchanged()&&item.order>=shownOrder;
-    const reqContext=liveRequestContext(item.context??'',item.text);
+  const jobUnchanged=(job:InflightJob)=>job.parts.every(part=>latest.get(part.id)===part.text);
+  async function drainCompleted(run:number){
+    if(draining||run!==epoch)return;
+    draining=true;
     try{
-      let result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:reqContext,segments:[{id:'live',text:item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId,{
-        start:streaming=>{networkAt=Date.now();note({schedulerMs:networkAt-started,streaming});},
-        token:()=>note({firstTokenMs:Date.now()-networkAt}),
-        text:text=>{if(!valid())return;if(isLiveContextLeak(item.text,text,reqContext,config.target))return;if(!firstTextAt){firstTextAt=Date.now();note({firstTextMs:firstTextAt-networkAt});}void caption({source:item.text,translation:text,pieceId:item.id,version:requestId,traceId,sourceEndAt:item.sourceEndAt,partial:true});}
-      });
-      if(run!==epoch||state.state!=='active')return;
-      if(isLiveContextLeak(item.text,result.segments[0].text,reqContext,config.target)){
-        // Model echoed prior block.context into segments[].text; withdraw provisional text and retry cleanly without context.
-        void caption({failed:true,pieceId:item.id,version:requestId});
-        const retryRequestId=crypto.randomUUID();
-        inflight={id:item.id,version:retryRequestId,traceId,traceIds:traces};
-        result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:retryRequestId,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:'',segments:[{id:'live',text:item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId);
-        if(run!==epoch||state.state!=='active')return;
-      }
-      // The provisional caption is already on screen. Dropping the late result without a failure leaves the reader on “生成中”.
-      if(Date.now()-item.at>EXPIRE_AFTER_MS){for(const part of parts)if(latest.has(part.id))translatedPieces.set(part.id,part.text);note({outcome:'stale'});void caption({failed:true,pieceId:item.id,version:inflight?.version??requestId});state.message='翻译跟不上语速，已跳过过期片段。';void persist();return;}
-      for(const part of parts)if(latest.has(part.id))translatedPieces.set(part.id,part.text);
-      if(!valid()){note({outcome:'stale'});void caption({failed:true,pieceId:item.id,version:inflight?.version??requestId});return;}
-      for(const part of parts)utterances.confirm(part.id,part.text);
-      shownOrder=item.order;
-      rateLimitStreak=0;
-      state.lastTranslation=result.segments[0].text;state.completed++;state.message='正在识别并翻译标签页声音。';
-      const done=Date.now();note({outcome:'completed',translationMs:done-networkAt,cache:result.cached,...(!firstTextAt?{firstTextMs:done-networkAt}:{})});diagnostics.update(traceId,{targetChars:state.lastTranslation.length});
-      state.timing={queueMs,translationMs:done-networkAt,textToCaptionMs:done-item.at};
-      const startMs=state.sourceTime?.beginMs??Math.max(0,state.seconds*1000-2000);
-      const endMs=state.sourceTime?.endMs;
-      deps.onTranscript?.({sessionId,tabId,url:state.pageUrl,id:item.id,startMs,endMs,source:item.text,translation:state.lastTranslation});
-      await caption({source:item.text,translation:state.lastTranslation,pieceId:item.id,version:inflight?.version??requestId,traceId,sourceEndAt:item.sourceEndAt});await persist();
-    }catch(error){
-      clearTimeout(timeout);
-      if(run!==epoch)return;
-      note({outcome:'failed'});
-      await caption({failed:true,pieceId:item.id,version:requestId});
-      if(error instanceof RateLimitError){
-        state.message='请求过于频繁，稍候继续识别。';
-        await persist(true);
-        await wait(rateLimitBackoffMs(rateLimitStreak));
-        if(run===epoch)rateLimitStreak++;
-      }else{
+      while(run===epoch&&inflightJobs[0]?.settled){
+        const head=inflightJobs.shift()!,s=head.settled!;
+        const note=(patch:Partial<SpeechTrace>)=>{for(const id of head.traceIds)diagnostics.update(id,patch);};
+        if(!s.ok){
+          note({outcome:'failed'});
+          await caption({failed:true,pieceId:head.item.id,version:head.version});
+          if(run!==epoch)return;
+          if(s.rateLimited){
+            pipelineLimit=1;cleanStreak=0;
+            const delay=rateLimitBackoffMs(rateLimitStreak);
+            rateLimitStreak++;
+            rateLimitUntil=Math.max(rateLimitUntil,Date.now()+delay);
+            clearRateLimitTimer();
+            const timerRun=epoch;
+            rateLimitTimer=setTimeout(()=>{rateLimitTimer=undefined;if(timerRun===epoch)void pump();},delay);
+            state.message='请求过于频繁，稍候继续识别。';
+            await persist(true);
+          }else{
+            rateLimitStreak=0;
+            state.message='文字翻译失败，语音识别仍在继续。请检查翻译模型、Key 或余额。';
+            await persist(true);
+          }
+          continue;
+        }
+        if(s.expired){
+          for(const part of head.parts)if(latest.has(part.id))translatedPieces.set(part.id,part.text);
+          note({outcome:'stale'});
+          void caption({failed:true,pieceId:head.item.id,version:head.version});
+          state.message='翻译跟不上语速，已跳过过期片段。';
+          void persist();
+          continue;
+        }
+        for(const part of head.parts)if(latest.has(part.id))translatedPieces.set(part.id,part.text);
+        if(s.stale||state.state!=='active'||!jobUnchanged(head)||head.item.order<shownOrder){
+          note({outcome:'stale'});
+          void caption({failed:true,pieceId:head.item.id,version:head.version});
+          continue;
+        }
+        for(const part of head.parts)utterances.confirm(part.id,part.text);
+        shownOrder=head.item.order;
         rateLimitStreak=0;
-        state.message='文字翻译失败，语音识别仍在继续。请检查翻译模型、Key 或余额。';
-        await persist(true);
+        cleanStreak++;
+        if(cleanStreak>=4&&pipelineLimit<maxPipeline)pipelineLimit=maxPipeline;
+        state.lastTranslation=s.translation!;state.completed++;state.message='正在识别并翻译标签页声音。';
+        note({outcome:'completed',translationMs:s.doneAt-head.networkAt,cache:s.cached,...(!head.firstTextAt?{firstTextMs:s.doneAt-head.networkAt}:{})});
+        diagnostics.update(head.traceId,{targetChars:state.lastTranslation.length});
+        state.timing={queueMs:head.queueMs,translationMs:s.doneAt-head.networkAt,textToCaptionMs:s.doneAt-head.item.at};
+        const startMs=state.sourceTime?.beginMs??Math.max(0,state.seconds*1000-2000);
+        const endMs=state.sourceTime?.endMs;
+        deps.onTranscript?.({sessionId:state.sessionId,tabId:state.tabId,url:state.pageUrl,id:head.item.id,startMs,endMs,source:head.item.text,translation:state.lastTranslation});
+        await caption({source:head.item.text,translation:state.lastTranslation,pieceId:head.item.id,version:head.version,traceId:head.traceId,sourceEndAt:head.item.sourceEndAt});
+        await persist();
+      }
+      // Seamless 0ms handoff: if the next pipelined job already has streamed text buffered, flush it to screen immediately.
+      if(run===epoch&&state.state==='active'&&inflightJobs[0]&&!inflightJobs[0].settled&&inflightJobs[0].latestPartial&&jobUnchanged(inflightJobs[0])&&inflightJobs[0].item.order>=shownOrder){
+        const nextHead=inflightJobs[0];
+        void caption({source:nextHead.item.text,translation:nextHead.latestPartial,pieceId:nextHead.item.id,version:nextHead.version,traceId:nextHead.traceId,sourceEndAt:nextHead.item.sourceEndAt,partial:true});
+      }
+    }finally{
+      draining=false;
+      if(run===epoch){
+        if(inflightJobs[0]?.settled)void drainCompleted(run);
+        else void pump();
       }
     }
-    finally{clearTimeout(timeout);if(run===epoch){inflight=undefined;busy=false;void pump();}}
+  }
+  async function runJob(job:InflightJob,run:number,sessionId:string,tabId:number){
+    const note=(patch:Partial<SpeechTrace>)=>{for(const id of job.traceIds)diagnostics.update(id,patch);};
+    const isHead=()=>inflightJobs[0]===job;
+    const valid=()=>run===epoch&&state.state==='active'&&jobUnchanged(job)&&job.item.order>=shownOrder;
+    const reqContext=liveRequestContext(job.item.context??'',job.item.text);
+    const timeout=setTimeout(()=>{
+      if(run===epoch&&!job.settled){
+        deps.cancel(`subtitle-live-${sessionId}`);
+        for(const active of inflightJobs)for(const id of active.traceIds)diagnostics.update(id,{outcome:'failed'});
+        for(const queued of queue)for(const id of pieceTraceIds(queued))diagnostics.update(id,{outcome:'skipped'});
+        epoch++;
+        const head=inflightJobs[0]??job;
+        resetPipeline();
+        void caption({failed:true,pieceId:head.item.id,version:head.version});
+        state.message='文字翻译超时，已跳过，继续识别。';
+        void persist(true);
+      }
+    },TRANSLATION_TIMEOUT_MS);
+    try{
+      let result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:job.version,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:reqContext,segments:[{id:'live',text:job.item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId,{
+        start:streaming=>{job.networkAt=Date.now();note({schedulerMs:job.networkAt-job.started,streaming});},
+        token:()=>note({firstTokenMs:Date.now()-job.networkAt}),
+        text:text=>{
+          if(!valid())return;
+          if(isLiveContextLeak(job.item.text,text,reqContext,config.target))return;
+          if(!job.firstTextAt){job.firstTextAt=Date.now();note({firstTextMs:job.firstTextAt-job.networkAt});}
+          job.latestPartial=text;
+          if(isHead())void caption({source:job.item.text,translation:text,pieceId:job.item.id,version:job.version,traceId:job.traceId,sourceEndAt:job.item.sourceEndAt,partial:true});
+        }
+      });
+      if(run!==epoch||state.state!=='active')return;
+      if(isLiveContextLeak(job.item.text,result.segments[0].text,reqContext,config.target)){
+        // Model echoed prior block.context into segments[].text; withdraw provisional text and retry cleanly without context.
+        if(isHead())void caption({failed:true,pieceId:job.item.id,version:job.version});
+        job.latestPartial=undefined;
+        const retryRequestId=crypto.randomUUID();
+        job.version=retryRequestId;
+        result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:retryRequestId,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:'',segments:[{id:'live',text:job.item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId);
+        if(run!==epoch||state.state!=='active')return;
+      }
+      const doneAt=Date.now();
+      job.settled={ok:true,translation:result.segments[0].text,doneAt,cached:result.cached,expired:doneAt-job.item.at>EXPIRE_AFTER_MS,stale:!valid()};
+    }catch(error){
+      if(run!==epoch)return;
+      job.settled={ok:false,doneAt:Date.now(),rateLimited:error instanceof RateLimitError};
+    }finally{
+      clearTimeout(timeout);
+      if(run===epoch)void drainCompleted(run);
+    }
+  }
+  async function pump(){
+    if(state.state!=='active'||testing)return;
+    const now=Date.now();
+    if(now<rateLimitUntil){
+      if(!rateLimitTimer){
+        const timerRun=epoch;
+        rateLimitTimer=setTimeout(()=>{rateLimitTimer=undefined;if(timerRun===epoch)void pump();},Math.max(0,rateLimitUntil-now));
+      }
+      return;
+    }
+    while(inflightJobs.length<pipelineLimit&&state.state==='active'&&!testing&&queue.length){
+      const next=queue[0],parts=pieceParts(next);
+      // Do not launch a revision concurrently with an already in-flight version of the same piece ID.
+      if(inflightJobs.some(j=>j.item.id===next.id||j.parts.some(p=>parts.some(q=>q.id===p.id))))break;
+      queue.shift();
+      const traces=pieceTraceIds(next);
+      if(Date.now()-next.at>SKIP_AFTER_MS){for(const id of traces)diagnostics.update(id,{outcome:'skipped'});state.message='翻译跟不上语速，已跳过过期片段。';void persist();continue;}
+      if(parts.every(part=>translatedPieces.get(part.id)===part.text))continue;
+      const run=epoch,sessionId=state.sessionId,tabId=state.tabId,started=Date.now(),queueMs=started-next.at,version=crypto.randomUUID(),traceId=next.traceId!;
+      for(const part of parts)if(part.traceId)diagnostics.update(part.traceId,{queueMs:Math.max(0,started-part.at)});
+      const job:InflightJob={item:next,parts,traceId,traceIds:traces,version,started,queueMs,networkAt:started,firstTextAt:0};
+      inflightJobs.push(job);
+      inflightJobs.sort((a,b)=>a.item.order-b.item.order);
+      void runJob(job,run,sessionId,tabId);
+    }
   }
   async function start(test=false,targetTabId?:number){
     await stop();const saved=await chrome.storage.local.get('speechSettings');const baseSettings=normalizeSpeech(saved.speechSettings??DEFAULT_SPEECH);
@@ -177,7 +276,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(m.sessionId!==state.sessionId||m.recognitionId!==state.recognitionId||!['connecting','active'].includes(state.state))return;
       if(m.type==='speech:failed')return serial(()=>m.sessionId===state.sessionId&&m.recognitionId===state.recognitionId?stop(String(m.message??'音频连接失败。').slice(0,300),true):Promise.resolve(state));
       if(m.type==='speech:ready'){if(testing)return serial(()=>m.sessionId===state.sessionId?stop('语音连接成功，可以开始直播翻译。'):Promise.resolve(state));state.state='active';state.message='已连接，等待标签页声音。';await caption({resumed:true});await persist(true);return;}
-      if(m.type==='speech:warning'){if(m.reconnecting){if(inflight){for(const id of inflight.traceIds)diagnostics.update(id,{outcome:'cancelled'});void caption({failed:true,pieceId:inflight.id,version:inflight.version});}for(const p of queue)for(const id of pieceTraceIds(p))diagnostics.update(id,{outcome:'cancelled'});inflight=undefined;epoch++;clearTailTimer();busy=false;deps.cancel(`subtitle-live-${state.sessionId}`);state.state='connecting';utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();queue=[];shownOrder=-1;}state.message=String(m.message).slice(0,300);await persist(true);return;}
+      if(m.type==='speech:warning'){if(m.reconnecting){for(const active of inflightJobs)for(const id of active.traceIds)diagnostics.update(id,{outcome:'cancelled'});if(inflightJobs[0])void caption({failed:true,pieceId:inflightJobs[0].item.id,version:inflightJobs[0].version});for(const p of queue)for(const id of pieceTraceIds(p))diagnostics.update(id,{outcome:'cancelled'});epoch++;resetPipeline();deps.cancel(`subtitle-live-${state.sessionId}`);state.state='connecting';utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();shownOrder=-1;}state.message=String(m.message).slice(0,300);await persist(true);return;}
       if(m.type==='speech:health'){state.seconds=Math.max(0,Number(m.seconds)||0);state.sentBytes=Math.max(0,Number(m.sentBytes)||0);state.hasAudio=!!m.hasAudio;if(m.asrUsage&&['inputTokens','outputTokens','totalTokens'].every(k=>Number.isSafeInteger(m.asrUsage[k])&&m.asrUsage[k]>=0&&m.asrUsage[k]<=2e12))state.asrUsage={inputTokens:m.asrUsage.inputTokens,outputTokens:m.asrUsage.outputTokens,totalTokens:m.asrUsage.totalTokens};const silentSeconds=Math.max(0,Number(m.silentSeconds)||0);const hasErrorNotice=/失败|过于频繁/.test(state.message);if(!hasErrorNotice){if(!state.hasAudio&&silentSeconds>=20&&state.completed>0)state.message='持续静音中（暂停或静音仍在计费，不用时请停止）。';else if(!state.hasAudio&&state.seconds>8)state.message='未检测到声音，请播放直播并检查播放器是否静音。';}if(m.sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;enqueue(utterances.flush());scheduleTailFlush();await persist();return;}
       if(state.resumePending)return;
       const text=typeof m.text==='string'?m.text.trim().slice(-1500):'',preview=typeof m.preview==='string'?m.preview.slice(0,500):'';
@@ -197,7 +296,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     }
     if(m.type==='speech:stop'&&!ui){if(sender.tab?.id!==state.tabId||m.sessionId!==state.sessionId)throw new Error('无权停止其他标签页音频。');const hint=liveInterruptHint(m.cause);return serial(()=>m.sessionId===state.sessionId?stop(hint,false,hint):Promise.resolve(state));}
     if(!ui)throw new Error('此操作仅允许在扩展界面中执行。');
-    if(m.type==='speech:diagnostics'){const local=await chrome.storage.local.get(['speechSettings','settings','captionLayout']);const speech=local.speechSettings??DEFAULT_SPEECH,profile=(local.settings?.profiles??[]).find((item:{id?:string;model?:unknown;stream?:unknown})=>item?.id===local.settings?.activeProfileId),target=(typeof config==='undefined'?undefined:config?.target)??local.settings?.target;return {extensionVersion:chrome.runtime.getManifest().version,...diagnostics.report(),counters:{...counters},settings:diagnosticSettings({asrModel:speech.model,language:speech.language,textModel:profile?.model,textStream:profile?.stream,readingMode:local.captionLayout?.readingMode??'balanced',target,terms:liveGlossary((speech as {context?:unknown}).context).length>0}),policy:{maxQueue:LIVE_QUEUE_LIMIT,skipAfterMs:SKIP_AFTER_MS,expireAfterMs:EXPIRE_AFTER_MS,translationTimeoutMs:TRANSLATION_TIMEOUT_MS,silenceDurationMs:vadSilenceMs((speech as {silenceDurationMs?:unknown}).silenceDurationMs)}};}
+    if(m.type==='speech:diagnostics'){const local=await chrome.storage.local.get(['speechSettings','settings','captionLayout']);const speech=local.speechSettings??DEFAULT_SPEECH,profile=(local.settings?.profiles??[]).find((item:{id?:string;model?:unknown;stream?:unknown})=>item?.id===local.settings?.activeProfileId),target=(typeof config==='undefined'?undefined:config?.target)??local.settings?.target;return {extensionVersion:chrome.runtime.getManifest().version,...diagnostics.report(),counters:{...counters},settings:diagnosticSettings({asrModel:speech.model,language:speech.language,textModel:profile?.model,textStream:profile?.stream,readingMode:local.captionLayout?.readingMode??'live',target,terms:liveGlossary((speech as {context?:unknown}).context).length>0}),policy:{maxQueue:LIVE_QUEUE_LIMIT,skipAfterMs:SKIP_AFTER_MS,expireAfterMs:EXPIRE_AFTER_MS,translationTimeoutMs:TRANSLATION_TIMEOUT_MS,silenceDurationMs:vadSilenceMs((speech as {silenceDurationMs?:unknown}).silenceDurationMs)}};}
     if(m.type==='speech:diagnostics-clear'){diagnostics.clear();counters={asrEvents:0,asrIntermediate:0,asrStableIntermediate:0};await persist(true);return true;}
     if(m.type==='speech:settings-get')return (await chrome.storage.local.get('speechSettings')).speechSettings??DEFAULT_SPEECH;
     if(m.type==='speech:settings-save'){

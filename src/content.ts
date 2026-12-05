@@ -1,5 +1,6 @@
 import {EMPTY_STATUS, LANGUAGES, type PublicConfig, type PageStatus, type TextBlock, type TranslationResult, type DisplayMode} from './core/types';
 import {estimateOutputTokens, randomId} from './core/text';
+import {SmoothTextPacer} from './core/live-pacer';
 
 // Isolated-world singleton: repeated injection must not add listeners or lose restore records.
 const scope=globalThis as typeof globalThis & {__siTranslate?:boolean};
@@ -21,6 +22,19 @@ function boot(){
   let selectionRange:Range|undefined,selectionRoots:ShadowRoot[]=[],selectionPoint:{x:number;y:number}|undefined,selectionBackward=false;
   let selectionTimer:ReturnType<typeof setTimeout>|undefined,selectionPhase:'button'|'loading'|'result'='button';
   let selectionEnabled=false,panelDragged=false,panelPinned=false,selectionTarget='',copyResetTimer:ReturnType<typeof setTimeout>|undefined;
+  const selectionPacer=new SmoothTextPacer();let selectionSmoothFrame=0;
+  const reducedMotion=()=>typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function stopSelectionSmooth(){if(selectionSmoothFrame){cancelAnimationFrame(selectionSmoothFrame);selectionSmoothFrame=0;}}
+  function ensureSelectionSmooth(){
+    if(selectionSmoothFrame||!selectionPacer.hasPending())return;
+    selectionSmoothFrame=requestAnimationFrame(()=>{
+      selectionSmoothFrame=0;
+      if(!panelRoot||selectionPhase!=='loading')return;
+      const step=selectionPacer.step(performance.now());
+      showResult(step.text,false,true);
+      if(!step.done)ensureSelectionSmooth();
+    });
+  }
   async function refreshSelection(){try{const state=await message<{enabled:boolean}>({type:'selection:state'});selectionEnabled=state.enabled;if(!selectionEnabled)closePanel();}catch{selectionEnabled=false;}}
 
   async function message<T=unknown>(value:unknown):Promise<T>{
@@ -337,6 +351,7 @@ function boot(){
     panelHost.style.top=`${Math.max(12,Math.min(innerHeight-height-12,y))}px`;
   }
   function closePanel(){
+    stopSelectionSmooth();selectionPacer.reset();
     if(copyResetTimer){clearTimeout(copyResetTimer);copyResetTimer=undefined;}
     if(selectionTask)message({type:'task:cancel',taskId:selectionTask}).catch(()=>{});
     selectionTask='';selectionRequest='';selectionPhase='button';panelDragged=false;panelPinned=false;selectionTarget='';panelHost?.remove();panelHost=undefined;panelRoot=undefined;
@@ -451,6 +466,7 @@ function boot(){
   }
   async function translateSelection(next?:PublicConfig){
     if(selectionTask)message({type:'task:cancel',taskId:selectionTask}).catch(()=>{});
+    stopSelectionSmooth();selectionPacer.reset();
     const localTask=`selection-${randomId()}`,requestId=randomId();selectionTask=localTask;selectionRequest=requestId;selectionPhase='loading';
     if(!panelRoot)createPanel();showResult('正在连接模型…',false,true);
     let heartbeat:ReturnType<typeof setInterval>|undefined;
@@ -464,8 +480,8 @@ function boot(){
       heartbeat=setInterval(()=>message({type:'task:heartbeat'}).catch(()=>{}),15000);
       const response=await message<TranslationResult>({type:'translate',input:{kind:'selection',taskId:localTask,requestId,profileId:c.profileId,target,
         blocks:[{id:'selection',context:c.includeContext?selectionContext.slice(0,2500):'',segments:[{id:'selection-text',text:selectionText}]}]}});
-      if(selectionTask!==localTask)return;selectionPhase='result';showResult(response.segments[0].text);
-    }catch(error){if(selectionTask===localTask){selectionPhase='result';showResult(error instanceof Error?error.message:'翻译失败，请重试。',true);}}
+      if(selectionTask!==localTask)return;stopSelectionSmooth();selectionPacer.reset();selectionPhase='result';showResult(response.segments[0].text);
+    }catch(error){if(selectionTask===localTask){stopSelectionSmooth();selectionPacer.reset();selectionPhase='result';showResult(error instanceof Error?error.message:'翻译失败，请重试。',true);}}
     finally{if(heartbeat)clearInterval(heartbeat);}
   }
   function selectionRect(range:Range){
@@ -525,7 +541,7 @@ function boot(){
   window.addEventListener('pagehide',()=>{stop();closePanel();});
   chrome.runtime.onMessage.addListener((value,_sender,respond)=>{
     if(value?.type==='selection:refresh'){void refreshSelection();respond(true);return;}
-    if(value?.type==='selection:progress'&&value.requestId===selectionRequest&&selectionPhase==='loading'){showResult(value.text,false,true);respond(true);return;}
+    if(value?.type==='selection:progress'&&value.requestId===selectionRequest&&selectionPhase==='loading'){const displayed=selectionPacer.setTarget(selectionRequest,value.text,performance.now(),{snap:reducedMotion()});showResult(displayed,false,true);if(selectionPacer.hasPending())ensureSelectionSmooth();respond(true);return;}
     if(value?.type==='selection:open'){
       selectionText=String(value.text??'');selectionContext='';selectionRange=undefined;selectionAnchor=new DOMRect(Math.max(12,innerWidth-390),80,1,1);closePanel();createPanel();void translateSelection(value.config);respond(true);return;
     }

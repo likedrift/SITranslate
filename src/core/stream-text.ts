@@ -15,3 +15,57 @@ export function streamSegment(raw:string,id:string,max=6000):string|undefined{
     space();if(raw[offset++]!==',')return;
   }
 }
+
+/** Strip optional leaked <think>...</think> blocks from streaming/plain model outputs. */
+function stripThinkBlocks(raw:string,allowUnclosed:boolean):string|undefined{
+  let s=raw;
+  while(true){
+    const start=s.search(/<think>/i);
+    if(start<0)break;
+    const end=s.indexOf('</think>',start+7);
+    if(end<0){
+      if(!allowUnclosed)return s.slice(0,start);
+      // Still inside an unclosed reasoning block: suppress until </think> closes.
+      const before=s.slice(0,start).trim();
+      return before?before:undefined;
+    }
+    s=s.slice(0,start)+s.slice(end+8);
+  }
+  return s;
+}
+
+/**
+ * Stream a single live subtitle segment.
+ * Supports both zero-scaffolding plain text (first token = first visible char) and JSON fallback
+ * (when a model or fixture still returns {"segments":[{"id":"live","text":"..."}]}).
+ */
+export function streamLiveText(raw:string,id:string,max=6000,allowPlain=false):string|undefined{
+  const trimmed=raw.trimStart();
+  if(!trimmed)return;
+  if(!allowPlain||trimmed.startsWith('{')||/^```(?:json)?\s*\{/i.test(trimmed)){
+    return streamSegment(raw,id,max);
+  }
+  if(/^```/.test(trimmed)){
+    const nl=trimmed.indexOf('\n');
+    if(nl<0)return;
+  }
+  const cleaned=stripThinkBlocks(trimmed,true);
+  if(cleaned===undefined)return;
+  const text=cleaned.replace(/^```(?:[a-z]+)?\s*/i,'').replace(/\s*```$/,'').replace(/^\s+/,'');
+  if(!text||text.length>max)return;
+  return text.replace(/[\uD800-\uDBFF]$/,'');
+}
+
+/** Parse final single-segment plain live translation (rejects empty/oversized/JSON scaffolding). */
+export function parseLivePlainText(raw:string,max=6000):string{
+  const stripped=stripThinkBlocks(raw,false)??'';
+  let text=stripped.trim().replace(/^```(?:[a-z]+)?\s*/i,'').replace(/\s*```$/,'').trim();
+  // Unwrap accidental single pair of surrounding quotes added by chatty models.
+  if(text.length>=2&&((text.startsWith('"')&&text.endsWith('"'))||(text.startsWith('“')&&text.endsWith('”')))){
+    const inner=text.slice(1,-1).trim();
+    if(inner&&!inner.includes('"'))text=inner;
+  }
+  if(!text)throw new Error('模型没有返回有效译文。');
+  if(text.length>max)throw new Error('译文片段校验失败，原文已保留。');
+  return text;
+}

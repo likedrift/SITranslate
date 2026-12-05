@@ -245,3 +245,34 @@ test('short filler lines omit long prior context and leaked history translations
   assert.equal(isLiveContextLeak('今日の話です。', '啊。前几天在大阪城大厅办了演唱会。'.repeat(8), history, 'zh-Hans'), true);
   assert.equal(isLiveContextLeak('今日の話です。', '啊。前几天在大阪城大厅办了演唱会。'.repeat(8), '', 'zh-Hans'), false);
 });
+
+test('streaming live subtitle without jsonMode uses zero-scaffolding plain-text protocol and streams from token #1', async () => {
+  const original = globalThis.fetch;
+  let capturedSystem = '';
+  const streamed: string[] = [];
+  globalThis.fetch = (async (_url, options) => {
+    const body = JSON.parse(String(options?.body));
+    capturedSystem = String(body.messages?.[0]?.content ?? '');
+    const enc = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of ['你', '好', '，世界。']) {
+          controller.enqueue(enc.encode(`data: ${JSON.stringify({choices:[{delta:{content:chunk},finish_reason:null}]})}\n\n`));
+        }
+        controller.enqueue(enc.encode(`data: ${JSON.stringify({choices:[{delta:{},finish_reason:'stop'}],usage:{prompt_tokens:8,completion_tokens:4}})}\n\n`));
+        controller.enqueue(enc.encode('data: [DONE]\n\n'));
+        controller.close();
+      }
+    });
+    return new Response(stream, {status: 200, headers: {'Content-Type': 'text/event-stream'}});
+  }) as typeof fetch;
+  try {
+    const profile = {...DEFAULT_SETTINGS.profiles[0], apiKey:'test-only', stream:true, jsonMode:false};
+    const res = await new CompatibleAdapter().translate(profile, liveInput('こんにちは。'), new AbortController().signal, raw => streamed.push(raw));
+    assert.match(capturedSystem, /plain-text translation/);
+    assert.equal(streamed[0], '你');
+    assert.equal(res.segments[0].text, '你好，世界。');
+  } finally {
+    globalThis.fetch = original;
+  }
+});

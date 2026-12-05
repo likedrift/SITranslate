@@ -1,5 +1,6 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
-import {streamSegment} from '../src/core/stream-text.ts';
+import {streamLiveText,parseLivePlainText,streamSegment} from '../src/core/stream-text.ts';
+import {SmoothTextPacer} from '../src/core/live-pacer.ts';
 import {LiveReader,readingMs,type LiveCaption} from '../src/core/live-reader.ts';
 import {AudioClock} from '../src/core/audio-clock.ts';
 import {SpeechDiagnostics,diagnosticSettings} from '../src/core/speech-diagnostics.ts';
@@ -61,4 +62,37 @@ test('Diagnostic reports count outcomes and comparison settings omit secrets and
   assert.equal(diagnosticSettings({asrModel:'qwen3-asr-flash-realtime',language:'ja',textModel:'https://evil.example/model',readingMode:'fast',target:'not a language'}).textModel,undefined);
   assert.equal(diagnosticSettings({terms:true}).terms,true);assert.equal(diagnosticSettings({terms:false}).terms,false);assert.equal(diagnosticSettings({terms:'山田太郎'}).terms,undefined);
   assert.ok(!JSON.stringify(settings).includes('dashscope'));assert.ok(!JSON.stringify(diagnosticSettings({terms:'山田太郎'})).includes('山田太郎'));
+});
+
+test('SmoothTextPacer smooths bursty arrivals at 60fps, accelerates on backlog, preserves common prefix, and snaps for history',()=>{
+  const pacer=new SmoothTextPacer();
+  // First burst of 12 chars reveals first char immediately (0ms TTFB tax) and smoothly paces the rest.
+  const initial=pacer.setTarget('k1','这是一段突如其来的长字幕',0);
+  assert.equal(initial,'这');
+  assert.equal(pacer.hasPending(),true);
+  const frames:string[]=[initial];
+  let t=0;
+  for(let i=0;i<20&&pacer.hasPending();i++){t+=16;const step=pacer.step(t);if(step.delta)frames.push(step.text);}
+  assert.equal(pacer.displayed,'这是一段突如其来的长字幕');
+  assert.ok(frames.length>=4,`Expected multi-frame smooth pacing, got ${frames.length} steps`);
+  // Revision sharing prefix never clears already-shown prefix.
+  const rev=pacer.setTarget('k1','这是一段突如其来的新译文',t+16);
+  assert.equal(rev.startsWith('这是一段突如其来的'),true);
+  // Urgent drain finishes a large backlog rapidly.
+  pacer.setTarget('k2','快速追赶测试文本内容一共二十四个字符左右。',1000,{urgent:true});
+  for(let i=1;i<=12;i++)pacer.step(1000+i*16);
+  assert.equal(pacer.hasPending(),false,'Urgent backlog must drain within ~200ms');
+  // Snap reveals immediately for paused/history review.
+  assert.equal(pacer.setTarget('hist','历史回看字幕',2000,{snap:true}),'历史回看字幕');
+  assert.equal(pacer.hasPending(),false);
+});
+
+test('streamLiveText streams plain text from token #1, strips leaked think blocks, and falls back to JSON cleanly',()=>{
+  assert.equal(streamLiveText('你','live',500,true),'你');
+  assert.equal(streamLiveText('你好，世界。','live',500,true),'你好，世界。');
+  assert.equal(streamLiveText('<think>reasoning','live',500,true),undefined);
+  assert.equal(streamLiveText('<think>reasoning</think>你好','live',500,true),'你好');
+  assert.equal(streamLiveText('{"segments":[{"id":"live","text":"兼容JSON','live',500,true),'兼容JSON');
+  assert.equal(parseLivePlainText('<think>secret</think>"最终译文"',500),'最终译文');
+  assert.throws(()=>parseLivePlainText('<think>only reasoning</think>',500));
 });

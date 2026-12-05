@@ -88,7 +88,7 @@ test('Long unpunctuated Japanese is bounded and confirmed tails flush after hold
   assert.deepEqual(u.flush(UTTERANCE_TAIL_HOLD_MS-1),[]);const b=u.flush(UTTERANCE_TAIL_HOLD_MS);assert.equal(a.map(p=>p.text).join('')+b.map(p=>p.text).join(''),text);assert.deepEqual(u.flush(UTTERANCE_TAIL_HOLD_MS+2200),[]);
 });
 test('Unfinished tails flush at natural boundaries without splitting words or dangling clauses',()=>{
-  const u=new Utterances(),tail='あいうえおかきくけこさしすせそた';
+  const u=new Utterances(),tail='あいうえおかきくけこさし';
   assert.equal(tail.length,UTTERANCE_TAIL_CHARS);
   assert.deepEqual(u.update('one',tail,false,0),[]);
   assert.equal(u.nextTailFlushAt(),UTTERANCE_TAIL_HOLD_MS);

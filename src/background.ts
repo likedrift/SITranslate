@@ -7,8 +7,8 @@ import {SharedWork,pruneTabState} from './core/shared';
 import {createSpeechController} from './speech-background';
 import {isSupportedPlayerPage,type PlayerState} from './core/player';
 import {DEFAULT_CAPTION,captionGeometryPatch,migrateCaption,normalizeCaption,validateCaption,type CaptionLayout} from './core/caption-layout';
-import {streamSegment} from './core/stream-text';
-import {isLiveSubtitle,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
+import {streamLiveText,streamSegment} from './core/stream-text';
+import {isLiveSubtitle,isPlainLiveRequest,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
 import {DEFAULT_SPEECH,isStreaming,normalizeSpeech,type SpeechSettings} from './core/speech';
 import {FREE_LICENSE_STATUS,effectiveLicenseStatus,hasProFeature,verifyLicenseToken,type LicenseStatus} from './core/license';
 import {DEFAULT_GLOSSARIES,MAX_GLOSSARY_PROFILES,activeGlossary,buildContextDraftPrompt,buildTranslationContext,clearGlossaryContent,deleteGlossary,hasSceneContent,normalizeGlossaries,normalizePageContextKey,normalizeStyle,parseContextDraft,resolveEffectiveContext,upsertGlossary,type ContextBriefSource,type ContextDraft,type GlossaryStore,type PageContextEntry} from './core/glossary';
@@ -17,7 +17,7 @@ import {addVocabItem,normalizeVocab,removeVocabItem,type VocabItem} from './core
 import {exportBackup,importBackup} from './core/backup';
 import {buildSummaryChunks,buildSummaryPrompt,createSession,recordTranscriptEntry,upsertTranscriptSession,type TranscriptSession,type TranscriptSourceType} from './core/transcript';
 
-const scheduler=new Scheduler(2),cache=new TranslationCache();
+const scheduler=new Scheduler(2,2),cache=new TranslationCache();
 const sharedRequests=new SharedWork<TranslationResult>();
 const jobs=new Map<string,{controller:AbortController;tabId:number;frameId:number;taskId:string}>();
 const taskBudget=new Map<string,{chars:number;limit:number}>();
@@ -362,16 +362,16 @@ async function translate(input:TranslationInput,sender:chrome.runtime.MessageSen
       const flushProgress=()=>{clearProgress();if(networkSignal.aborted||!pendingText||pendingText===lastText)return;lastProgress=Date.now();lastText=pendingText;observer?.text?.(pendingText);};
       networkSignal.addEventListener('abort',clearProgress,{once:true});
       const progress=(raw:string)=>{
-        if(observer&&!networkSignal.aborted){if(!firstToken&&raw){firstToken=true;observer.token?.();}const source=networkInput.blocks[0]?.segments[0];if(networkInput.blocks.length===1&&networkInput.blocks[0].segments.length===1&&source){const hasLongContext=Array.from(networkInput.blocks[0].context.trim()).length>=LIVE_LEAK_CONTEXT_MIN_CHARS;const limit=isLiveSubtitle(input)&&hasLongContext?liveMaxTranslationChars(source.text,input.target):Math.max(500,source.text.length*12);const text=streamSegment(raw,source.id,limit);if(text&&text!==lastText){pendingText=text;const wait=80-(Date.now()-lastProgress);if(wait<=0)flushProgress();else if(!progressTimer)progressTimer=setTimeout(flushProgress,wait);}}return;}
+        if(observer&&!networkSignal.aborted){if(!firstToken&&raw){firstToken=true;observer.token?.();}const source=networkInput.blocks[0]?.segments[0];if(networkInput.blocks.length===1&&networkInput.blocks[0].segments.length===1&&source){const hasLongContext=Array.from(networkInput.blocks[0].context.trim()).length>=LIVE_LEAK_CONTEXT_MIN_CHARS;const limit=isLiveSubtitle(input)&&hasLongContext?liveMaxTranslationChars(source.text,input.target):Math.max(500,source.text.length*12);const allowPlain=isPlainLiveRequest(profile,networkInput);const text=streamLiveText(raw,source.id,limit,allowPlain);if(text&&text!==lastText){pendingText=text;const wait=25-(Date.now()-lastProgress);if(wait<=0)flushProgress();else if(!progressTimer)progressTimer=setTimeout(flushProgress,wait);}}return;}
         // Single-segment non-live subtitle streaming (e.g., YouTube visible captions) previews text early.
-        if(input.kind==='subtitle'&&!isLiveSubtitle(input)&&profile.stream&&networkInput.blocks.length===1&&networkInput.blocks[0].segments.length===1&&Date.now()-lastProgress>=80){
+        if(input.kind==='subtitle'&&!isLiveSubtitle(input)&&profile.stream&&networkInput.blocks.length===1&&networkInput.blocks[0].segments.length===1&&Date.now()-lastProgress>=25){
           const source=networkInput.blocks[0].segments[0];
           const text=streamSegment(raw,source.id,Math.max(500,source.text.length*12));
           if(text&&text!==lastText){lastProgress=Date.now();lastText=text;chrome.tabs.sendMessage(tabId,{type:'video:subtitle-progress',requestId:input.requestId,text},{frameId}).catch(()=>{});}
           return;
         }
         // Validate single-segment selection streaming with the same bounded parser as live/video subtitles.
-        if(input.kind!=='selection'||!profile.stream||networkInput.blocks.length!==1||networkInput.blocks[0].segments.length!==1||Date.now()-lastProgress<80)return;
+        if(input.kind!=='selection'||!profile.stream||networkInput.blocks.length!==1||networkInput.blocks[0].segments.length!==1||Date.now()-lastProgress<25)return;
         const source=networkInput.blocks[0].segments[0];
         const text=streamSegment(raw,source.id,Math.max(500,source.text.length*12));
         if(text&&text!==lastText){lastProgress=Date.now();lastText=text;chrome.tabs.sendMessage(tabId,{type:'selection:progress',requestId:input.requestId,text},{frameId}).catch(()=>{});}

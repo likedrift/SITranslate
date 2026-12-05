@@ -5,8 +5,8 @@ interface Item {text:string;final:boolean;lastAt:number;emitted:Emitted[];base:n
 interface Chunk {text:string;complete:boolean;end:number}
 // Confirmed prefixes only. Draft suffixes never trigger translation.
 export const UTTERANCE_CHUNK_CHARS=36;
-export const UTTERANCE_TAIL_CHARS=16;
-export const UTTERANCE_TAIL_HOLD_MS=1400;
+export const UTTERANCE_TAIL_CHARS=12;
+export const UTTERANCE_TAIL_HOLD_MS=850;
 export const UTTERANCE_ITEM_LIMIT=32;
 
 const CLAUSE_ENDINGS=['でした','ました','けれど','だけど','です','ます','けど','から','ので','って','ない','ね','よ'];

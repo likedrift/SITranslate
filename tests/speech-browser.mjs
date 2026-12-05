@@ -112,8 +112,8 @@ try{
     await activate();await rpc('speech:start');await until(async()=> (await rpc('speech:status')).completed>0);translationDelay=1000;const before=requests.length;
     const emit=n=>mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'bounded-'+n,transcript:`検証待機${n}。`});emit(1);await until(()=>requests.length>before);
     for(let n=2;n<=6;n++){emit(n);await new Promise(r=>setTimeout(r,25));}
-    const merged=[2,3,4,5,6].map(n=>`検証待機${n}。`).join('');
-    await until(async()=> (await rpc('speech:status')).lastTranslation==='译：'+merged);assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証待機1。',merged]);translationDelay=0;await rpc('speech:stop');
+    const merged=[3,4,5,6].map(n=>`検証待機${n}。`).join('');
+    await until(async()=> (await rpc('speech:status')).lastTranslation==='译：'+merged);assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証待機1。','検証待機2。',merged]);translationDelay=0;await rpc('speech:stop');
   });
   await step('A realtime timed prefix is translated once and the final cumulative snapshot sends only new words',async()=>{
     await activate();await rpc('speech:start');await until(async()=>(await rpc('speech:status')).completed>0);

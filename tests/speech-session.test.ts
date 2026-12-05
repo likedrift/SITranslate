@@ -36,7 +36,7 @@ describe('live translation session',{concurrency:1},()=>{
     installChrome(activeSession(),speechLocal(),captions);const clock=installClock(1_700_000_000_000),hold=deferred();
     const prefix='検証の前半の紹介を詳しく始めます',suffix='検証の後半も説明します。';
     const translate=translating(seen,jobs,async index=>{if(index===2)await hold.promise;});
-    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
     try{
       await speech.route({...transcript('growing',prefix),final:false},offscreen);clock.advance(UTTERANCE_TAIL_HOLD_MS);await drain(jobs);
       assert.deepEqual(seen,[prefix]);
@@ -269,7 +269,7 @@ describe('live translation session',{concurrency:1},()=>{
     installChrome(activeSession(),speechLocal(),captions);
     const first=deferred();
     const translate=translating(seen,jobs,async index=>{if(index===1)await first.promise;});
-    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
     const line=(i:number)=>`句${i}。`;
     try{
       for(let i=0;i<8;i++)await speech.route(transcript(`s${i}`,line(i)),offscreen);
@@ -302,7 +302,7 @@ describe('live translation session',{concurrency:1},()=>{
     installChrome(activeSession(),speechLocal(),captions);
     const first=deferred();
     const translate=translating(seen,jobs,async index=>{if(index===1)await first.promise;});
-    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
     const line=(i:number)=>`${String(i).padStart(2,'0')}${'あ'.repeat(33)}。`;
     try{
       assert.equal(Array.from(line(0)).length,36);
@@ -322,7 +322,7 @@ describe('live translation session',{concurrency:1},()=>{
     installChrome(activeSession(),speechLocal(),captions);
     const first=deferred();
     const translate=translating(seen,jobs,async index=>{if(index===1)await first.promise;});
-    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
     try{
       await speech.route(transcript('hold','占位长句保持在途。'),offscreen);
       await speech.route(transcript('a','甲。'),offscreen);
@@ -341,7 +341,7 @@ describe('live translation session',{concurrency:1},()=>{
     const clock=installClock(1_700_000_000_000),first=deferred();
     const translate=translating(seen,jobs,async index=>{if(index===1)await first.promise;});
     try{
-      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
       await speech.route(transcript('hold','占位句。'),offscreen);
       await speech.route(transcript('old','旧。'),offscreen);
       clock.advance(4000,false);
@@ -361,7 +361,7 @@ describe('live translation session',{concurrency:1},()=>{
     const clock=installClock(1_700_000_000_000),first=deferred();
     const translate=translating(seen,jobs,async index=>{if(index===1)await first.promise;});
     try{
-      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
       await speech.route(transcript('hold','占位句。'),offscreen);
       await speech.route(transcript('a','甲。'),offscreen);
       await speech.route(transcript('b','乙。'),offscreen);
@@ -378,7 +378,7 @@ describe('live translation session',{concurrency:1},()=>{
     const clock=installClock(1_700_000_000_000),first=deferred(),second=deferred();
     const translate=translating(seen,jobs,async index=>{if(index===1)await first.promise;else await second.promise;});
     try{
-      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
       await speech.route(transcript('hold','占位句。'),offscreen);
       await speech.route(transcript('a','甲。'),offscreen);
       await speech.route(transcript('b','乙。'),offscreen);
@@ -407,7 +407,7 @@ describe('live translation session',{concurrency:1},()=>{
     const clock=installClock(1_700_000_000_000),first=deferred();
     const translate=translating(seen,jobs,async index=>{if(index===1)await first.promise;});
     try{
-      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){},pipelineConcurrency:1});
       await speech.route(transcript('hold','占位句。'),offscreen);
       await speech.route(transcript('a','甲。'),offscreen);
       await speech.route(transcript('b','乙。'),offscreen);
@@ -532,6 +532,49 @@ describe('live translation session',{concurrency:1},()=>{
     const finalStatus=await speech.route({type:'speech:status'},ui) as {lastTranslation:string};
     assert.equal(finalStatus.lastTranslation,'接下来的话题。');
     assert.equal(captions.some(m=>typeof m.translation==='string'&&m.translation.includes('大阪城大厅')),false);
+  });
+  test('2-way ordered pipeline prefetches next sentence concurrently, preserves strict on-screen order, and hands off buffered partials with zero gap',async()=>{
+    const captions:Record<string,unknown>[]=[],jobs:Promise<unknown>[]=[],seen:string[]=[];
+    installChrome(activeSession(),speechLocal(),captions);
+    const gate1=deferred(),gate2=deferred();
+    const translate=(input:TranslationInput,_tab:number,observer?:TranslationObserver)=>{
+      const text=input.blocks[0].segments[0].text;
+      seen.push(text);
+      const job=(async()=>{
+        observer?.start?.(true);
+        if(text==='第一句。'){
+          observer?.text?.('第一');
+          await gate1.promise;
+          return {segments:[{id:'live',text:'第一句译文。'}],cached:false,usage:{input:1,output:1,estimatedCost:0}};
+        }
+        observer?.text?.('第二提前');
+        await gate2.promise;
+        return {segments:[{id:'live',text:'第二句译文。'}],cached:false,usage:{input:1,output:1,estimatedCost:0}};
+      })();
+      jobs.push(job);return job;
+    };
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate,cancel(){}});
+    try{
+      await speech.route(transcript('p1','第一句。'),offscreen);
+      await speech.route(transcript('p2','第二句。'),offscreen);
+      for(let i=0;i<10;i++)await Promise.resolve();
+      // Both sentences must launch concurrently in the 2-way pipeline.
+      assert.deepEqual(seen,['第一句。','第二句。']);
+      // Sentence 2 partial must NOT overtake Sentence 1 on screen while Sentence 1 is head.
+      assert.equal(captions.some(m=>m.translation==='第二提前'),false);
+      assert.equal(captions.some(m=>m.translation==='第一'&&m.partial===true),true);
+      // Finish Sentence 1 -> Sentence 2's already-buffered partial flushes immediately before gate2 resolves!
+      gate1.resolve();
+      for(let i=0;i<20;i++)await Promise.resolve();
+      const finalsBeforeGate2=captions.filter(m=>typeof m.translation==='string'&&!m.partial&&!m.preview);
+      assert.deepEqual(finalsBeforeGate2.map(m=>m.translation),['第一句译文。']);
+      assert.equal(captions.some(m=>m.translation==='第二提前'&&m.partial===true),true,'Buffered partial of slot #2 must hand off immediately on head completion');
+      // Complete Sentence 2 cleanly in order.
+      gate2.resolve();
+      await drain(jobs);
+      const allFinals=captions.filter(m=>typeof m.translation==='string'&&!m.partial&&!m.preview).map(m=>m.translation);
+      assert.deepEqual(allFinals,['第一句译文。','第二句译文。']);
+    }finally{gate1.resolve();gate2.resolve();}
   });
 });
 function speechLocal(){

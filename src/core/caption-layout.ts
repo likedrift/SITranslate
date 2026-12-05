@@ -4,7 +4,7 @@ export interface CaptionBox {left:number;top:number;width:number;height:number}
 export type CaptionCorner='nw'|'ne'|'sw'|'se';
 export type CaptionStyle='glass'|'minimal'|'solid';
 export interface CaptionLayout {fontSize:number;width:number;opacity:number;mode:'video'|'screen';locked:boolean;showOriginal:boolean;readingMode?:'balanced'|'live';style?:CaptionStyle;normal?:CaptionPosition;fullscreen?:CaptionPosition;normalSize?:CaptionSize;fullscreenSize?:CaptionSize}
-export const DEFAULT_CAPTION:CaptionLayout={fontSize:22,width:68,opacity:.78,mode:'video',locked:false,showOriginal:true,style:'glass'};
+export const DEFAULT_CAPTION:CaptionLayout={fontSize:22,width:68,opacity:.78,mode:'video',locked:false,showOriginal:true,readingMode:'live',style:'glass'};
 export const CAPTION_FONT_MIN=14,CAPTION_FONT_MAX=40;
 // Old captionLayout rows may omit showOriginal or store the overlay flag as bilingual. Map once; leave unrelated invalid rows untouched.
 export function migrateCaption(raw:unknown):CaptionLayout|undefined{
