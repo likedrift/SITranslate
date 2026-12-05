@@ -96,3 +96,20 @@ test('streamLiveText streams plain text from token #1, strips leaked think block
   assert.equal(parseLivePlainText('<think>secret</think>"最终译文"',500),'最终译文');
   assert.throws(()=>parseLivePlainText('<think>only reasoning</think>',500));
 });
+
+test('Sentence mode waits for complete paired sentences, ignores partial flicker, and reports cleanly in diagnostics',()=>{
+  const r=new LiveReader();
+  r.receive(cue('s1','半',false,0),0,'sentence');
+  assert.equal(r.current,undefined,'Sentence mode must not flash unfinished partial text before first completion');
+  r.receive(cue('s1','第一句完整译文。',true,300),300,'sentence');
+  assert.equal(r.current?.text,'第一句完整译文。');
+  // Incoming partial of sentence 2 must not disturb the static complete sentence 1.
+  r.receive(cue('s2','第二',false,500),500,'sentence');
+  r.tick(2000,'sentence');
+  assert.equal(r.current?.id,'s1');
+  // Once sentence 2 finishes, it swaps cleanly as a complete sentence after min hold (1000ms already elapsed).
+  r.receive(cue('s2','第二句完整译文。',true,2100),2100,'sentence');
+  assert.equal(r.current?.text,'第二句完整译文。');
+  assert.equal(r.previous?.text,'第一句完整译文。');
+  assert.equal(diagnosticSettings({readingMode:'sentence'}).readingMode,'sentence');
+});

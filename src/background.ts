@@ -5,7 +5,7 @@ import {adapterFor,generateNotes,retryDelayMs} from './core/provider';
 import {TranslationCache,cacheKey} from './core/cache';
 import {SharedWork,pruneTabState} from './core/shared';
 import {createSpeechController} from './speech-background';
-import {isSupportedPlayerPage,type PlayerState} from './core/player';
+import {detectPlayerSite,isSupportedPlayerPage,type PlayerState} from './core/player';
 import {DEFAULT_CAPTION,captionGeometryPatch,migrateCaption,normalizeCaption,validateCaption,type CaptionLayout} from './core/caption-layout';
 import {streamLiveText,streamSegment} from './core/stream-text';
 import {isLiveSubtitle,isPlainLiveRequest,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
@@ -540,6 +540,36 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     const sourceType:TranscriptSourceType=message.sourceType==='youtube'?'youtube':'track';
     appendTranscript({tabId,sessionId:typeof message.sessionId==='string'?message.sessionId:undefined,title:sender.tab?.title??String(message.title??''),url:sender.url,sourceType,entryId:typeof message.entryId==='string'?message.entryId:undefined,startMs:Number(message.startMs)||0,endMs:Number.isFinite(message.endMs)?Number(message.endMs):undefined,source:String(message.source??''),translation:String(message.translation??'')});
     return true;
+  }
+  if(message.type==='video:youtube-tracks'&&pageSender(sender)&&sender.frameId===0){
+    if(detectPlayerSite(sender.url??'')!=='youtube')return {videoId:'',tracks:[]};
+    const res=await chrome.scripting.executeScript({
+      target:{tabId:sender.tab!.id!,frameIds:[0]},
+      world:'MAIN',
+      func:()=>{
+        const currentVid=new URL(location.href).searchParams.get('v')||'';
+        const player=document.querySelector('#movie_player') as (Element&{getPlayerResponse?:()=>any;getOption?:(m:string,k:string)=>any})|null;
+        let resp=player?.getPlayerResponse?.();
+        const initResp=(window as unknown as {ytInitialPlayerResponse?:any}).ytInitialPlayerResponse;
+        if(!resp?.captions&&initResp?.captions&&(!currentVid||initResp?.videoDetails?.videoId===currentVid))resp=initResp;
+        const rawTracks=resp?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+        const active=player?.getOption?.('captions','track');
+        const tracks=Array.isArray(rawTracks)?rawTracks.map((t:any)=>({
+          baseUrl:typeof t?.baseUrl==='string'?t.baseUrl:'',
+          languageCode:typeof t?.languageCode==='string'?t.languageCode:'',
+          kind:typeof t?.kind==='string'?t.kind:undefined,
+          vssId:typeof t?.vssId==='string'?t.vssId:undefined,
+          name:typeof t?.name?.simpleText==='string'?t.name.simpleText:Array.isArray(t?.name?.runs)?t.name.runs.map((r:any)=>r?.text??'').join(''):undefined
+        })).filter((t:any)=>t.baseUrl):[];
+        const activeTrack=active&&typeof active==='object'?{
+          languageCode:typeof active.languageCode==='string'?active.languageCode:undefined,
+          vssId:typeof active.vssId==='string'?active.vssId:undefined,
+          kind:typeof active.kind==='string'?active.kind:undefined
+        }:undefined;
+        return {videoId:String(resp?.videoDetails?.videoId||currentVid),activeTrack,tracks};
+      }
+    }).catch(()=>[]);
+    return res?.[0]?.result??{videoId:'',tracks:[]};
   }
   if(message.type==='vocab:has'&&(ui||pageSender(sender))){
     const term=String(message.term??'').trim().toLowerCase();

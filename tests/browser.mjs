@@ -728,6 +728,52 @@ try{
       await page.keyboard.press('Escape');
     }finally{await context.unroute('http://sorry.example.test/**');}
   });
+  await step('YouTube timedtext auto-captions prefetch ahead of playback for zero-delay paired bilingual display and hide native captions cleanly',async()=>{
+    const ytTimelineHtml=`<!doctype html><html><head><meta charset="utf-8"><title>YouTube Auto Timeline Fixture</title><script>
+      window.ytInitialPlayerResponse={
+        videoDetails:{videoId:'ytpref1'},
+        captions:{playerCaptionsTracklistRenderer:{captionTracks:[{
+          baseUrl:'https://www.youtube.com/api/timedtext?v=ytpref1&lang=en&kind=asr',
+          languageCode:'en',
+          kind:'asr',
+          vssId:'a.en',
+          name:{simpleText:'English (auto-generated)'}
+        }]}}
+      };
+    </script></head><body><div id="movie_player"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="ytp-caption-window-container"><span class="ytp-caption-segment">Native fallback</span></div><div class="ytp-right-controls"><button class="ytp-subtitles-button">CC</button></div></div></body></html>`;
+    const json3Body=JSON.stringify({
+      events:[
+        {tStartMs:0,dDurationMs:1500,segs:[{utf8:'Hello'}]},
+        {tStartMs:1500,dDurationMs:1500,segs:[{utf8:'world.'}]},
+        {tStartMs:5000,dDurationMs:3000,segs:[{utf8:'Second prefetched sentence.'}]}
+      ]
+    });
+    await context.route('https://www.youtube.com/watch*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:ytTimelineHtml}));
+    await context.route('https://www.youtube.com/api/timedtext*',route=>route.fulfill({contentType:'application/json; charset=utf-8',body:json3Body}));
+    try{
+      await rpc('cache:clear');
+      await page.goto('https://www.youtube.com/watch?v=ytpref1');await activate();
+      await page.locator('video').evaluate(v=>{v.pause();v.currentTime=0.5;});
+      const before=requests.length;
+      const started=await videoAct('start');
+      assert.equal(started.state,'active');
+      assert.match(started.source,/YouTube 自动字幕/);
+      // Both cue 1 ("Hello world." regrouped from two ASR fragments) AND future cue 2 at t=5s are prefetched immediately!
+      await until(async()=>(await captionText()).includes('你好，世界。'));
+      await until(()=>requests.slice(before).some(r=>r.blocks.some(b=>b.segments.some(s=>s.text==='Second prefetched sentence.'))));
+      assert.equal(await page.locator('[data-si-owned="video-hide-yt"]').count(),1,'Native YouTube caption layer should be suppressed while timeline mode is active');
+      // Seeking to t=6s displays prefetched paired bilingual cue 2 with ZERO extra model requests!
+      const afterPrefetch=requests.length;
+      await page.locator('video').evaluate(v=>{v.currentTime=6;v.dispatchEvent(new Event('seeked'));});
+      await until(async()=>{const t=await captionText();return t.includes('Second prefetched sentence.')&&t.includes('译：Second prefetched sentence.');});
+      assert.equal(requests.length,afterPrefetch,'Prefetched future cue must display with zero new model requests');
+      await videoAct('stop');
+      assert.equal(await page.locator('[data-si-owned="video-hide-yt"]').count(),0,'Stopping must restore native YouTube captions');
+    }finally{
+      await context.unroute('https://www.youtube.com/watch*');
+      await context.unroute('https://www.youtube.com/api/timedtext*');
+    }
+  });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));
   console.log(`${results.length} browser tests passed. Screenshots and performance report: artifacts/`);
 }catch(error){await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results,error:error.stack,browserErrors},null,2));await page.screenshot({path:'artifacts/failure.png'}).catch(()=>{});throw error;}

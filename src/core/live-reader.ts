@@ -12,18 +12,35 @@ export class LiveReader {
     const old=this.items.find(c=>c.id===cue.id);cue={...cue,streamed:!cue.final||old?.version===cue.version&&old.streamed===true};if(old){if(old.version===cue.version&&old.final&&!cue.final)return;const wasFinal=old.final,arrivedAt=old.version===cue.version?old.arrivedAt:cue.arrivedAt;Object.assign(old,cue,{arrivedAt});if(cue.id===this.currentId&&cue.final&&!wasFinal)this.finalAt=now;}
     else this.items.push(cue);
     if(cue.final)this.confirmed.set(cue.id,{...cue});
-    if(!this.currentId)this.show(cue,now);
+    if(!this.currentId){
+      if(mode==='sentence'){const firstFinal=this.items.find(c=>c.final);if(firstFinal)this.show(firstFinal,now);}
+      else this.show(cue,now);
+    }
     while(this.pending>3){const i=this.items.findIndex(c=>c.id===this.currentId)+1;this.dropped.push(...this.items.splice(i,1));}
     while(this.items.length>8){const i=this.items.findIndex(c=>c.id!==this.currentId);this.items.splice(i,1);}
     for(const id of this.confirmed.keys())if(!this.items.some(c=>c.id===id))this.confirmed.delete(id);
     this.tick(now,mode);
   }
   tick(now:number,mode='balanced'){
-    const current=this.current;if(!current||this.paused||!current.final||!this.pending)return;
+    if(this.paused)return;
+    const current=this.current;
+    if(!current){
+      if(mode==='sentence'){const firstFinal=this.items.find(c=>c.final);if(firstFinal)this.show(firstFinal,now);}
+      return;
+    }
+    if(!current.final||!this.pending)return;
     const i=this.items.findIndex(c=>c.id===current.id);
     while(this.pending>1&&now-this.items[i+1].arrivedAt>4500)this.dropped.push(...this.items.splice(i+1,1));
     const next=this.items[i+1];if(!next)return;
     if(mode==='live'){this.show(next,now);return;}
+    if(mode==='sentence'){
+      // Hold steady on the complete current sentence until the next complete sentence is ready.
+      if(!next.final)return;
+      const minHold=this.pending>=2?600:1000;
+      const deadline=Math.min(this.shownAt+minHold,next.arrivedAt+1200);
+      if(now<deadline)return;
+      this.show(next,now);return;
+    }
     // Preserve comfortable reading time in balanced mode instead of cutting off after 200 ms on streamed arrival.
     // Accelerate moderately only when multiple sentences queue up behind the current caption.
     const readUntil=Math.max(this.shownAt+readingMs(current.text),this.finalAt+1200);

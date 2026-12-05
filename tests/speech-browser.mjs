@@ -249,9 +249,14 @@ try{
   });
   await step('Streaming partial snapshots never send draft words and stable prefixes are not retransmitted on sentence completion',async()=>{
     const before=requests.length;mock.emitStreaming({sentence_id:2,begin_time:1900,end_time:null,sentence_end:false,text:'検証の未確認の途中結果です。',words:[{text:'検証の未確認の途中結果です。',fixed:false}]});
-    // Decoupled live original track must show live ASR speech immediately while keeping prior translation below, with zero translation requests.
+    // Default sentence mode keeps the previous paired bilingual sentence steady without flashing unconfirmed drafts.
+    await new Promise(r=>setTimeout(r,300));
+    assert.ok(!(await captionTexts()).join('\n').includes('検証の未確認の途中結果です。'));
+    assert.ok((await captionTexts()).join('\n').includes('大家好。'));
+    // Switching to live mode exposes the decoupled real-time ASR original track immediately with zero translation requests.
+    await rpc('caption:save',{patch:{readingMode:'live'}});
     await until(async()=>{const joined=(await captionTexts()).join('\n');return joined.includes('検証の未確認の途中結果です。')&&joined.includes('大家好。');});
-    await new Promise(r=>setTimeout(r,2300));assert.equal(requests.length,before);
+    await new Promise(r=>setTimeout(r,2000));assert.equal(requests.length,before);
     mock.emitStreaming({sentence_id:2,begin_time:1900,end_time:null,sentence_end:false,text:'検証の前半です。未確認の後半',words:[{text:'検証の前半です。',fixed:true},{text:'未確認の後半',fixed:false}]});await until(async()=>(await rpc('speech:status')).lastTranslation==='译：検証の前半です。');
     await until(async()=>(await captionTexts()).join('').includes('未確認の後半'));
     mock.emitStreaming({sentence_id:2,begin_time:1900,end_time:4300,sentence_end:true,text:'検証の前半です。検証の後半です。'},{input_tokens:500,output_tokens:20});await until(async()=>(await rpc('speech:status')).lastTranslation==='译：検証の後半です。');assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証の前半です。','検証の後半です。']);await until(async()=>(await rpc('speech:status')).asrUsage.inputTokens===500);
@@ -277,6 +282,7 @@ try{
     await activate();await rpc('speech:start');await until(async()=>(await rpc('speech:status')).lastTranslation==='大家好。');assert.ok(mock.stats.legacyFrames>frames);assert.equal(mock.stats.binaryFrames,binary);await rpc('speech:stop');assert.equal(mock.stats.prematureFrames,0);assert.equal(mock.stats.protocolErrors,0);
   });
   await step('Real translation SSE paints an increasing caption before the final response and records first-text / first-paint timings',async()=>{
+    await rpc('caption:save',{patch:{readingMode:'live'}});
     const settings=await rpc('settings:get');settings.profiles[0].stream=true;await rpc('settings:save',{settings});await until(async()=>await popup.locator('#speech-stream-warning').isHidden());const speech=await rpc('speech:settings-get');await rpc('speech:settings-save',{settings:{...speech,model:'qwen-audio-3.1-asr-flash-streaming'}});await rpc('speech:diagnostics-clear');await activate();await page.bringToFront();await rpc('speech:start');
     await until(async()=>(await captionTexts()).includes('大家'));assert.equal((await rpc('speech:status')).completed,0);assert.ok(!(await captionTexts()).join('\n').includes('must-not-show-reasoning'));assert.ok(!streamTimings.at(-1).doneAt);
     await until(async()=>(await captionTexts()).includes('大家好。'));assert.equal((await rpc('speech:status')).completed,0);assert.ok(!streamTimings.at(-1).doneAt,'The final few characters must flush during a pause before the response ends');

@@ -13,6 +13,7 @@ import { cacheKey } from '../src/core/cache.ts';
 import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabItem } from '../src/core/vocab.ts';
 import { buildSummaryChunks, buildSummaryPrompt, createSession, enforceTranscriptBudget, exportMarkdown, exportSRT, exportText, exportVTT, formatClock, formatSrtTime, recordTranscriptEntry, upsertTranscriptSession } from '../src/core/transcript.ts';
 import { computeAdaptiveControlLayout, detectPlayerSite, isSupportedPlayerPage, isYouTubePage } from '../src/core/player.ts';
+import { isValidYouTubeTimedTextUrl, parseYouTubeTimedText, selectYouTubeTrack, withJson3Format } from '../src/core/youtube-subtitles.ts';
 import { randomId } from '../src/core/text.ts';
 
 test('Ed25519 offline license signs, verifies lifetime/annual/expired tokens, and rejects tampering', async () => {
@@ -449,4 +450,43 @@ test('computeAdaptiveControlLayout matches neighboring icon button metrics and s
   const fallback = computeAdaptiveControlLayout([]);
   assert.equal(fallback.refIndex, -1);
   assert.equal(fallback.insertBeforeIndex, 0);
+});
+
+test('YouTube timedtext parser validates URLs, picks best track, and regroups choppy auto-generated captions into full sentences', () => {
+  assert.equal(isValidYouTubeTimedTextUrl('https://www.youtube.com/api/timedtext?v=abc&lang=en'), true);
+  assert.equal(isValidYouTubeTimedTextUrl('http://www.youtube.com/api/timedtext?v=abc&lang=en'), false);
+  assert.equal(isValidYouTubeTimedTextUrl('https://evil.example/api/timedtext?v=abc'), false);
+  assert.match(withJson3Format('https://www.youtube.com/api/timedtext?v=abc&lang=en'), /fmt=json3/);
+
+  const tracks = [
+    { baseUrl: 'https://www.youtube.com/api/timedtext?v=abc&lang=zh-Hans', languageCode: 'zh-Hans', vssId: '.zh-Hans', name: '中文' },
+    { baseUrl: 'https://www.youtube.com/api/timedtext?v=abc&lang=en&kind=asr', languageCode: 'en', kind: 'asr', vssId: 'a.en', name: 'English (auto)' },
+    { baseUrl: 'https://www.youtube.com/api/timedtext?v=abc&lang=ja', languageCode: 'ja', vssId: '.ja', name: '日本語' }
+  ];
+  // Prefers human non-target track when nothing explicitly active; honors explicit active ASR track when chosen.
+  assert.equal(selectYouTubeTrack(tracks, undefined, 'zh-Hans')?.languageCode, 'ja');
+  assert.equal(selectYouTubeTrack(tracks, { vssId: 'a.en' }, 'zh-Hans')?.vssId, 'a.en');
+
+  // Auto-generated json3 fragments regroup into complete grammatical sentences with rolling context.
+  const json3 = JSON.stringify({
+    events: [
+      { tStartMs: 1000, dDurationMs: 1200, segs: [{ utf8: 'So today we are' }] },
+      { tStartMs: 2200, dDurationMs: 1300, segs: [{ utf8: 'building a fast translator.' }] },
+      { tStartMs: 4200, dDurationMs: 1800, segs: [{ utf8: 'Let us test it now!' }] }
+    ]
+  });
+  const autoCues = parseYouTubeTimedText(json3, { isAuto: true, trackId: 'a.en' });
+  assert.equal(autoCues.length, 2);
+  assert.equal(autoCues[0].text, 'So today we are building a fast translator.');
+  assert.equal(autoCues[0].start, 1);
+  assert.equal(autoCues[0].end, 3.5);
+  assert.equal(autoCues[1].text, 'Let us test it now!');
+  assert.equal(autoCues[1].context, 'So today we are building a fast translator.');
+
+  // Legacy XML timedtext also parses and decodes entities cleanly.
+  const xml = '<transcript><text start="0.5" dur="2.0">Rock &amp; Roll</text><text start="3.0" dur="1.5">Let&#39;s go!</text></transcript>';
+  const xmlCues = parseYouTubeTimedText(xml, { isAuto: false, trackId: 'en' });
+  assert.equal(xmlCues.length, 2);
+  assert.equal(xmlCues[0].text, 'Rock & Roll');
+  assert.equal(xmlCues[1].text, "Let's go!");
 });
