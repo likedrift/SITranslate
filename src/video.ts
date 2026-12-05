@@ -22,16 +22,18 @@ function boot(){
   const ytTracker=new YouTubeCaptionTracker();
   let liveSession='',liveShownAt=0,endedSession='',restartHint='',ending=false,restartTimer:ReturnType<typeof setTimeout>|undefined;
   let recognitionId:string|undefined,resyncing=false,seekPaused=false,seekTimer:ReturnType<typeof setTimeout>|undefined;
-  const reader=new LiveReader(),pacer=new SmoothTextPacer(),settledPaced=new Set<string>();let smoothFrame=0,livePreview='',previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
+  const reader=new LiveReader(),pacer=new SmoothTextPacer(),sourcePacer=new SmoothTextPacer(),settledPaced=new Set<string>();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
   const reducedMotion=()=>typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
   function markSettled(key:string){settledPaced.add(key);if(settledPaced.size>32)settledPaced.delete(settledPaced.values().next().value!);}
   function stopSmoothLoop(){if(smoothFrame){cancelAnimationFrame(smoothFrame);smoothFrame=0;}}
   function ensureSmoothLoop(){
-    if(smoothFrame||!pacer.hasPending())return;
+    if(smoothFrame||(!pacer.hasPending()&&!sourcePacer.hasPending()))return;
     smoothFrame=requestAnimationFrame(()=>{
       smoothFrame=0;
       if(!host||!translated)return;
-      pacer.step(performance.now());
+      const now=performance.now();
+      if(pacer.hasPending())pacer.step(now);
+      if(sourcePacer.hasPending())sourcePacer.step(now);
       render();
     });
   }
@@ -65,7 +67,7 @@ function boot(){
   function stop(message='字幕翻译已停止。'){
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
-    reader.reset();pacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';previousLine=undefined;liveTools=undefined;paintScheduled=false;
+    reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';previousLine=undefined;liveTools=undefined;paintScheduled=false;
     cancel();if(timer)clearInterval(timer);if(loadingTimer)clearTimeout(loadingTimer);timer=undefined;loadingTimer=undefined;
     for(const dispose of disposers.splice(0))dispose();
     if(track&&originalMode&&track.mode==='hidden')track.mode=originalMode;
@@ -133,7 +135,7 @@ function boot(){
     host=document.createElement('div');host.dataset.siOwned='video';host.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;';
     const shadow=host.attachShadow({mode:'closed'}),style=document.createElement('style');
     for(const type of ['click','keydown','pointerdown'])shadow.addEventListener(type,e=>e.stopPropagation());
-    style.textContent=':host{all:initial;pointer-events:none;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}:host([hidden]){display:none!important}[hidden]{display:none!important}.caption{position:relative;display:flex;align-items:center;justify-content:center;box-sizing:border-box;font:600 22px/1.48 "Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;text-align:center;color:#f5f5f7;overflow-wrap:anywhere;white-space:pre-line;text-shadow:0 1px 2px rgba(0,0,0,.9),0 2px 8px rgba(0,0,0,.6);padding:10px 16px;border-radius:12px;border:1px solid transparent;transition:border-color .18s ease,background-color .18s ease,box-shadow .18s ease}.caption[data-style=minimal]{text-shadow:0 0 4px rgba(0,0,0,.98),0 1px 3px rgba(0,0,0,.96),0 2px 10px rgba(0,0,0,.82)}.caption[data-style=minimal]:hover,.caption[data-style=minimal].moving,.caption[data-style=minimal]:has(:focus-visible){background:rgba(16,17,20,.52)!important;backdrop-filter:blur(8px)!important;-webkit-backdrop-filter:blur(8px)!important}.caption:hover,.caption.moving,.caption:has(:focus-visible){border-color:rgba(255,255,255,.22)!important}.caption:focus-visible{outline:2px solid #6b94f2;outline-offset:2px}.content{width:100%;min-width:0}.prev-line{font-size:.75em;font-weight:400;opacity:.64;margin-bottom:4px;line-height:1.4}.source{font-size:.78em;font-weight:400;opacity:.88;line-height:1.42}.target{margin-top:4px;line-height:1.46}.target:empty{display:none}.target[data-streaming=true]::after{content:"";display:inline-block;width:5px;height:5px;margin-left:5px;border-radius:50%;background:#6b94f2;vertical-align:middle;opacity:.85;animation:si-live-dot 1s ease-in-out infinite}@keyframes si-live-dot{0%,100%{opacity:.25;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}button{pointer-events:auto;font:500 12px/1 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#d4d7de;background:transparent;border:1px solid transparent;border-radius:6px;height:26px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color .15s ease,border-color .15s ease,opacity .18s ease,color .15s ease}button:hover{background:rgba(255,255,255,.10);color:#ffffff}button:focus-visible{outline:2px solid #6b94f2;outline-offset:1px}button[aria-pressed=true]{background:rgba(91,135,232,.22);color:#b9cffa}.menu-toggle{position:absolute;right:0;bottom:calc(100% + 4px);z-index:2;opacity:0;height:22px;padding:0 8px;background:rgba(20,21,24,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:7px;color:#d4d7de}.menu-toggle:hover{background:rgba(32,34,40,.94);border-color:rgba(255,255,255,.18);color:#fff}.caption:hover .menu-toggle,.caption:has(:focus-visible) .menu-toggle,.menu-toggle:hover,.menu-toggle:focus-visible,.menu-toggle[aria-expanded=true]{opacity:1}.menu{position:absolute;left:0;right:0;bottom:calc(100% + 30px);z-index:2;display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:10px;background:rgba(20,21,24,.92);backdrop-filter:blur(18px) saturate(1.1);-webkit-backdrop-filter:blur(18px) saturate(1.1);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.06);pointer-events:auto;text-shadow:none}.caption.menu-below .menu-toggle{bottom:auto;top:calc(100% + 4px)}.caption.menu-below .menu{bottom:auto;top:calc(100% + 30px)}.pages{font:12px/1.3 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin-top:0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 6px;color:#9a9fa8}.pages + .pages{padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}.note{font-weight:400;color:#8b909a;font-size:11px;padding:0 4px}.caption:not(.locked){pointer-events:auto;cursor:grab;touch-action:none;user-select:none}.caption.moving{cursor:grabbing}.resize{position:absolute;width:18px;height:18px;padding:0;border:0;background:transparent;touch-action:none;opacity:0;transition:opacity .18s ease,background-color .15s ease}.resize:after{content:"";position:absolute;inset:4px;border:solid rgba(237,237,239,.82);border-width:0 2px 2px 0;border-radius:1px}.caption:hover .resize,.caption:has(:focus-visible) .resize,.caption.moving .resize{opacity:.78}.resize:hover,.resize:focus-visible{opacity:1!important;background:rgba(255,255,255,.12)}.nw{top:0;left:0;cursor:nwse-resize}.ne{top:0;right:0;cursor:nesw-resize}.sw{bottom:0;left:0;cursor:nesw-resize}.se{bottom:0;right:0;cursor:nwse-resize}.nw:after{transform:rotate(180deg)}.ne:after{transform:rotate(270deg)}.sw:after{transform:rotate(90deg)}.locked .resize{display:none}@media(prefers-reduced-motion:reduce){*{transition:none!important}}';
+    style.textContent=':host{all:initial;pointer-events:none;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}:host([hidden]){display:none!important}[hidden]{display:none!important}.caption{position:relative;display:flex;align-items:center;justify-content:center;box-sizing:border-box;font:600 22px/1.48 "Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;text-align:center;color:#f5f5f7;overflow-wrap:anywhere;white-space:pre-line;text-shadow:0 1px 2px rgba(0,0,0,.9),0 2px 8px rgba(0,0,0,.6);padding:10px 16px;border-radius:12px;border:1px solid transparent;transition:border-color .18s ease,background-color .18s ease,box-shadow .18s ease}.caption[data-style=minimal]{text-shadow:0 0 4px rgba(0,0,0,.98),0 1px 3px rgba(0,0,0,.96),0 2px 10px rgba(0,0,0,.82)}.caption[data-style=minimal]:hover,.caption[data-style=minimal].moving,.caption[data-style=minimal]:has(:focus-visible){background:rgba(16,17,20,.52)!important;backdrop-filter:blur(8px)!important;-webkit-backdrop-filter:blur(8px)!important}.caption:hover,.caption.moving,.caption:has(:focus-visible){border-color:rgba(255,255,255,.22)!important}.caption:focus-visible{outline:2px solid #6b94f2;outline-offset:2px}.content{width:100%;min-width:0}.prev-line{font-size:.75em;font-weight:400;opacity:.64;margin-bottom:4px;line-height:1.4}.source{font-size:.78em;font-weight:400;opacity:.90;line-height:1.42}.source .draft{opacity:.62}.source:empty{display:none}.target{margin-top:4px;line-height:1.46}.target:empty{display:none}.target[data-streaming=true]::after{content:"";display:inline-block;width:5px;height:5px;margin-left:5px;border-radius:50%;background:#6b94f2;vertical-align:middle;opacity:.85;animation:si-live-dot 1s ease-in-out infinite}@keyframes si-live-dot{0%,100%{opacity:.25;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}button{pointer-events:auto;font:500 12px/1 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#d4d7de;background:transparent;border:1px solid transparent;border-radius:6px;height:26px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color .15s ease,border-color .15s ease,opacity .18s ease,color .15s ease}button:hover{background:rgba(255,255,255,.10);color:#ffffff}button:focus-visible{outline:2px solid #6b94f2;outline-offset:1px}button[aria-pressed=true]{background:rgba(91,135,232,.22);color:#b9cffa}.menu-toggle{position:absolute;right:0;bottom:calc(100% + 4px);z-index:2;opacity:0;height:22px;padding:0 8px;background:rgba(20,21,24,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:7px;color:#d4d7de}.menu-toggle:hover{background:rgba(32,34,40,.94);border-color:rgba(255,255,255,.18);color:#fff}.caption:hover .menu-toggle,.caption:has(:focus-visible) .menu-toggle,.menu-toggle:hover,.menu-toggle:focus-visible,.menu-toggle[aria-expanded=true]{opacity:1}.menu{position:absolute;left:0;right:0;bottom:calc(100% + 30px);z-index:2;display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:10px;background:rgba(20,21,24,.92);backdrop-filter:blur(18px) saturate(1.1);-webkit-backdrop-filter:blur(18px) saturate(1.1);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.06);pointer-events:auto;text-shadow:none}.caption.menu-below .menu-toggle{bottom:auto;top:calc(100% + 4px)}.caption.menu-below .menu{bottom:auto;top:calc(100% + 30px)}.pages{font:12px/1.3 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin-top:0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 6px;color:#9a9fa8}.pages + .pages{padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}.note{font-weight:400;color:#8b909a;font-size:11px;padding:0 4px}.caption:not(.locked){pointer-events:auto;cursor:grab;touch-action:none;user-select:none}.caption.moving{cursor:grabbing}.resize{position:absolute;width:18px;height:18px;padding:0;border:0;background:transparent;touch-action:none;opacity:0;transition:opacity .18s ease,background-color .15s ease}.resize:after{content:"";position:absolute;inset:4px;border:solid rgba(237,237,239,.82);border-width:0 2px 2px 0;border-radius:1px}.caption:hover .resize,.caption:has(:focus-visible) .resize,.caption.moving .resize{opacity:.78}.resize:hover,.resize:focus-visible{opacity:1!important;background:rgba(255,255,255,.12)}.nw{top:0;left:0;cursor:nwse-resize}.ne{top:0;right:0;cursor:nesw-resize}.sw{bottom:0;left:0;cursor:nesw-resize}.se{bottom:0;right:0;cursor:nwse-resize}.nw:after{transform:rotate(180deg)}.ne:after{transform:rotate(270deg)}.sw:after{transform:rotate(90deg)}.locked .resize{display:none}@media(prefers-reduced-motion:reduce){*{transition:none!important}}';
     card=document.createElement('div');card.className='caption';original=document.createElement('div');original.className='source';translated=document.createElement('div');translated.className='target';
     previousLine=document.createElement('div');previousLine.className='prev-line';previousLine.hidden=true;
     liveTools=document.createElement('div');liveTools.className='pages';liveTools.hidden=true;
@@ -245,7 +247,16 @@ function boot(){
     if(!liveSession||ending)return;ending=true;endedSession=liveSession;const sessionId=liveSession;
     armRestartHint(liveInterruptHint(cause));void rpc({type:'speech:stop',sessionId,cause}).catch(()=>{});
   }
-  function resetLiveText(){reader.reset();pacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';entries.clear();current=[];pageKey='';liveShownAt=0;render();}
+  function resetLiveText(){reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';entries.clear();current=[];pageKey='';liveShownAt=0;render();}
+  function paintOriginalSource(text:string,draftChars=0){
+    if(!original)return;
+    if(draftChars<=0||!text){original.textContent=text;return;}
+    const chars=Array.from(text),cut=Math.max(0,chars.length-draftChars);
+    const stablePart=chars.slice(0,cut).join(''),draftPart=chars.slice(cut).join('');
+    original.replaceChildren();
+    if(stablePart)original.append(document.createTextNode(stablePart));
+    if(draftPart){const span=document.createElement('span');span.className='draft';span.textContent=draftPart;original.append(span);}
+  }
   function render(){
     status.bilingual=layout.showOriginal;
     if(restartHint&&host&&translated){paintRestartHint();return;}
@@ -257,8 +268,10 @@ function boot(){
     if(liveSession)reader.tick(Date.now(),readingMode);
     const active=reader.current,rect=video?.getBoundingClientRect()??new DOMRect(0,0,innerWidth,innerHeight);
     const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined;
-    const source=liveSession?(active?.source??livePreview):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
+    const useLiveSource=Boolean(liveSession&&!reader.paused&&layout.showOriginal&&livePreview);
+    const source=liveSession?(useLiveSource?livePreview:(active?.source??(layout.showOriginal?livePreview:''))):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
     let texts='';
+    let liveSourceText='';
     const nowPerf=performance.now();
     if(liveSession){
       if(active){
@@ -267,9 +280,15 @@ function boot(){
         texts=pacer.setTarget(pacerKey,active.text,nowPerf,{snap,urgent:reader.pending>0});
         if(pacer.hasPending())texts=pacer.step(nowPerf).text;
         if(active.final&&!pacer.hasPending())markSettled(pacerKey);
-        if(pacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
-      }else{pacer.reset();stopSmoothLoop();}
+      }else{pacer.reset();}
+      if(useLiveSource){
+        const srcKey=`src:${livePreviewItem||'live'}`;
+        liveSourceText=sourcePacer.setTarget(srcKey,livePreview,nowPerf,{snap:reducedMotion(),urgent:true});
+        if(sourcePacer.hasPending())liveSourceText=sourcePacer.step(nowPerf).text;
+      }else{sourcePacer.reset();}
+      if(pacer.hasPending()||sourcePacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
     }else if(ytDisplay){
+      sourcePacer.reset();
       const rawYt=ytDisplay.translation||ytStreamText;
       if(rawYt){
         const ytKey=`yt:${ytDisplay.source}`;
@@ -280,7 +299,7 @@ function boot(){
         if(pacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
       }else{pacer.reset();stopSmoothLoop();}
     }else{
-      pacer.reset();stopSmoothLoop();
+      pacer.reset();sourcePacer.reset();stopSmoothLoop();
       texts=current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
     }
     const isStreamingActive=Boolean((liveSession&&active&&(!active.final||pacer.hasPending()))||(!liveSession&&youtube&&((!ytDisplay?.translation&&ytStreamText)||pacer.hasPending())));
@@ -289,21 +308,31 @@ function boot(){
     const bounds=captionBounds(rect,innerWidth,innerHeight,layout,0,!!full);host.style.width=`${bounds.width}px`;card.style.minHeight=bounds.height?`${Math.min(bounds.height,bounds.areaHeight)}px`:'';card.style.fontSize=`${layout.fontSize}px`;applyCardAppearance();card.classList.toggle('locked',layout.locked);card.classList.toggle('moving',!!drag?.moved);card.tabIndex=layout.locked?-1:0;
     if(quickOriginalBtn)quickOriginalBtn.setAttribute('aria-pressed',String(layout.showOriginal));
     if(quickLockBtn){quickLockBtn.setAttribute('aria-pressed',String(layout.locked));quickLockBtn.textContent=layout.locked?'已锁定':'锁定';}
-    const limit=Math.max(12,Math.floor((bounds.width-28)/layout.fontSize)*3),targets=captionPages(texts,limit),sources=captionPages(layout.showOriginal||!texts?source:'',Math.floor(limit/ .78));
-    pageCount=Math.max(targets.length,sources.length);const key=(liveSession?active?.id??'preview':source+'\0'+texts)+'\0'+limit;
+    const limit=Math.max(12,Math.floor((bounds.width-28)/layout.fontSize)*3),sourceLimit=Math.floor(limit/.78);
+    const targets=captionPages(texts,limit);
+    const sources=useLiveSource?['']:captionPages(layout.showOriginal||(!liveSession&&!texts)?source:'',sourceLimit);
+    pageCount=useLiveSource?Math.max(1,targets.length):Math.max(targets.length,sources.length);
+    const key=(liveSession?active?.id??'preview':source+'\0'+texts)+'\0'+limit;
     if(key!==pageKey){pageKey=key;pageIndex=0;pageAt=Date.now();}
     if(liveSession&&active&&!active.final&&!reader.paused&&!drag){pageIndex=pageCount-1;pageAt=Date.now();}
     else if(!drag&&(!liveSession||!reader.paused)&&pageCount>1&&Date.now()-pageAt>Math.max(2500,Math.min(6000,limit*90))){pageIndex=(pageIndex+1)%pageCount;pageAt=Date.now();}
-    pageIndex=Math.min(pageIndex,pageCount-1);original.textContent=sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))];translated.textContent=targets[Math.min(targets.length-1,Math.floor(pageIndex*targets.length/pageCount))];
+    pageIndex=Math.min(pageIndex,pageCount-1);
+    if(useLiveSource){
+      const shownWindow=captionPages(liveSourceText,sourceLimit).at(-1)??'';
+      const fixedLen=Array.from(livePreviewFixed).length,shownLen=Array.from(liveSourceText).length;
+      const draftTail=livePreviewDraft&&shownLen>fixedLen?Math.min(Array.from(shownWindow).length,shownLen-fixedLen):0;
+      paintOriginalSource(shownWindow,draftTail);
+    }else{
+      paintOriginalSource(sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))]??'');
+    }
+    translated.textContent=targets[Math.min(targets.length-1,Math.floor(pageIndex*targets.length/pageCount))];
     const chrome=captionChrome(menuOpen,!!liveSession,pageCount);menuOpen=chrome.menu;menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',chrome.menu?'true':'false');menu.hidden=!chrome.menu;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;pager.children[1].textContent=`${pageIndex+1} / ${pageCount}`;
     if(liveSession){
-      // Only show incoming ASR draft when waiting for the first translation; keep source aligned with the visible translation.
-      if(!reader.paused&&layout.showOriginal&&livePreview&&(!active||(!active.text&&!active.final)))original.textContent='识别中：'+captionPages(livePreview,Math.floor(limit/.78)).at(-1);
       const previous=reader.previous;previousLine!.hidden=!previous;previousLine!.textContent=previous?'上一条：'+captionPages(previous.text,limit).at(-1):'';
       holdButton!.textContent=reader.paused?'继续字幕':'暂停字幕滚动';liveHint!.textContent=[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · ');
     }
     const unsupported=full?.tagName==='VIDEO'||document.pictureInPictureElement===video;
-    host.hidden=!source||(layout.mode==='video'&&(rect.bottom<0||rect.top>innerHeight||rect.width<40))||unsupported;
+    host.hidden=(!source&&!texts)||(layout.mode==='video'&&(rect.bottom<0||rect.top>innerHeight||rect.width<40))||unsupported;
     if(unsupported)status.message='原生视频全屏和画中画暂不支持叠加字幕，请使用网页播放器全屏。';
     const positioned=captionBounds(rect,innerWidth,innerHeight,layout,host.getBoundingClientRect().height,!!full);host.style.left=`${positioned.left}px`;host.style.top=`${positioned.top}px`;card.classList.toggle('menu-below',positioned.top<120);
     if(liveSession){for(const cue of reader.dropped.splice(0))if(cue.traceId)void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,skipped:true}).catch(()=>{});
@@ -501,7 +530,17 @@ function boot(){
       if(m.resumed){if(!seekPaused)resyncing=false;respond(true);return;}
       if(resyncing){respond(true);return;}
       if(m.resetProvisional){for(const cue of [...reader.items])if(!cue.final)reader.withdraw(cue.id,cue.version,Date.now());render();respond(true);return;}
-      if(m.preview){livePreview=String(m.source??'').slice(0,2000);render();respond(true);return;}
+      if(m.preview){
+        const nextPreview=String(m.source??'').slice(0,2000);
+        if(nextPreview){
+          livePreview=nextPreview;
+          livePreviewFixed=typeof m.fixed==='string'?m.fixed.slice(0,1500):livePreview;
+          livePreviewDraft=typeof m.draft==='string'?m.draft.slice(0,500):'';
+          if(typeof m.itemId==='string'&&m.itemId)livePreviewItem=m.itemId;
+          render();
+        }
+        respond(true);return;
+      }
       if(m.failed){reader.withdraw(String(m.pieceId??'live'),String(m.version??''),Date.now());render();respond(true);return;}
       const cue:SubtitleCue={id:'live',text:String(m.source??'').slice(0,2000),start:0,end:Infinity,context:''};current=[cue];entries.set('live',{cue,state:'done',text:m.preview?'':String(m.translation??'').slice(0,6000)});
       reader.receive({id:String(m.pieceId??'live'),version:String(m.version??''),source:cue.text,text:entries.get('live')?.text??'',final:!m.partial,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:Date.now()},Date.now(),layout.readingMode??'live');

@@ -576,6 +576,18 @@ describe('live translation session',{concurrency:1},()=>{
       assert.deepEqual(allFinals,['第一句译文。','第二句译文。']);
     }finally{gate1.resolve();gate2.resolve();}
   });
+  test('ASR intermediate preview forwards fixed prefix, live draft suffix, and itemId immediately without waiting for translation',async()=>{
+    const captions:Record<string,unknown>[]=[];
+    installChrome(activeSession(),speechLocal(),captions);
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate:async()=>({segments:[{id:'live',text:'译'}],cached:false,usage:{input:1,output:1,estimatedCost:0}}),cancel(){}});
+    await speech.route({type:'speech:transcript',sessionId:'sess',itemId:'live-asr-1',text:'今日は',preview:'晴れです',final:false,receivedAt:Date.now()},offscreen);
+    const previewMsg=captions.find(m=>m.preview===true);
+    assert.ok(previewMsg);
+    assert.equal(previewMsg.source,'今日は晴れです');
+    assert.equal(previewMsg.fixed,'今日は');
+    assert.equal(previewMsg.draft,'晴れです');
+    assert.equal(previewMsg.itemId,'live-asr-1');
+  });
 });
 function speechLocal(){
   return {speechSettings:{...DEFAULT_SPEECH,apiKey:'secret-speech-key'},settings:{version:1,activeProfileId:'p',target:'zh-Hans',profiles:[{id:'p',model:'deepseek-flash',stream:true}]},captionLayout:{readingMode:'balanced'}};

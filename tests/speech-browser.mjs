@@ -248,8 +248,12 @@ try{
     await activate();await popup.reload();await until(async()=>await popup.locator('#speech-usage').isVisible());assert.match(await popup.locator('#speech-usage').textContent(),/输入 85/);await page.screenshot({path:'artifacts/streaming-captions.png'});
   });
   await step('Streaming partial snapshots never send draft words and stable prefixes are not retransmitted on sentence completion',async()=>{
-    const before=requests.length;mock.emitStreaming({sentence_id:2,begin_time:1900,end_time:null,sentence_end:false,text:'検証の未確認の途中結果です。',words:[{text:'検証の未確認の途中結果です。',fixed:false}]});await new Promise(r=>setTimeout(r,2300));assert.equal(requests.length,before);
+    const before=requests.length;mock.emitStreaming({sentence_id:2,begin_time:1900,end_time:null,sentence_end:false,text:'検証の未確認の途中結果です。',words:[{text:'検証の未確認の途中結果です。',fixed:false}]});
+    // Decoupled live original track must show live ASR speech immediately while keeping prior translation below, with zero translation requests.
+    await until(async()=>{const joined=(await captionTexts()).join('\n');return joined.includes('検証の未確認の途中結果です。')&&joined.includes('大家好。');});
+    await new Promise(r=>setTimeout(r,2300));assert.equal(requests.length,before);
     mock.emitStreaming({sentence_id:2,begin_time:1900,end_time:null,sentence_end:false,text:'検証の前半です。未確認の後半',words:[{text:'検証の前半です。',fixed:true},{text:'未確認の後半',fixed:false}]});await until(async()=>(await rpc('speech:status')).lastTranslation==='译：検証の前半です。');
+    await until(async()=>(await captionTexts()).join('').includes('未確認の後半'));
     mock.emitStreaming({sentence_id:2,begin_time:1900,end_time:4300,sentence_end:true,text:'検証の前半です。検証の後半です。'},{input_tokens:500,output_tokens:20});await until(async()=>(await rpc('speech:status')).lastTranslation==='译：検証の後半です。');assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証の前半です。','検証の後半です。']);await until(async()=>(await rpc('speech:status')).asrUsage.inputTokens===500);
   });
   await step('Streaming fixed tails, absent fixed markers and punctuation corrections cannot replay completed speech',async()=>{
