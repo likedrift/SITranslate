@@ -555,13 +555,41 @@ try{
     // Restore test API key after redacted import.
     const restored=await rpc('settings:get');restored.profiles[0].apiKey='test-key-not-a-real-secret';await rpc('settings:save',{settings:restored});
 
-    // 2. Bilibili player controls & DOM subtitle adapter.
-    const biliHtml=`<!doctype html><html><body><div class="bpx-player-container"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="bpx-player-subtitle-panel-text"></div><div class="bpx-player-control-bottom-right"><button class="bpx-player-ctrl-btn">CC</button></div></div></body></html>`;
-    await context.route('https://www.bilibili.com/video/*',route=>route.fulfill({contentType:'text/html',body:biliHtml}));
+    // 2. Bilibili player controls (adaptive alignment matching sibling icon buttons) & DOM subtitle adapter.
+    const biliHtml=`<!doctype html><html><head><style>
+      .bpx-player-control-bottom-right{display:flex;align-items:flex-start;justify-content:flex-end;height:36px;padding-top:6px;background:#111;color:#fff;font:13px sans-serif}
+      .bpx-player-ctrl-btn{display:inline-flex;align-items:center;justify-content:center;height:22px;line-height:22px;margin-right:10px;padding:0;border:0;background:transparent;color:#fff}
+      .bpx-player-ctrl-quality{width:88px}
+      .bpx-player-ctrl-rate,.bpx-player-ctrl-subtitle{width:42px}
+      .bpx-player-ctrl-volume,.bpx-player-ctrl-setting{width:36px}
+    </style></head><body><div class="bpx-player-container"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="bpx-player-subtitle-panel-text"></div><div class="bpx-player-control-bottom-right"><button class="bpx-player-ctrl-btn bpx-player-ctrl-quality">1080P 高码率</button><button class="bpx-player-ctrl-btn bpx-player-ctrl-rate">倍速</button><button class="bpx-player-ctrl-btn bpx-player-ctrl-subtitle">字幕</button><button class="bpx-player-ctrl-btn bpx-player-ctrl-volume" id="bili-vol"><svg width="20" height="20" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="currentColor"/></svg></button><button class="bpx-player-ctrl-btn bpx-player-ctrl-setting"><svg width="20" height="20" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg></button></div></div></body></html>`;
+    await context.route('https://www.bilibili.com/video/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:biliHtml}));
     await page.goto('https://www.bilibili.com/video/BV1audit123');await activate();
     const controls=page.locator('#si-player-controls'),toggle=controls.locator('#toggle'),captions=controls.locator('#captions');
     await until(async()=>await controls.count()===1);
     assert.equal(await controls.evaluate(el=>el.parentElement.className),'bpx-player-control-bottom-right');
+    // Adaptive placement & optical alignment check: sits before first icon button (volume), height=22, vertical center matches volume SVG within 1px, no overlap with preceding text button.
+    const biliGeom=await page.evaluate(()=>{
+      const host=document.getElementById('si-player-controls');
+      const svg=host.shadowRoot.querySelector('#toggle svg');
+      const vol=document.getElementById('bili-vol');
+      const volSvg=vol.querySelector('svg');
+      const prev=host.previousElementSibling;
+      const hr=host.getBoundingClientRect(),sr=svg.getBoundingClientRect(),vr=volSvg.getBoundingClientRect(),pr=prev.getBoundingClientRect();
+      return {
+        nextId:host.nextElementSibling?.id,
+        prevText:prev?.textContent?.trim(),
+        hostHeight:Math.round(hr.height),
+        hostLeft:hr.left,
+        prevRight:pr.right,
+        centerDeltaY:Math.abs((sr.top+sr.height/2)-(vr.top+vr.height/2))
+      };
+    });
+    assert.equal(biliGeom.nextId,'bili-vol','Adaptive mount should insert before first icon button rather than text labels');
+    assert.equal(biliGeom.prevText,'字幕');
+    assert.equal(biliGeom.hostHeight,22,'Host height must adapt to sibling 22px icon button');
+    assert.ok(biliGeom.hostLeft>=biliGeom.prevRight-0.5,'Host must not overlap preceding text button');
+    assert.ok(biliGeom.centerDeltaY<=1,`Icon vertical center delta too large: ${biliGeom.centerDeltaY}px`);
     await toggle.click();await until(async()=>await captions.isEnabled());
     await captions.focus();await page.keyboard.press('Enter');await until(async()=>await captions.getAttribute('aria-checked')==='true');
     await page.locator('.bpx-player-subtitle-panel-text').evaluate(el=>el.textContent='Hello world.');

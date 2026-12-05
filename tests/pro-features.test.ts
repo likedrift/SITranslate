@@ -12,7 +12,7 @@ import { systemPrompt } from '../src/core/provider.ts';
 import { cacheKey } from '../src/core/cache.ts';
 import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabItem } from '../src/core/vocab.ts';
 import { buildSummaryChunks, buildSummaryPrompt, createSession, enforceTranscriptBudget, exportMarkdown, exportSRT, exportText, exportVTT, formatClock, formatSrtTime, recordTranscriptEntry, upsertTranscriptSession } from '../src/core/transcript.ts';
-import { detectPlayerSite, isSupportedPlayerPage, isYouTubePage } from '../src/core/player.ts';
+import { computeAdaptiveControlLayout, detectPlayerSite, isSupportedPlayerPage, isYouTubePage } from '../src/core/player.ts';
 import { randomId } from '../src/core/text.ts';
 
 test('Ed25519 offline license signs, verifies lifetime/annual/expired tokens, and rejects tampering', async () => {
@@ -418,4 +418,35 @@ test('randomId generates valid distinct UUID v4 even in non-secure HTTP contexts
   } finally {
     Object.defineProperty(globalThis, 'crypto', { configurable: true, value: origCrypto });
   }
+});
+
+test('computeAdaptiveControlLayout matches neighboring icon button metrics and skips leading text buttons', () => {
+  // Bilibili-like bar: text buttons (1080P 高码率, 倍速, 字幕) followed by compact 36x22 SVG icon buttons.
+  const biliLayout = computeAdaptiveControlLayout([
+    { index: 0, width: 88, height: 22, top: 10, left: 400, marginLeft: 0, marginRight: 10, marginTop: 0, marginBottom: 0, hasIcon: false },
+    { index: 1, width: 42, height: 22, top: 10, left: 498, marginLeft: 0, marginRight: 10, marginTop: 0, marginBottom: 0, hasIcon: false },
+    { index: 2, width: 42, height: 22, top: 10, left: 550, marginLeft: 0, marginRight: 10, marginTop: 0, marginBottom: 0, hasIcon: false },
+    { index: 3, width: 36, height: 22, top: 10, left: 602, marginLeft: 0, marginRight: 10, marginTop: 0, marginBottom: 0, hasIcon: true, iconWidth: 20, iconHeight: 20, iconCenterY: 21 },
+    { index: 4, width: 36, height: 22, top: 10, left: 648, marginLeft: 0, marginRight: 10, marginTop: 0, marginBottom: 0, hasIcon: true, iconWidth: 20, iconHeight: 20, iconCenterY: 21 }
+  ]);
+  assert.equal(biliLayout.insertBeforeIndex, 3);
+  assert.equal(biliLayout.width, 36);
+  assert.equal(biliLayout.height, 22);
+  assert.equal(biliLayout.iconSize, 20);
+  assert.equal(biliLayout.marginRight, 10);
+  assert.equal(biliLayout.compact, true);
+
+  // Twitch-like bar: 30x30 square SVG icon buttons.
+  const twitchLayout = computeAdaptiveControlLayout([
+    { index: 0, width: 30, height: 30, top: 6, left: 500, marginLeft: 2, marginRight: 2, marginTop: 0, marginBottom: 0, hasIcon: true, iconWidth: 20, iconHeight: 20, iconCenterY: 21 }
+  ]);
+  assert.equal(twitchLayout.insertBeforeIndex, 0);
+  assert.equal(twitchLayout.width, 30);
+  assert.equal(twitchLayout.height, 30);
+  assert.equal(twitchLayout.compact, false);
+
+  // Empty/hidden fallback stays safe and compact.
+  const fallback = computeAdaptiveControlLayout([]);
+  assert.equal(fallback.refIndex, -1);
+  assert.equal(fallback.insertBeforeIndex, 0);
 });
