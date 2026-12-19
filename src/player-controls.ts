@@ -1,11 +1,14 @@
 import {extractPageMetadata} from './core/page-metadata';
-import {computeAdaptiveControlLayout,type ControlSiblingSample,type PlayerState} from './core/player';
+import {computeAdaptiveControlLayout,detectPlayerSite,isYouTubeControlBar,PLAYER_CONTROL_BARS,YOUTUBE_DELHI_BAR,type ControlSiblingSample,type PlayerState} from './core/player';
 import type {CaptionStyle} from './core/caption-layout';
 
-// Only the top YouTube document loads this small entry point. Mounting never starts a task.
+// Only supported top-level documents load this entry point. Mounting never starts a task.
 const scope=globalThis as typeof globalThis&{__siPlayerControls?:boolean};
 if(!scope.__siPlayerControls){scope.__siPlayerControls=true;boot();}
 function boot(){
+  const site=detectPlayerSite(location.href);
+  if(!site)return;
+  const barSelector=PLAYER_CONTROL_BARS[site];
   const STYLE_ORDER:CaptionStyle[]=['glass','minimal','solid'];
   const STYLE_LABELS:Record<CaptionStyle,string>={glass:'轻磨砂',minimal:'无框描边',solid:'深色高对比'};
   const host=document.createElement('div');host.id='si-player-controls';host.dataset.siOwned='player';host.className='ytp-button';
@@ -305,11 +308,13 @@ function boot(){
   document.addEventListener('keydown',onDocKeyDown,{capture:true});
   panel.addEventListener('toggle',()=>{if(opened&&!panel.matches(':popover-open'))open(false);});
   window.addEventListener('resize',positionPanel);document.addEventListener('scroll',positionPanel,{capture:true,passive:true});
-  const BAR_SELECTOR='#movie_player .ytp-right-controls, .html5-video-player .ytp-right-controls, .bpx-player-control-bottom-right, .web-player-controller-wrap .right-area, .player-controls__right-control-group';
   let lastUrl=location.href,tornDown=false,syncing=false,observedBar:Element|undefined,syncFrame=0;
   function findVisibleBar(){
-    const list=[...document.querySelectorAll(BAR_SELECTOR)];
-    return list.find(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0;})??list[0];
+    const list=[...document.querySelectorAll(barSelector)];
+    const visible=list.filter(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0;});
+    const candidates=visible.length?visible:list;
+    // Delhi nests the preferred group inside the classic bar, which appears first in DOM order.
+    return candidates.find(el=>el.matches(YOUTUBE_DELHI_BAR))??candidates[0];
   }
   function findPrimaryIconRect(el:Element):DOMRect|undefined{
     const hostRect=el.getBoundingClientRect();
@@ -326,7 +331,7 @@ function boot(){
   }
   function applyAdaptiveLayout(bar:Element,forceMove=false){
     if(tornDown)return;
-    const isYT=bar.matches('.ytp-right-controls');
+    const isYT=isYouTubeControlBar(bar);
     syncing=true;
     try{
       if(isYT){
@@ -415,8 +420,11 @@ function boot(){
   const mo=new MutationObserver(mutations=>{
     if(tornDown||syncing)return;
     checkNav();
-    if(!host.isConnected||!host.parentElement?.matches('.ytp-right-controls, .bpx-player-control-bottom-right, .web-player-controller-wrap .right-area, .player-controls__right-control-group')){schedule();return;}
-    if(!host.parentElement.matches('.ytp-right-controls')&&mutations.some(m=>m.target===host.parentElement&&m.type==='childList'))scheduleSync();
+    const bar=host.parentElement;
+    if(!host.isConnected||!bar?.matches(barSelector)){schedule();return;}
+    if(isYouTubeControlBar(bar)){
+      if(!bar.matches(YOUTUBE_DELHI_BAR)&&mutations.some(m=>bar.contains(m.target)))schedule();
+    }else if(mutations.some(m=>m.target===bar))scheduleSync();
   });
   mo.observe(document.documentElement,{childList:true,subtree:true});
   const onYtNav=()=>{if(tornDown)return;lastUrl=location.href;open(false);notice='';schedule();void refresh();};

@@ -1,8 +1,8 @@
 import {EMPTY_VIDEO_STATUS,NO_VIDEO_CAPTION_MESSAGE,type PublicConfig,type TranslationResult,type VideoStatus} from './core/types';
 import {randomId} from './core/text';
-import {detectPlayerSite,type PlayerSite} from './core/player';
+import {detectPlayerSite,readSiteCaptionLines,YOUTUBE_PLAYER,type PlayerSite} from './core/player';
 import {cueIndex,activeSubtitle,subtitleText,YouTubeCaptionTracker,type SubtitleCue} from './core/subtitles';
-import {readTimedText,parseYouTubeTimedText,selectYouTubeTrack,withJson3Format,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
+import {enrichYouTubeTracks,readTimedText,parseYouTubeTimedText,selectYouTubeTrack,withJson3Format,withVttFormat,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
 import {DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPages,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
 import {LiveReader} from './core/live-reader';
 import {SmoothTextPacer} from './core/live-pacer';
@@ -369,46 +369,6 @@ function boot(){
     // Timeline data stays in the browser track; only a bounded working set retains translations.
     while(entries.size>240){const oldest=entries.keys().next().value!;entries.delete(oldest);}
   }
-  function joinSegments(parts:string[]){
-    let out='';
-    for(const raw of parts){
-      if(!raw)continue;
-      if(!out)out=raw;
-      else if(/[A-Za-z0-9]$/.test(out)&&/^[A-Za-z0-9]/.test(raw))out+=` ${raw}`;
-      else out+=raw;
-    }
-    return subtitleText(out);
-  }
-  function readSiteCaptionLines(site:PlayerSite|undefined){
-    const isVisible=(e:Element)=>{const rects=e.getClientRects();return rects.length>0&&getComputedStyle(e).visibility==='visible';};
-    if(site==='bilibili'){
-      const nodes=[...document.querySelectorAll('.bpx-player-subtitle-panel-text, .bili-subtitle-x-subtitle-panel-text')].filter(isVisible);
-      return nodes.map(e=>subtitleText(e.textContent??'')).filter(Boolean);
-    }
-    if(site==='twitch'){
-      const nodes=[...document.querySelectorAll('[data-a-target="player-captions-container"] span, .player-captions-container span')].filter(isVisible);
-      return nodes.map(e=>subtitleText(e.textContent??'')).filter(Boolean);
-    }
-    const container=video?.closest('#movie_player')??null;
-    if(!container)return [];
-    const visualLines=[...container.querySelectorAll('.caption-visual-line')].filter(isVisible);
-    if(visualLines.length){
-      return visualLines.map(line=>joinSegments([...line.querySelectorAll('.ytp-caption-segment')].filter(isVisible).map(e=>e.textContent??''))).filter(Boolean);
-    }
-    const segments=[...container.querySelectorAll('.ytp-caption-segment')].filter(isVisible);
-    if(!segments.length)return [];
-    const lines:string[]=[];let group:string[]=[],lastTop=Number.NaN,lastHeight=0;
-    for(const seg of segments){
-      const rect=seg.getBoundingClientRect(),text=seg.textContent??'';
-      if(Number.isFinite(lastTop)&&Math.abs(rect.top-lastTop)>Math.max(8,lastHeight*0.6)){
-        const merged=joinSegments(group);if(merged)lines.push(merged);
-        group=[text];
-      }else group.push(text);
-      lastTop=rect.top;lastHeight=rect.height;
-    }
-    const tail=joinSegments(group);if(tail)lines.push(tail);
-    return lines;
-  }
   function tick(){
     if(liveSession){render();return;}
     if(!video||status.state!=='active')return;
@@ -416,7 +376,8 @@ function boot(){
     const time=video.currentTime;
     if(Math.abs(time-lastTime)>3){cancel();current=[];if(youtube)ytTracker.update([],Date.now());}lastTime=time;
     if(youtube){
-      const lines=readSiteCaptionLines(siteMode);
+      const root=siteMode==='youtube'?video.closest(YOUTUBE_PLAYER):document;
+      const lines=siteMode&&root?readSiteCaptionLines(siteMode,root):[];
       ytTracker.update(lines,Date.now());
       if(!lines.length&&!lastError)status.message=siteMode==='youtube'?'等待播放器字幕。请在 YouTube 中开启字幕。':'等待播放器 CC 字幕；若无字幕，请直接开启「实时语音翻译」。';
     }else if(ytTimelineActive){
@@ -487,24 +448,21 @@ function boot(){
     timelineRequest=request;
     const signal=AbortSignal.any([request.signal,AbortSignal.timeout(4500)]);
     try{
-      const info=await rpc<{videoId?:string;activeTrack?:YouTubeActiveTrack;tracks?:YouTubeTrackInfo[]}>({type:'video:youtube-tracks'});
-      const chosen=selectYouTubeTrack(info?.tracks??[],info?.activeTrack,targetLang);
+      const info=await rpc<{videoId?:string;activeTrack?:YouTubeActiveTrack;tracks?:YouTubeTrackInfo[];observedUrls?:string[]}>({type:'video:youtube-tracks'});
+      const tracks=enrichYouTubeTracks(info?.tracks??[],info?.observedUrls??[],info?.videoId);
+      const chosen=selectYouTubeTrack(tracks,info?.activeTrack,targetLang);
       if(!chosen)return undefined;
-      const tryFetch=async(url:string)=>{
-        signal.throwIfAborted();
-        const res=await fetch(url,{credentials:'include',signal});
-        if(!res.ok||!res.body){void res.body?.cancel().catch(()=>{});return '';}
-        return readTimedText(res.body,signal);
-      };
-      let raw=await tryFetch(withJson3Format(chosen.baseUrl));
-      let cues=parseYouTubeTimedText(raw,{isAuto:chosen.kind==='asr',trackId:chosen.vssId||chosen.languageCode});
-      if(!cues.length){
-        raw=await tryFetch(chosen.baseUrl);
-        cues=parseYouTubeTimedText(raw,{isAuto:chosen.kind==='asr',trackId:chosen.vssId||chosen.languageCode});
-      }
-      if(!cues.length)return undefined;
+      const options={isAuto:chosen.kind==='asr',trackId:chosen.vssId||chosen.languageCode};
       const trackLabel=chosen.name||chosen.languageCode;
-      return {cues,label:chosen.kind==='asr'?`YouTube 自动字幕（${trackLabel}）`:`YouTube 字幕（${trackLabel}）`};
+      for(const url of new Set([withJson3Format(chosen.baseUrl),chosen.baseUrl,withVttFormat(chosen.baseUrl)])){
+        if(signal.aborted)break;
+        try{
+          const res=await fetch(url,{credentials:'include',redirect:'error',signal});
+          if(!res.ok||!res.body){void res.body?.cancel().catch(()=>{});continue;}
+          const cues=parseYouTubeTimedText(await readTimedText(res.body,signal),options);
+          if(cues.length)return {cues,label:options.isAuto?`YouTube 自动字幕（${trackLabel}）`:`YouTube 字幕（${trackLabel}）`};
+        }catch{/* A single format can fail independently. All attempts share the same deadline. */}
+      }
     }catch{return undefined;}
     finally{if(timelineRequest===request)timelineRequest=undefined;}
   }
@@ -513,7 +471,7 @@ function boot(){
     status={state:'loading',source:'',completed:0,message:'正在寻找视频字幕…',bilingual:layout.showOriginal};config=next;
     video=findVideo();if(!video){status.state='error';status.message='没有找到当前页面可访问的视频；嵌入其他网站的播放器暂不支持。';return;}
     const detected=detectPlayerSite(location.href);
-    const domSite=detected==='youtube'?(video.closest('#movie_player')?'youtube':undefined):detected;
+    const domSite=detected==='youtube'?(video.closest(YOUTUBE_PLAYER)?'youtube':undefined):detected;
     const tracks=Array.from(video.textTracks).filter(t=>['subtitles','captions'].includes(t.kind));
     const candidateTrack=tracks.find(t=>t.mode==='showing')??tracks[0];
     // On DOM-caption sites (YouTube/Bilibili/Twitch), ignore empty/unloaded TextTracks so visible captions stay active.
@@ -556,7 +514,7 @@ function boot(){
         await ensureLayout();if(run!==generation||liveSession!==sessionId){respond(true);return;}
         status={state:'active',source:'标签页音频',message:'实时语音字幕已开启。',completed:0,bilingual:layout.showOriginal};overlay();
         siteMode=detectPlayerSite(location.href);
-        youtube=siteMode==='youtube'&&!!video&&!!video.closest('#movie_player');
+        youtube=siteMode==='youtube'&&!!video&&!!video.closest(YOUTUBE_PLAYER);
         mediaSource=video?.currentSrc??'';videoId=currentSiteVideoKey(siteMode);
         const seekGuard=new LiveSeekGuard();
         const bindVideo=()=>{if(video){

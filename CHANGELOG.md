@@ -8,6 +8,13 @@
 
 ---
 
+## [0.11.2] - 2026-12-20
+
+- 授权服务可绑定 `LicenseSeatCoordinator`，由每个激活码对应的 Durable Object 串行分配席位，支持撤销设备、重置席位和迁移 Lemon Squeezy 旧绑定。纯 KV 模式按订单在单实例内排队。
+- YouTube 仅在启动字幕后从同一视频的资源记录补全缺失的 `pot` 和对应的 `potc`。JSON3、原格式和 WebVTT 共用 4.5 秒，读取失败时继续翻译可见字幕。
+- 兼容 YouTube Delhi 分区、B 站番剧 Squirtle、旧版播放器和 Twitch 新版控制栏。Twitch 支持直接显示文本的字幕容器，避免父子节点重复翻译。
+- 新增 `pnpm run test:smoke` 静音离线验证和可选的只读在线探测。浏览器权限未变。
+
 ## [0.11.1] - 2026-12-20
 
 ### 字幕与页面翻译

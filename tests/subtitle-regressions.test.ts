@@ -7,7 +7,8 @@ import {coalesceShortPieces} from '../src/core/utterances.ts';
 import {createSession,createTranscriptRecorder,enforceTranscriptBudget,recordTranscriptEntry,exportSRT,exportVTT} from '../src/core/transcript.ts';
 import {parseLivePlainText,streamLiveText} from '../src/core/stream-text.ts';
 import {extractPageMetadata} from '../src/core/page-metadata.ts';
-import {decodeHtmlEntities,readTimedText} from '../src/core/youtube-subtitles.ts';
+import {decodeHtmlEntities,enrichYouTubeTracks,parseYouTubeTimedText,readTimedText,withVttFormat} from '../src/core/youtube-subtitles.ts';
+import {CAPTION_SELECTORS,PLAYER_CONTROL_BARS,readSiteCaptionLines} from '../src/core/player.ts';
 import {generateNotes} from '../src/core/provider.ts';
 import {DEFAULT_SETTINGS} from '../src/core/types.ts';
 
@@ -26,6 +27,78 @@ test('caption entities decode exactly once and ignore invalid Unicode scalar val
   assert.equal(decodeHtmlEntities('&#x110000;&#99999999;&#xD800;&#xDFFF;'),'');
   assert.equal(decodeHtmlEntities('&#38;lt;&amp;lt;&#x26;gt;'),'&lt;&lt;&gt;');
   assert.equal(decodeHtmlEntities('&#x1f601;&#0;&apos;&quot;&lt;&gt;&nbsp;'),'😁\0\'"<> ');
+});
+
+test('timedtext enrichment prefers the current track then the newest same-video token and preserves the base URL',()=>{
+  const base='https://www.youtube.com/api/timedtext?v=video';
+  const track={baseUrl:base+'&lang=en&kind=asr&sig=original',languageCode:'en',kind:'asr'};
+  const observed=[
+    base+'&lang=en&kind=asr&pot=old',
+    base+'&lang=en&kind=asr&pot=exact%2Bvalue&potc=2&sig=ignored',
+    base+'&lang=en&pot=human',
+    base+'&lang=ja&pot=latest'
+  ];
+  const [enriched]=enrichYouTubeTracks([track],observed,'video');
+  const params=new URL(enriched.baseUrl).searchParams;
+  assert.equal(params.get('pot'),'exact+value');
+  assert.equal(params.get('potc'),'2');
+  assert.equal(params.get('sig'),'original');
+  assert.equal(track.baseUrl,base+'&lang=en&kind=asr&sig=original');
+  assert.equal(enrichYouTubeTracks([enriched],observed,'video')[0],enriched);
+  const other={languageCode:'de',baseUrl:base+'&lang=de'};
+  assert.equal(enrichYouTubeTracks([other],observed)[0].baseUrl,other.baseUrl+'&pot=latest');
+  assert.equal(withVttFormat(base+'&fmt=json3'),base+'&fmt=vtt');
+});
+
+test('timedtext never copies tokens from another video, path, origin or scheme, or into untrusted tracks',()=>{
+  const track={languageCode:'en',baseUrl:'https://www.youtube.com/api/timedtext?v=video&lang=en'};
+  const ok=track.baseUrl+'&pot=fixture';
+  const invalid=[ok.replace('v=video','v=other'),ok.replace('v=video','x=video'),ok.replace('https','http'),
+    ok.replace('youtube.com','youtube.com.example.org'),ok.replace('com/','com:8080/'),ok.replace('/api/','/other/'),'invalid'];
+  assert.equal(enrichYouTubeTracks([track],invalid,'video')[0],track);
+  assert.equal(enrichYouTubeTracks([track],[ok],'other')[0],track);
+  for(const url of invalid.slice(2)){
+    const destination={...track,baseUrl:url.split('&pot=')[0]};
+    assert.equal(enrichYouTubeTracks([destination],[ok],'video')[0],destination);
+  }
+  assert.equal(enrichYouTubeTracks([track],[invalid[0]])[0],track);
+});
+
+test('WebVTT handles cue IDs, both timestamps, cue settings, inline markup and malformed cues',()=>{
+  const vtt=[
+    '\ufeffWEBVTT - English','Kind: captions','Language: en','',
+    'NOTE ignore','00:00.000 --> 00:01.000','Not a cue','',
+    'cue-1','00:01.250 --> 00:03.500 align:start position:0%',
+    '<c.green>Hello</c><00:00:01.450> &amp;','<c>world&#33;</c>','',
+    '00:05.000 --> 00:04.000','backwards','',
+    '00:72.000 --> 00:74.000','bad seconds','',
+    '01:02:03.004 --> 01:02:05.000 line:90%','&lt;code&gt; &#38;lt;'
+  ].join('\r\n');
+  const cues=parseYouTubeTimedText(vtt);
+  assert.deepEqual(cues.map(c=>[c.start,c.end,c.text]),[[1.25,3.5,'Hello & world!'],[3723.004,3725,'<code> &lt;']]);
+  assert.equal(cues[1].context,cues[0].text);
+  assert.deepEqual(parseYouTubeTimedText('WEBVTT\n\nbroken'),[]);
+  assert.equal(parseYouTubeTimedText('<timedtext><p t="1500" d="1000"><s>srv3</s></p></timedtext>')[0].text,'srv3');
+});
+
+test('Squirtle and Twitch adapters read visible leaves once, including bare div captions',()=>{
+  assert.match(PLAYER_CONTROL_BARS.bilibili,/\.squirtle-controller-wrap-right/);
+  assert.match(CAPTION_SELECTORS.bilibili,/\.squirtle-subtitle-item-text/);
+  const element=(innerText:string,parentElement:unknown=null,hidden=false)=>({
+    innerText,parentElement,getClientRects:()=>hidden?[]:[{}]
+  });
+  const container=element('First Second'),line=element('First',container);
+  const nodes=[container,line,element('First',line),element('Second',container),element('hidden',container,true)];
+  const root={querySelectorAll:(selector:string)=>selector===CAPTION_SELECTORS.twitch?nodes:[element('Squirtle')]};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'getComputedStyle');
+  Object.defineProperty(globalThis,'getComputedStyle',{configurable:true,value:()=>({visibility:'visible'})});
+  try{
+    assert.deepEqual(readSiteCaptionLines('twitch',root as unknown as ParentNode),['First','Second']);
+    assert.deepEqual(readSiteCaptionLines('bilibili',root as unknown as ParentNode),['Squirtle']);
+  }finally{
+    if(previous)Object.defineProperty(globalThis,'getComputedStyle',previous);
+    else Reflect.deleteProperty(globalThis,'getComputedStyle');
+  }
 });
 
 test('bounded timedtext reads accept split UTF-8, stop at the character cap, and release the stream',async()=>{

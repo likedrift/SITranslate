@@ -671,6 +671,43 @@ try{
     await sp.close();
     await videoAct('stop');await context.unroute('https://www.bilibili.com/video/*');
   });
+  await step('Bilibili Squirtle and legacy bars remount on rebuild and translate the current visible caption',async()=>{
+    const url='https://www.bilibili.com/bangumi/play/ep123';
+    await page.route(url,r=>r.fulfill({contentType:'text/html',body:`
+      <video muted width="640" height="360"></video><div class="squirtle-controller-wrap-right"><button>CC</button></div>
+      <div class="squirtle-subtitle-item-text">Squirtle line.</div>`}));
+    try{
+      await page.goto(url);
+      await page.locator('.squirtle-controller-wrap-right > #si-player-controls').waitFor();
+      assert.equal((await videoAct('start')).state,'active');
+      await until(async()=>(await captionText()).includes('译：Squirtle line.'));
+      await page.evaluate(()=>{
+        document.querySelector('.squirtle-controller-wrap-right').outerHTML='<div class="bilibili-player-video-control-bottom-right"><button>CC</button></div>';
+        document.querySelector('.squirtle-subtitle-item-text').outerHTML='<div class="bilibili-player-video-subtitle-item-text">Legacy line.</div>';
+      });
+      await page.locator('.bilibili-player-video-control-bottom-right > #si-player-controls').waitFor();
+      assert.equal(await page.locator('#si-player-controls').count(),1);
+      await until(async()=>(await captionText()).includes('译：Legacy line.'));
+      await videoAct('stop');
+    }finally{await page.unroute(url);}
+  });
+  await step('Twitch mixed spans, bare divs and hidden copies send only visible leaf lines',async()=>{
+    const url='https://www.twitch.tv/fixture';
+    await page.route(url,r=>r.fulfill({contentType:'text/html',body:`
+      <video muted width="640" height="360"></video>
+      <div data-a-target="player-controls"><div class="new-right-control-group"><button>CC</button></div></div>
+      <div data-a-target="player-captions-container"><div><span>Nested line.</span></div>
+        <div>Direct line.<span hidden>Hidden copy.</span></div><div hidden>Stale line.</div></div>`}));
+    try{
+      await page.goto(url);
+      await page.locator('.new-right-control-group > #si-player-controls').waitFor();
+      const before=requests.length;
+      assert.equal((await videoAct('start')).state,'active');
+      await until(async()=>(await captionText()).includes('译：Direct line.'));
+      assert.deepEqual(requests.slice(before).flatMap(r=>r.blocks.flatMap(b=>b.segments.map(s=>s.text))),['Nested line.','Direct line.']);
+      await videoAct('stop');
+    }finally{await page.unroute(url);}
+  });
   await step('Scene context packs and one-click AI briefing inject static system background into translations and work from player controls',async()=>{
     // 1. Settings UI: AI generate draft from user hint, save pack, and verify it injects into translation system prompt.
     await ui.locator('#context-hint').fill('日本四人摇滚乐队巡演纪录片');
@@ -849,6 +886,41 @@ try{
       await context.unroute('https://www.youtube.com/watch*');
       await context.unroute('https://www.youtube.com/api/timedtext*');
     }
+  });
+  await step('YouTube Delhi adopts a late bar, isolates resource timings by video, and falls back from VTT to visible lines',async()=>{
+    const url='https://www.youtube.com/watch?v=delhi',base='https://www.youtube.com/api/timedtext?v=delhi&lang=en';
+    const track={baseUrl:base,languageCode:'en'};
+    await page.route(url,r=>r.fulfill({contentType:'text/html',body:`<div id="movie_player">
+      <video muted width="640" height="360"></video><div class="ytp-right-controls"><button>CC</button></div>
+      <div class="ytp-caption-window-container"><div class="caption-visual-line"><span class="new-caption-segment">Visible</span><span class="new-caption-segment">fallback.</span></div></div>
+      </div><script>window.ytInitialPlayerResponse={videoDetails:{videoId:'delhi'},captions:{playerCaptionsTracklistRenderer:{captionTracks:[${JSON.stringify(track)}]}}};</script>`}));
+    const formats=[],pattern='https://www.youtube.com/api/timedtext*';
+    let empty=false;
+    await page.route(pattern,r=>{
+      const p=new URL(r.request().url()).searchParams;
+      if(p.has('fixture'))return r.fulfill({body:''});
+      formats.push([p.get('fmt'),p.get('pot'),p.get('potc')]);
+      return r.fulfill({contentType:'text/vtt',body:!empty&&p.get('fmt')==='vtt'?'WEBVTT\n\n00:00.000 --> 00:05.000\n<c>Delhi</c> line.':''});
+    });
+    try{
+      await page.goto(url);
+      await page.locator('.ytp-right-controls > #si-player-controls').waitFor();
+      await page.evaluate(async base=>{
+        document.querySelector('.ytp-right-controls').insertAdjacentHTML('beforeend','<div class="ytp-right-controls-left"><button>CC</button></div>');
+        await fetch(base+'&fixture=1&pot=valid&potc=2').then(r=>r.text());
+        await fetch(base.replace('v=delhi','v=other')+'&fixture=1&pot=wrong').then(r=>r.text());
+      },base);
+      await page.locator('.ytp-right-controls-left > #si-player-controls.ytp-button').waitFor();
+      assert.deepEqual(formats,[]);
+      assert.match((await videoAct('start')).source,/YouTube 字幕/);
+      assert.deepEqual(formats,['json3',null,'vtt'].map(fmt=>[fmt,'valid','2']));
+      await until(async()=>(await captionText()).includes('译：Delhi line.'));
+      await videoAct('stop');
+      empty=true;
+      assert.equal((await videoAct('start')).source,'YouTube 当前字幕');
+      await until(async()=>(await captionText()).includes('译：Visible fallback.'));
+      await videoAct('stop');
+    }finally{await page.unroute(url);await page.unroute(pattern);}
   });
   await step('3.1 voice settings reload the complete scene pack and only send 400 characters to ASR',async()=>{
     const saved=await rpc('speech:settings-get'),terms='长术语'.repeat(300);

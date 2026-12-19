@@ -19,7 +19,8 @@ const YOUTUBE_TIMEDTEXT_HOSTS = new Set(['www.youtube.com', 'm.youtube.com', 'yo
 export function isValidYouTubeTimedTextUrl(raw: string): boolean {
   try {
     const u = new URL(raw);
-    return u.protocol === 'https:' && YOUTUBE_TIMEDTEXT_HOSTS.has(u.hostname.toLowerCase()) && u.pathname === '/api/timedtext';
+    return u.protocol === 'https:' && !u.port && !u.username && !u.password &&
+      YOUTUBE_TIMEDTEXT_HOSTS.has(u.hostname) && u.pathname === '/api/timedtext';
   } catch {
     return false;
   }
@@ -29,6 +30,38 @@ export function withJson3Format(baseUrl: string): string {
   const u = new URL(baseUrl);
   u.searchParams.set('fmt', 'json3');
   return u.href;
+}
+
+export function withVttFormat(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  u.searchParams.set('fmt', 'vtt');
+  return u.href;
+}
+
+export function enrichYouTubeTracks(
+  tracks: YouTubeTrackInfo[], observedTimedTextUrls: string[], videoId?: string
+): YouTubeTrackInfo[] {
+  // Resource timings arrive oldest first. Never replace the player's URL with an observed URL.
+  const observed = observedTimedTextUrls.filter(isValidYouTubeTimedTextUrl)
+    .map(raw => new URL(raw).searchParams)
+    .filter(p => p.get('pot') && (!videoId || p.get('v') === videoId))
+    .reverse();
+  return tracks.map(track => {
+    if (!observed.length || !isValidYouTubeTimedTextUrl(track?.baseUrl)) return track;
+    const url = new URL(track.baseUrl), params = url.searchParams;
+    const id = params.get('v') || videoId;
+    if (!id || (videoId && id !== videoId) || params.get('pot')) return track;
+    const candidates = observed.filter(p => p.get('v') === id);
+    const lang = params.get('lang') || track.languageCode;
+    const kind = params.get('kind') || track.kind || '';
+    const sameLanguage = candidates.filter(p => p.get('lang') === lang);
+    const source = sameLanguage.find(p => (p.get('kind') || '') === kind && p.get('name') === params.get('name'))
+      ?? sameLanguage[0] ?? candidates[0];
+    if (!source) return track;
+    params.set('pot', source.get('pot')!);
+    if (source.has('potc')) params.set('potc', source.get('potc')!);
+    return { ...track, baseUrl: url.href };
+  });
 }
 
 function langBase(code: string): string {
@@ -214,13 +247,31 @@ function parseTimedXml(raw: string): RawCue[] {
   return cues;
 }
 
+function parseWebVtt(raw: string): RawCue[] {
+  const cues: RawCue[] = [];
+  const timing = /^((?:\d{2,}:)?[0-5]\d:[0-5]\d\.\d{3})[ \t]+-->[ \t]+((?:\d{2,}:)?[0-5]\d:[0-5]\d\.\d{3})(?:[ \t].*)?$/;
+  const seconds = (stamp: string) => stamp.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+  for (const block of raw.replace(/\r\n?/g, '\n').split(/\n[ \t]*\n/)) {
+    const lines = block.trim().split('\n');
+    if (/^(NOTE|STYLE|REGION)(?:[ \t]|$)/.test(lines[0])) continue;
+    const index = lines[0].includes('-->') ? 0 : 1; // Optional cue identifier.
+    const match = lines[index]?.trim().match(timing);
+    if (!match) continue;
+    const body = lines.slice(index + 1).join(' ').replace(/<[^<>]+>/g, '');
+    const text = subtitleText(decodeHtmlEntities(body));
+    if (text) cues.push({ start: seconds(match[1]), end: seconds(match[2]), text });
+  }
+  return cues;
+}
+
 export function parseYouTubeTimedText(
   raw: string,
   options: { isAuto?: boolean; trackId?: string } = {}
 ): SubtitleCue[] {
   const trimmed = raw.trim();
   if (!trimmed) return [];
-  const extracted = trimmed.startsWith('{') ? parseJson3(trimmed) : parseTimedXml(trimmed);
+  const extracted = trimmed.startsWith('{') ? parseJson3(trimmed)
+    : /^WEBVTT(?:\s|$)/.test(trimmed) ? parseWebVtt(trimmed) : parseTimedXml(trimmed);
   const normalized = normalizeTimeline(extracted);
   const finalCues = options.isAuto ? regroupAutoCues(normalized) : normalized;
   const prefix = (options.trackId || 'yt').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20) || 'yt';

@@ -535,8 +535,9 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       world:'MAIN',
       func:()=>{
         const currentVid=new URL(location.href).searchParams.get('v')||'';
-        const player=document.querySelector('#movie_player') as (Element&{getPlayerResponse?:()=>any;getOption?:(m:string,k:string)=>any})|null;
+        const player=document.querySelector('#movie_player, .html5-video-player') as (Element&{getPlayerResponse?:()=>any;getOption?:(m:string,k:string)=>any})|null;
         let resp=player?.getPlayerResponse?.();
+        if(currentVid&&resp?.videoDetails?.videoId&&resp.videoDetails.videoId!==currentVid)resp=undefined;
         const initResp=(window as unknown as {ytInitialPlayerResponse?:any}).ytInitialPlayerResponse;
         if(!resp?.captions&&initResp?.captions&&(!currentVid||initResp?.videoDetails?.videoId===currentVid))resp=initResp;
         const rawTracks=resp?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
@@ -553,7 +554,16 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
           vssId:typeof active.vssId==='string'?active.vssId:undefined,
           kind:typeof active.kind==='string'?active.kind:undefined
         }:undefined;
-        return {videoId:String(resp?.videoDetails?.videoId||currentVid),activeTrack,tracks};
+        const observedUrls:string[]=[];
+        try{
+          const entries=performance.getEntriesByType('resource');
+          for(let i=entries.length-1;i>=0&&observedUrls.length<40;i--){
+            const name=entries[i]?.name;
+            if(typeof name==='string'&&name.startsWith('https://')&&name.includes('/api/timedtext'))observedUrls.push(name);
+          }
+          observedUrls.reverse();
+        }catch{/* Resource timing can be unavailable. The original tracks still work. */}
+        return {videoId:String(resp?.videoDetails?.videoId||currentVid),activeTrack,tracks,observedUrls};
       }
     }).catch(()=>[]);
     return res?.[0]?.result??{videoId:'',tracks:[]};

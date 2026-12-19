@@ -1,6 +1,6 @@
 {
   "name": "si-translate",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
@@ -12,7 +12,8 @@
     "verify:release": "node scripts/verify-release.mjs",
     "test": "node --import tsx --test tests/*.test.ts",
     "test:browser": "node tests/browser.mjs",
-    "test:speech": "node tests/speech-browser.mjs"
+    "test:speech": "node tests/speech-browser.mjs",
+    "test:smoke": "node scripts/smoke-sites.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.287",

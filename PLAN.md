@@ -145,3 +145,44 @@
    - `pnpm.cmd run test:speech` 全程 `--mute-audio` 静音全部通过（含跨标签页操作网站字幕不误杀实时语音、同页 `#hash` 变化不断开语音识别）。
 4. **Git 工作区合规性**：
    - 不提交、不推送任何代码（`git log` HEAD 不变），不提交密钥、构建产物或测试配置目录。
+
+
+---
+
+## 六、遗留风险根治规划（v0.11.2 增量迭代）
+
+针对 `v0.11.1` 交付后识别出的两项技术遗留风险（Cloudflare KV 跨边缘节点并发席位竞态、第三方视频站点 `timedtext` PO-Token/多格式与新版播放器 DOM 结构演进风险），制定 **`v0.11.2`（PATCH）** 根治方案如下：
+
+### 6.1 风险一：许可证跨边缘节点强一致席位控制（`server/license-worker.mjs`）
+1. **引入 Cloudflare Durable Object 强一致协调器（`export class LicenseSeatCoordinator`）**：
+   - 在 `server/license-worker.mjs` 中新增具名导出 `LicenseSeatCoordinator`（兼容 `constructor(ctx, env)` 的 `ctx.storage` / `state.storage`，单实例内串行化所有请求），保留原有默认导出 `worker.fetch`。
+   - 当绑定 `env.LICENSES_DO` 时，按 `provider + ':' + sha256(cleanCode)` 路由至全球唯一 Durable Object 实例：
+     - **`kv` 订单模式**：先从 `LICENSES_KV` 读取 `order:<code>` 校验 `validLicense(raw, nowSec)`（失败立即 403，不写入任何状态）；在 DO 强一致事务存储中维护已绑定 `devices` 与 `orderEpoch`（支持 KV 中 `resetEpoch` 重置席位及 `revokedDevices` 撤销指定设备），严格原子校验 `devices.includes(deviceId) || devices.length < seats`，持久化至 DO 存储后再尽力回写 `LICENSES_KV` 以便后台查阅。
+     - **`lemonsqueezy` 模式**：在 DO 强一致存储中按 `bind:<store>:<deviceId>` 缓存激活凭证并全局合并跨地域并发请求，确保全球任意边缘节点对同一 `(code, deviceId)` 最多仅向 Lemon Squeezy 发起 1 次上游激活请求（若同时绑定 `LICENSES_KV` 则同步回写 `ls_bind:...`）。
+2. **加固无 DO 的纯 KV 回退路径**：
+   - 当未绑定 `LICENSES_DO` 仅使用 `LICENSES_KV` 时，为 `kv` 订单分支补充实例内按 `order:<code>` 的串行 Promise 锁，消除单实例内并发读写覆盖。
+3. **补充部署配置模板与跨实例并发单测**：
+   - 新增 `server/wrangler.toml.example`（展示 `LICENSES_DO` Durable Object 绑定、SQLite 类迁移与 `LICENSES_KV` 配置示例，不含任何真实密钥或账号 ID）。
+   - 在 `tests/license-worker.test.ts` 中模拟**多边缘节点（KV 延迟最终一致 + 共享 `LICENSES_DO`）高并发激活不同设备与同一设备**，断言绝不超发席位且支持 `resetEpoch` / `revokedDevices`，并覆盖纯 KV 模式的单实例并发锁。
+
+### 6.2 风险二：视频站点字幕接口（PO-Token / WebVTT）与多代播放器 DOM 弹性适配 + 静音冒烟脚本
+1. **YouTube `timedtext` PO-Token（`pot`）采集补全与 `WEBVTT` 格式兜底**：
+   - `src/core/youtube-subtitles.ts`：
+     - 新增 `enrichYouTubeTracks(tracks, observedTimedTextUrls, videoId)`：严格校验 `isValidYouTubeTimedTextUrl` 及 `v === videoId`，当 `captionTracks[i].baseUrl` 缺少 `pot` 参数时，从页面 `PerformanceResourceTiming` 已观测到的同视频 `/api/timedtext` 请求中安全提取 `pot`（及 `potc`）补全至轨道 URL；
+     - 新增 `withVttFormat(baseUrl)`（`fmt=vtt`），并在 `parseYouTubeTimedText` 中支持解析 `WEBVTT` 字幕轴（兼容 `HH:MM:SS.mmm` 与 `MM:SS.mmm` 时间戳，剥离提示设置、内联时间标签与实体编码），与 `json3`、`<text>` XML、`srv3` `<p>` XML 形成四重格式兼容。
+   - `src/background.ts`（`video:youtube-tracks`，`MAIN` world）：安全读取 `performance.getEntriesByType('resource')` 中最近的 `https://.../api/timedtext` URL 列表（上限 40 条）随轨道元数据返回。
+   - `src/video.ts`（`loadYouTubeTimeline`）：先执行 `enrichYouTubeTracks` 再选轨；在共享 4.5 秒超时预算内依次尝试 `json3` -> 原始 `baseUrl` -> `vtt`，仍无结果则无缝回退可见 DOM 字幕模式。
+2. **三站多代播放器控制栏与字幕选择器矩阵收敛（`src/core/player.ts`、`src/player-controls.ts`、`src/video.ts`）**：
+   - 在 `src/core/player.ts` 集中导出控制栏与可见字幕选择器（不触碰 `content.ts` 以保持普通页面脚本轻量）：
+     - **YouTube**：兼容新版 Delhi 分区控制栏（`.ytp-right-controls-left`）与经典 `.ytp-right-controls`，字幕支持 `.caption-visual-line` 与 `.ytp-caption-segment, .ytp-caption-window-container [class*="caption-segment"]`；
+     - **B 站**：除主站 `.bpx-player-*` / `.bili-subtitle-x-*` 外，新增**番剧/影视 Squirtle 播放器**（控制栏 `.squirtle-controller-wrap-right`、字幕 `.squirtle-subtitle-item-text`）及旧版 `.bilibili-player-video-*` 兼容；
+     - **Twitch**：控制栏兼容 `.player-controls__right-control-group` 与 `[data-a-target="player-controls"] [class*="right-control-group"]`；字幕提取支持无内层 `<span>` 的直接 `<div>` 文本容器，并按**可见叶子节点去重**（父子同时匹配时仅取最内层可见节点，杜绝重复拼接）。
+3. **新增全程静音多变体契约与可选在线冒烟脚本（`scripts/smoke-sites.mjs`）**：
+   - 在 `package.json` 新增 `"test:smoke": "node scripts/smoke-sites.mjs"`：
+     - **全程强制 `--mute-audio`**，使用独立临时浏览器目录，绝不播放声音、绝不触碰用户日常浏览器或系统音量；
+     - **离线多代 DOM 契约套件（默认必跑且必须 100% 通过）**：自动校验 YouTube Delhi 控制栏 + `pot` 补全 `WEBVTT` 预译、B 站番剧 Squirtle 控制栏挂载与字幕翻译、Twitch 无 `<span>` 容器单行去重翻译；
+     - **可选真实公网探测（传入 `--live` 或 `SITRANSLATE_LIVE_SMOKE=1` 时启用）**：在 12 秒超时与 `--mute-audio` 下访问公开页面检测选择器存活与零崩溃；**严格合规红线**：若遇网络不可达、403/429、登录墙或任何 CAPTCHA / 反爬挑战，**严禁尝试绕过、点击或等待挑战**，立即中止该站点探测并在 `artifacts/smoke-sites.json` 中记录 `skipped_or_gated`。
+
+### 6.3 版本与验收门禁（`v0.11.2`）
+- 同步版本号至 `0.11.2`：`package.json`、`public/manifest.json`（零新增权限）、`options.html`、`CHANGELOG.md`，并更新 `DESIGN.md`、`README.md`、`VERIFICATION.md`、`docs/player-controls.md`。
+- 验收门禁：`pnpm.cmd run check`、`pnpm.cmd test`、`pnpm.cmd run build -- --zip`、`pnpm.cmd run verify:release -- --check-dist`、`pnpm.cmd run build:pro -- --zip`、`pnpm.cmd run verify:release -- --check-dist`、`pnpm.cmd run build`、`pnpm.cmd run test:browser`、`pnpm.cmd run test:speech`、`pnpm.cmd run test:smoke` 全部退出码为 `0`；工作区保留未提交状态交由技术负责人审查后统一提交推送。

@@ -1,0 +1,21 @@
+# Copy to wrangler.toml, replace the namespace placeholder and configure the
+# signing secret separately with wrangler secret put ED25519_PRIVATE_KEY_PKCS8_B64.
+name = "si-translate-license"
+main = "license-worker.mjs"
+compatibility_date = "2026-01-01"
+
+[[kv_namespaces]]
+binding = "LICENSES_KV"
+id = "<YOUR_KV_NAMESPACE_ID>"
+
+[[durable_objects.bindings]]
+name = "LICENSES_DO"
+class_name = "LicenseSeatCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LicenseSeatCoordinator"]
+
+# [vars]
+# ALLOWED_ORIGIN = "chrome-extension://<YOUR_EXTENSION_ID>"
+# LEMONSQUEEZY_STORE_ID = "<YOUR_STORE_ID>"

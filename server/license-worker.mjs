@@ -4,13 +4,10 @@
  * Supports both overseas (Lemon Squeezy License API) and domestic (Mianbaoduo / custom order keys in KV).
  * Signs an Ed25519 offline token `SI1.<base64url(payload)>.<base64url(sig)>` verified locally in the extension.
  *
- * Production hardening note:
- *   - For high-concurrency seat enforcement, back device binding with a Cloudflare Durable Object or D1 transaction
- *     instead of eventually-consistent KV read-modify-write, and enable Cloudflare Rate Limiting / Turnstile.
- *
  * Environment bindings required in Wrangler:
  *   - ED25519_PRIVATE_KEY_PKCS8_B64  (secret: base64 or PEM PKCS8 Ed25519 private key)
- *   - LICENSES_KV                     (Cloudflare KV namespace for order activation & device seat tracking)
+ *   - LICENSES_KV                     (required for orders, optional mirror for Lemon Squeezy)
+ *   - LICENSES_DO                     (bind LicenseSeatCoordinator for cross-edge seat enforcement)
  *   - ALLOWED_ORIGIN                  (optional: e.g. chrome-extension://<your-id>, defaults to *)
  *   - LEMONSQUEEZY_STORE_ID           (optional: store ID for Lemon Squeezy validation)
  */
@@ -98,28 +95,127 @@ async function verifyLemonSqueezy(licenseKey, instanceName, expectedStoreId) {
   };
 }
 
-// Coalesce simultaneous retries on this isolate. KV handles subsequent requests.
-const activations = new WeakMap();
-async function activateLemon(code, deviceId, env, nowSec) {
-  const kv = env.LICENSES_KV, store = String(env.LEMONSQUEEZY_STORE_ID ?? '');
-  if (!kv) return verifyLemonSqueezy(code, deviceId, store);
+async function sha256(code) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code));
-  const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
-  const key = 'ls_bind:' + hash + ':' + deviceId;
-  let pending = activations.get(kv);
-  if (!pending) activations.set(kv, pending = new Map());
-  const binding = store + ':' + key;
-  if (pending.has(binding)) return pending.get(binding);
-  const activation = (async () => {
-    const cached = await kv.get(key, 'json');
-    if (cached?.ok === true && cached.store === store && cached.id && validLicense(cached, nowSec)) return cached;
-    const meta = await verifyLemonSqueezy(code, deviceId, store);
-    if (meta.ok && validLicense(meta, nowSec)) await kv.put(key, JSON.stringify({ ...meta, store }));
-    return meta;
-  })();
-  pending.set(binding, activation);
-  try { return await activation; }
-  finally { pending.delete(binding); }
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+const denied = { ok: false, status: 403, error: '激活码无效、已过期或已达设备上限。' };
+
+// The DO is authoritative. A failed KV mirror write must never consume another seat on retry.
+async function writeKv(kv, key, value, bestEffort) {
+  if (!kv) return;
+  try { await kv.put(key, JSON.stringify(value)); }
+  catch (error) { if (!bestEffort) throw error; }
+}
+
+async function bindOrder({ code, deviceId }, kv, storage) {
+  const key = 'order:' + code;
+  const raw = await kv.get(key, 'json');
+  if (!validLicense(raw, nowSeconds())) return denied;
+
+  const previous = await storage?.get('seats');
+  const epoch = raw.resetEpoch ?? 0;
+  if (!Number.isSafeInteger(epoch) && typeof epoch !== 'string') return denied;
+  const orderEpoch = String(epoch);
+  const reset = previous && previous.orderEpoch !== orderEpoch;
+  // Never reopen seats on a stale read of an older reset counter.
+  if (reset && Number(orderEpoch) < Number(previous.orderEpoch)) return denied;
+  const initial = previous ? (reset ? [] : previous.devices) : raw.devices;
+  const revoked = new Set(Array.isArray(raw.revokedDevices) ? raw.revokedDevices : []);
+  const devices = Array.isArray(initial) ? initial.filter(d => typeof d === 'string' && !revoked.has(d)) : [];
+  const seats = Math.max(1, Math.min(100, Math.floor(Number(raw.seats) || 3)));
+  const bound = devices.includes(deviceId);
+  const allowed = !revoked.has(deviceId) && (bound || devices.length < seats);
+  const changed = reset || devices.length !== (initial?.length ?? 0) || (allowed && !bound);
+  if (allowed && !bound) devices.push(deviceId);
+  if (storage && (!previous || changed)) await storage.put('seats', { devices, orderEpoch });
+  if (changed) await writeKv(kv, key, { ...raw, devices }, Boolean(storage));
+  if (!allowed) return denied;
+  return {
+    ok: true, id: cleanId(raw.id, 'ord-' + code.slice(0, 12)),
+    plan: raw.plan, exp: raw.exp ?? undefined, seats,
+    email: typeof raw.email === 'string' ? raw.email.trim().slice(0, 160) : undefined
+  };
+}
+
+async function activateLemon({ code, deviceId, hash }, env, storage) {
+  const kv = env.LICENSES_KV, store = String(env.LEMONSQUEEZY_STORE_ID ?? '');
+  const key = 'bind:' + store + ':' + deviceId;
+  const mirrorKey = 'ls_bind:' + hash + ':' + deviceId;
+  const binding = await storage?.get(key);
+  const cached = binding ?? await kv?.get(mirrorKey, 'json');
+  if (cached?.ok === true && cached.store === store && cached.id && validLicense(cached, nowSeconds())) {
+    if (storage && !binding) await storage.put(key, cached);
+    return cached;
+  }
+  const meta = await verifyLemonSqueezy(code, deviceId, store);
+  if (meta.ok && validLicense(meta, nowSeconds())) {
+    const value = { ...meta, store };
+    if (storage) await storage.put(key, value);
+    await writeKv(kv, mirrorKey, value, Boolean(storage));
+  }
+  return meta;
+}
+
+// Orders queue distinct callers. Duplicate Lemon requests share the same result, including failures.
+const pendingByNamespace = new WeakMap();
+async function runPending(pending, key, work, share) {
+  const previous = pending.get(key);
+  if (share && previous) return previous;
+  const result = previous ? previous.then(work, work) : work();
+  pending.set(key, result);
+  try { return await result; }
+  finally { if (pending.get(key) === result) pending.delete(key); }
+}
+
+export class LicenseSeatCoordinator {
+  constructor(ctx, env) {
+    if (!ctx.storage) throw new Error('Missing Durable Object storage');
+    this.storage = ctx.storage;
+    this.env = env;
+    this.tail = Promise.resolve();
+    this.activations = new Map();
+  }
+
+  // Only the Worker binding can reach this handler. Keep external I/O inside the per-code queue.
+  async fetch(request) {
+    const input = await request.json();
+    const lemon = input.provider === 'lemonsqueezy';
+    const enqueue = () => {
+      const result = this.tail.then(() => lemon
+        ? activateLemon(input, this.env, this.storage)
+        : bindOrder(input, this.env.LICENSES_KV, this.storage));
+      this.tail = result.then(() => {}, () => {});
+      return result;
+    };
+    const meta = await (lemon ? runPending(this.activations, input.deviceId, enqueue, true) : enqueue());
+    return Response.json(meta, { status: meta.ok ? 200 : meta.status ?? 403 });
+  }
+}
+
+async function activate(provider, code, deviceId, env) {
+  const ns = env.LICENSES_DO, kv = env.LICENSES_KV;
+  if (ns != null && (typeof ns.idFromName !== 'function' || typeof ns.get !== 'function')) {
+    throw new Error('Invalid license coordinator binding');
+  }
+  const lemon = provider === 'lemonsqueezy';
+  const hash = ns || lemon ? await sha256(code) : undefined;
+  const input = { provider, code, deviceId, hash };
+  if (ns) {
+    const stub = ns.get(ns.idFromName(provider + ':' + hash));
+    const response = await stub.fetch(new Request('https://license.internal/activate', {
+      method: 'POST', body: JSON.stringify(input)
+    }));
+    return response.json();
+  }
+  if (!kv) return activateLemon(input, env);
+  let pending = pendingByNamespace.get(kv);
+  if (!pending) pendingByNamespace.set(kv, pending = new Map());
+  if (!lemon) return runPending(pending, 'order:' + code, () => bindOrder(input, kv), false);
+  const key = 'ls:' + (env.LEMONSQUEEZY_STORE_ID ?? '') + ':' + hash + ':' + deviceId;
+  return runPending(pending, key, () => activateLemon(input, env), true);
 }
 
 export default {
@@ -159,37 +255,9 @@ export default {
       }
       // Validate the key before consuming a seat.
       const key = await getSigningKey(env?.ED25519_PRIVATE_KEY_PKCS8_B64);
-      const nowSec = Math.floor(Date.now() / 1000);
-      let meta;
-      if (provider === 'lemonsqueezy') {
-        meta = await activateLemon(cleanCode, deviceId, env, nowSec);
-      } else {
-        // Domestic order key stored in KV: key = `order:<code>`, value = JSON { id, plan, exp?, seats, devices: [], email? }
-        const raw = await env.LICENSES_KV.get(`order:${cleanCode}`, 'json');
-        if (!validLicense(raw, nowSec)) {
-          return new Response(JSON.stringify({ ok: false, error: '激活码无效、已过期或已达设备上限。' }), { status: 403, headers });
-        }
-        const { plan, exp } = raw;
-        const devices = Array.isArray(raw.devices) ? raw.devices.filter(d => typeof d === 'string') : [];
-        const seats = Math.max(1, Math.min(100, Number(raw.seats) || 3));
-        if (!devices.includes(deviceId)) {
-          if (devices.length >= seats) {
-            return new Response(JSON.stringify({ ok: false, error: '激活码无效、已过期或已达设备上限。' }), { status: 403, headers });
-          }
-          devices.push(deviceId);
-          await env.LICENSES_KV.put(`order:${cleanCode}`, JSON.stringify({ ...raw, devices }));
-        }
-        meta = {
-          ok: true,
-          id: cleanId(raw.id, `ord-${cleanCode.slice(0, 12)}`),
-          plan,
-          exp: exp ?? undefined,
-          seats,
-          email: typeof raw.email === 'string' ? raw.email.trim().slice(0, 160) : undefined
-        };
-      }
-
-      if (!meta.ok || !validLicense(meta, Math.floor(Date.now() / 1000))) {
+      const meta = await activate(provider, cleanCode, deviceId, env);
+      const nowSec = nowSeconds();
+      if (!meta.ok || !validLicense(meta, nowSec)) {
         return new Response(JSON.stringify({ ok: false, error: meta.error ?? '激活码已过期或有效期异常。' }), { status: meta.status ?? 403, headers });
       }
 

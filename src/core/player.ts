@@ -1,6 +1,80 @@
 import type {CaptionStyle} from './caption-layout';
+import {subtitleText} from './subtitles';
 
 export type PlayerSite = 'youtube' | 'bilibili' | 'twitch';
+
+export const YOUTUBE_PLAYER = '#movie_player, .html5-video-player';
+export const YOUTUBE_DELHI_BAR = '#movie_player .ytp-right-controls-left, .html5-video-player .ytp-right-controls-left';
+export const PLAYER_CONTROL_BARS = {
+  youtube: YOUTUBE_DELHI_BAR + ', #movie_player .ytp-right-controls, .html5-video-player .ytp-right-controls',
+  bilibili: '.bpx-player-control-bottom-right, .squirtle-controller-wrap-right, .bilibili-player-video-control-bottom-right, .web-player-controller-wrap .right-area',
+  twitch: '.player-controls__right-control-group, [data-a-target="player-controls"] [class*="right-control-group"]'
+};
+
+export function isYouTubeControlBar(el: Element): boolean {
+  return el.matches('.ytp-right-controls, .ytp-right-controls-left');
+}
+
+const twitchContainer = ':is([data-a-target="player-captions-container"], .player-captions-container)';
+export const CAPTION_SELECTORS = {
+  youtube: '.ytp-caption-segment, .ytp-caption-window-container [class*="caption-segment"]',
+  bilibili: '.bpx-player-subtitle-panel-text, .bili-subtitle-x-subtitle-panel-text, .squirtle-subtitle-item-text, .bilibili-player-video-subtitle-item-text',
+  twitch: twitchContainer + ', ' + twitchContainer + ' :is(div, span)'
+};
+export const YOUTUBE_VISUAL_LINE = '.caption-visual-line';
+
+function visible(el: Element) {
+  return el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+}
+
+// Caption containers and their children can both expose the same rendered text.
+function visibleLeaves(root: ParentNode, selector: string) {
+  const nodes = [...root.querySelectorAll<HTMLElement>(selector)].filter(visible);
+  const leaves = new Set(nodes);
+  for (const node of nodes) {
+    for (let parent = node.parentElement; parent && parent !== root; parent = parent.parentElement) {
+      leaves.delete(parent);
+    }
+  }
+  return [...leaves];
+}
+
+function joinSegments(parts: string[]) {
+  let out = '';
+  for (const raw of parts) {
+    if (/[A-Za-z0-9]$/.test(out) && /^[A-Za-z0-9]/.test(raw)) out += ' ';
+    out += raw;
+  }
+  return subtitleText(out);
+}
+
+export function readSiteCaptionLines(site: PlayerSite, root: ParentNode): string[] {
+  const selector = CAPTION_SELECTORS[site];
+  if (site !== 'youtube') return visibleLeaves(root, selector).map(el => subtitleText(el.innerText)).filter(Boolean);
+
+  const visualLines = [...root.querySelectorAll<HTMLElement>(YOUTUBE_VISUAL_LINE)].filter(visible);
+  if (visualLines.length) {
+    return visualLines.map(line => {
+      const parts = visibleLeaves(line, selector);
+      return parts.length ? joinSegments(parts.map(el => el.innerText)) : subtitleText(line.innerText);
+    }).filter(Boolean);
+  }
+  // Older players only expose positioned segments. Group those on the same baseline.
+  const lines: string[] = [];
+  let group: string[] = [], lastTop = Number.NaN, lastHeight = 0;
+  for (const segment of visibleLeaves(root, selector)) {
+    const rect = segment.getBoundingClientRect();
+    if (Math.abs(rect.top - lastTop) > Math.max(8, lastHeight * 0.6)) {
+      lines.push(joinSegments(group));
+      group = [];
+    }
+    group.push(segment.innerText);
+    lastTop = rect.top;
+    lastHeight = rect.height;
+  }
+  lines.push(joinSegments(group));
+  return lines.filter(Boolean);
+}
 
 export interface PlayerState {
   speech: {state:string;message:string;needsActivation?:boolean};

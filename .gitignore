@@ -6,3 +6,7 @@ artifacts/
 *.zip
 *.log
 scratch/
+server/wrangler.toml
+server/.wrangler/
+server/.dev.vars*
+server/.env*
