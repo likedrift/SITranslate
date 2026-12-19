@@ -5,6 +5,7 @@ import type {CaptionLayout} from '../core/caption-layout';
 import {activeGlossary,hasSceneContent,resolveEffectiveContext,type ContextDraft,type GlossaryStore,type PageContextEntry} from '../core/glossary';
 import {PAUSE_SCROLL_POPUP_NOTE,STREAM_OFF_WARNING} from '../core/live-hints';
 el('caption-pause-note').textContent=PAUSE_SCROLL_POPUP_NOTE;
+let speechProfileId:string|undefined;
 let settings:Settings;let busy=false;let currentTab:chrome.tabs.Tab|undefined;
 const IDLE_VIDEO_COPY='有字幕的视频可开启翻译。';
 function setBadge(id:string,text:string,live=false){
@@ -28,7 +29,7 @@ async function refreshSelection(){
 function error(text:string){el('error').textContent=text;el('error').hidden=!text;const needKey=/API Key/.test(text);el('setup-row').hidden=!needKey;el('setup-action').hidden=!needKey;}
 function openFold(id:string){const node=el(id) as HTMLDetailsElement;if(!node.open)node.open=true;}
 function paintStreamWarning(){
-  const profile=settings?.profiles.find(p=>p.id===value('profile'));
+  const profile=settings?.profiles.find(p=>p.id===speechProfileId)??settings?.profiles.find(p=>p.id===value('profile'));
   const node=el('speech-stream-warning');
   const off=!!profile&&profile.stream===false;
   node.hidden=!off;node.textContent=off?STREAM_OFF_WARNING:'';
@@ -123,7 +124,8 @@ async function init(){
   [currentTab]=await chrome.tabs.query({active:true,currentWindow:true});
   void paintShortcut();
   languageOptions(el<HTMLSelectElement>('target'));
-  const [loadedSettings,localFlags]=await Promise.all([rpc<Settings>('settings:get'),chrome.storage.local.get('onboardingPending')]);
+  const [loadedSettings,localFlags]=await Promise.all([rpc<Settings>('settings:get'),chrome.storage.local.get(['onboardingPending','speechSettings'])]);
+  speechProfileId=localFlags.speechSettings?.profileId;
   syncSettingsUI(loadedSettings);
   const active=settings.profiles.find(p=>p.id===settings.activeProfileId);
   if(!active?.apiKey){
@@ -137,7 +139,9 @@ async function init(){
   await refreshContext();
   paintCaption(await rpc<CaptionLayout>('caption:get'));
 }
-chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='session'&&changes.pageContexts)void refreshContext();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.glossaryStore?.newValue){currentGlossaryStore=changes.glossaryStore.newValue;paintContext();}if(area==='local'&&changes.settings?.newValue){syncSettingsUI(changes.settings.newValue);}});
+chrome.storage.onChanged.addListener((changes,area)=>{
+  if(area==='local'&&changes.speechSettings){speechProfileId=changes.speechSettings.newValue?.profileId;paintStreamWarning();}
+  if(area==='session'&&Object.keys(changes).some(key=>key.startsWith('page:')))void refresh();if(area==='session'&&changes.pageContexts)void refreshContext();if(area==='local'&&changes.selectionOrigins)void refreshSelection();if(area==='local'&&changes.captionLayout)paintCaption(changes.captionLayout.newValue);if(area==='local'&&changes.glossaryStore?.newValue){currentGlossaryStore=changes.glossaryStore.newValue;paintContext();}if(area==='local'&&changes.settings?.newValue){syncSettingsUI(changes.settings.newValue);}});
 chrome.permissions.onAdded.addListener(()=>void refreshSelection());
 chrome.permissions.onRemoved.addListener(()=>void refreshSelection());
 void init().catch(err=>error(err.message));

@@ -1,5 +1,5 @@
 import {LIVE_CONTEXT_CHARS} from './live-translate';
-export interface SpeechPiece {id:string;order:number;text:string;final:boolean;at:number;context?:string;traceId?:string;sourceEndAt?:number;parts?:SpeechPiece[]}
+export interface SpeechPiece {id:string;order:number;text:string;final:boolean;at:number;context?:string;traceId?:string;sourceEndAt?:number;startMs?:number;endMs?:number;parts?:SpeechPiece[]}
 interface Emitted {text:string;end:number;confirmed:boolean}
 interface Item {text:string;final:boolean;lastAt:number;emitted:Emitted[];base:number}
 interface Chunk {text:string;complete:boolean;end:number}
@@ -204,7 +204,7 @@ function flattenPieces(queue:SpeechPiece[]){
 function mergeParts(parts:SpeechPiece[]):SpeechPiece{
   const first=parts[0],last=parts[parts.length-1],sourceEndAt=[...parts].reverse().find(part=>part.sourceEndAt!==undefined)?.sourceEndAt;
   // order is the last fragment so a displayed group moves the cursor past every included line.
-  return {id:first.id,order:last.order,text:joinPieceText(parts),final:parts.every(part=>part.final),at:Math.min(...parts.map(part=>part.at)),context:first.context,traceId:first.traceId,...(sourceEndAt!==undefined?{sourceEndAt}:{}),parts:parts.map(part=>({...part,parts:undefined}))};
+  return {id:first.id,order:last.order,startMs:first.startMs,endMs:last.endMs,text:joinPieceText(parts),final:parts.every(part=>part.final),at:Math.min(...parts.map(part=>part.at)),context:first.context,traceId:first.traceId,...(sourceEndAt!==undefined?{sourceEndAt}:{}),parts:parts.map(part=>({...part,parts:undefined}))};
 }
 function canAppend(group:SpeechPiece[],piece:SpeechPiece){
   const last=group[group.length-1],newest=Math.max(piece.at,...group.map(part=>part.at)),oldest=Math.min(piece.at,...group.map(part=>part.at));

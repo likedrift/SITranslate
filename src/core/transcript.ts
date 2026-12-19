@@ -72,90 +72,166 @@ export function createSession(input: {
   };
 }
 
+type TranscriptInput = { id?: string; startMs: number; endMs?: number; source: string; translation: string; now?: number };
+interface EntryIndex {
+  byId: Map<string, TranscriptEntry>;
+  bytes: number;
+}
+type EntryIndexes = WeakMap<TranscriptEntry[], EntryIndex>;
+
+// JSON escapes a UTF-16 unit to at most six bytes (\u0000, lone surrogates).
+// 256 per object covers keys, punctuation, separators and up to four 25-byte numbers.
+function entryBound(e: TranscriptEntry): number {
+  return 256 + 6 * (e.id.length + e.source.length + e.translation.length);
+}
+
+function indexFor(indexes: EntryIndexes, entries: TranscriptEntry[]): EntryIndex {
+  let index = indexes.get(entries);
+  if (!index || index.byId.size !== entries.length) {
+    index = {byId: new Map(), bytes: 0};
+    for (const entry of entries) {
+      index.byId.set(entry.id, entry);
+      index.bytes += entryBound(entry);
+    }
+    indexes.set(entries, index);
+  }
+  return index;
+}
+
+/** One recorder owns all entry mutations in the worker. Build indexes once after restore.
+ * Standalone callers can still pass arbitrary mutable arrays without relying on cached sizes.
+ */
+export function createTranscriptRecorder() {
+  const indexes: EntryIndexes = new WeakMap();
+  return (sessions: TranscriptSession[], session: TranscriptSession, input: TranscriptInput, maxBytes = MAX_TRANSCRIPT_BYTES) => {
+    recordTranscriptEntry(session, input, indexFor(indexes, session.entries));
+    return upsertTranscriptSession(sessions, session, maxBytes, indexes);
+  };
+}
+
 /**
  * Appends or merges a translated caption into a bounded timeline session.
  * Rolling caption revisions with the same ID or overlapping prefix within 4s coalesce instead of duplicating.
  */
 export function recordTranscriptEntry(
   session: TranscriptSession,
-  input: { id?: string; startMs: number; endMs?: number; source: string; translation: string; now?: number }
+  input: TranscriptInput,
+  tracked?: EntryIndex
 ): TranscriptEntry {
   const now = input.now ?? Date.now();
   const source = input.source.replace(/\s+/g, ' ').trim().slice(0, 2000);
   const translation = input.translation.replace(/\s+/g, ' ').trim().slice(0, 4000);
   const startMs = Math.max(0, Math.floor(Number.isFinite(input.startMs) ? input.startMs : 0));
   const defaultEnd = startMs + Math.min(8000, Math.max(1800, translation.length * 140));
-  const endMs = Math.max(startMs + 500, Math.floor(Number.isFinite(input.endMs) ? input.endMs! : defaultEnd));
+  const endMs = Math.max(startMs + 1, Math.floor(Number.isFinite(input.endMs) ? input.endMs! : defaultEnd));
   const id = capId(input.id, `${startMs}-${session.entries.length + 1}`);
 
-  let byId: TranscriptEntry | undefined;
-  for (let i = session.entries.length - 1; i >= 0; i--) {
-    if (session.entries[i].id === id) { byId = session.entries[i]; break; }
-  }
+  const entries = session.entries;
+  const byId = tracked ? tracked.byId.get(id) : entries.find(e => e.id === id);
   if (byId) {
+    const oldBytes = entryBound(byId);
+    const offset = byId.seq - entries[0].seq;
+    const i = entries[offset] === byId ? offset : entries.indexOf(byId);
     byId.source = source || byId.source;
     byId.translation = translation || byId.translation;
     byId.endMs = Math.max(byId.endMs, endMs);
-    byId.updatedAt = now;
-    session.updatedAt = now;
+    clampEnd(byId, entries[i + 1]);
+    byId.updatedAt = session.updatedAt = now;
+    if (tracked) tracked.bytes += entryBound(byId) - oldBytes;
     return byId;
   }
 
   const last = session.entries.at(-1);
   if (
-    last &&
-    Math.abs(startMs - last.startMs) <= 4000 &&
+    last && !input.id &&
+    startMs >= last.startMs && startMs - last.startMs <= 4000 &&
     ((source && (source === last.source || (last.source.length >= 6 && source.startsWith(last.source)))) ||
       (translation && translation === last.translation))
   ) {
+    const oldBytes = entryBound(last);
     if (source.length >= last.source.length) last.source = source;
     if (translation) last.translation = translation;
     last.endMs = Math.max(last.endMs, endMs);
     last.updatedAt = now;
     session.updatedAt = now;
+    if (tracked) tracked.bytes += entryBound(last) - oldBytes;
     return last;
   }
 
-  // Clamp previous cue's endMs so SRT/VTT cues never awkwardly overlap.
-  if (last && last.endMs > startMs && startMs > last.startMs) {
-    last.endMs = Math.max(last.startMs + 400, startMs - 40);
+  // Seeking can finish a batch before cues already on the timeline. Insert after equal starts.
+  let index = entries.length;
+  if (last && startMs < last.startMs) {
+    let low = 0, high = index;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (entries[mid].startMs <= startMs) low = mid + 1;
+      else high = mid;
+    }
+    index = low;
   }
-
-  const entry: TranscriptEntry = {
-    id,
-    seq: (last?.seq ?? 0) + 1,
-    startMs,
-    endMs,
-    source,
-    translation,
-    updatedAt: now
-  };
-  session.entries.push(entry);
-  if (session.entries.length > MAX_TRANSCRIPT_ENTRIES) {
-    session.entries.splice(0, session.entries.length - MAX_TRANSCRIPT_ENTRIES);
+  const seq = (entries[0]?.seq ?? 1) + index;
+  const entry: TranscriptEntry = {id, seq, startMs, endMs, source, translation, updatedAt: now};
+  entries.splice(index, 0, entry);
+  for (let i = index; i < entries.length; i++) {
+    const cue = entries[i], prev = entries[i - 1];
+    cue.seq = seq + i - index;
+    if (prev && cue.startMs <= prev.startMs) {
+      cue.startMs = prev.startMs + 1;
+      cue.endMs = Math.max(cue.startMs + 1, cue.endMs);
+    }
+    if (prev) clampEnd(prev, cue);
+  }
+  if (tracked) {
+    tracked.byId.set(id, entry);
+    tracked.bytes += entryBound(entry);
+  }
+  if (entries.length > MAX_TRANSCRIPT_ENTRIES) {
+    const removed = entries.splice(0, entries.length - MAX_TRANSCRIPT_ENTRIES);
+    if (tracked) for (const old of removed) {
+      tracked.byId.delete(old.id);
+      tracked.bytes -= entryBound(old);
+    }
   }
   session.updatedAt = now;
   return entry;
 }
 
-export function enforceTranscriptBudget(sessions: TranscriptSession[], maxBytes = MAX_TRANSCRIPT_BYTES): TranscriptSession[] {
-  const list = sessions.slice(0, MAX_TRANSCRIPT_SESSIONS);
-  const byteSize = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
-  while (list.length > 1 && byteSize(list) > maxBytes) {
-    list.pop();
-  }
-  if (list.length === 1 && byteSize(list) > maxBytes) {
-    const active = list[0];
-    while (active.entries.length > 1 && byteSize(list) > maxBytes) {
-      active.entries.splice(0, Math.max(1, Math.floor(active.entries.length * 0.15)));
-    }
-  }
-  return list;
+function clampEnd(cue: TranscriptEntry, next?: TranscriptEntry) {
+  if (next && cue.endMs > next.startMs) cue.endMs = Math.max(cue.startMs + 1, next.startMs - 40);
 }
 
-export function upsertTranscriptSession(sessions: TranscriptSession[], current: TranscriptSession, maxBytes = MAX_TRANSCRIPT_BYTES): TranscriptSession[] {
+// At most ten session headers and ten running bounds on the normal append path.
+function withinBudget(sessions: TranscriptSession[], maxBytes: number, indexes?: EntryIndexes): boolean {
+  let bytes = 2;
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i];
+    bytes += 256 + 6 * (s.id.length + s.title.length + s.url.length + s.sourceType.length);
+    if (indexes) bytes += indexFor(indexes, s.entries).bytes;
+    else for (let j = 0; j < s.entries.length; j++) bytes += entryBound(s.entries[j]);
+    if (bytes > maxBytes) return false;
+  }
+  return bytes <= maxBytes;
+}
+
+export function enforceTranscriptBudget(sessions: TranscriptSession[], maxBytes = MAX_TRANSCRIPT_BYTES, indexes?: EntryIndexes): TranscriptSession[] {
+  const list = sessions.length > MAX_TRANSCRIPT_SESSIONS ? sessions.slice(0, MAX_TRANSCRIPT_SESSIONS) : sessions;
+  if (withinBudget(list, maxBytes, indexes)) return list;
+  const encoder = new TextEncoder();
+  const exact = list === sessions ? list.slice() : list;
+  while (encoder.encode(JSON.stringify(exact)).length > maxBytes) {
+    if (exact.length > 1) exact.pop();
+    else if (exact[0]?.entries.length > 1) {
+      const entries = exact[0].entries;
+      indexes?.delete(entries);
+      entries.splice(0, Math.max(1, Math.floor(entries.length * 0.15)));
+    } else break;
+  }
+  return exact;
+}
+
+export function upsertTranscriptSession(sessions: TranscriptSession[], current: TranscriptSession, maxBytes = MAX_TRANSCRIPT_BYTES, indexes?: EntryIndexes): TranscriptSession[] {
   const next = [current, ...sessions.filter(s => s.id !== current.id)].slice(0, MAX_TRANSCRIPT_SESSIONS);
-  return enforceTranscriptBudget(next, maxBytes);
+  return enforceTranscriptBudget(next, maxBytes, indexes);
 }
 
 function renderEntryText(entry: TranscriptEntry, mode: TranscriptExportMode): string {

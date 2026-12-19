@@ -22,7 +22,9 @@ function stripThinkBlocks(raw:string,allowUnclosed:boolean):string|undefined{
   while(true){
     const start=s.search(/<think>/i);
     if(start<0)break;
-    const end=s.indexOf('</think>',start+7);
+    const closing=/<\/think>/ig;
+    closing.lastIndex=start+7;
+    const end=closing.exec(s)?.index??-1;
     if(end<0){
       if(!allowUnclosed)return s.slice(0,start);
       // Still inside an unclosed reasoning block: suppress until </think> closes.

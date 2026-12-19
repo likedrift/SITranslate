@@ -68,22 +68,31 @@ export function selectYouTubeTrack(
   return valid.find(t => t.kind !== 'asr') ?? valid[0];
 }
 
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-      const cp = parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
-    })
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const cp = parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
-    })
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;|&#39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&nbsp;/g, ' ');
+const namedEntities: Record<string, string> = {quot:'"', apos:"'", lt:'<', gt:'>', amp:'&', nbsp:' '};
+export function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(?:#[xX]([0-9a-fA-F]+)|#(\d+)|(quot|apos|lt|gt|amp|nbsp));/g, (_, hex, dec, named) => {
+    if (named) return namedEntities[named];
+    const cp = hex ? parseInt(hex, 16) : Number(dec);
+    return cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : '';
+  });
+}
+
+export async function readTimedText(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<string> {
+  const reader = body.getReader(), decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const {done, value} = await reader.read();
+      const chunk = decoder.decode(value, {stream: !done});
+      if (text.length + chunk.length > 2_000_000) throw new Error('字幕轴过大。');
+      text += chunk;
+      if (done) return text;
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 interface RawCue {

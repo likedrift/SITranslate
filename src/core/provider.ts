@@ -61,6 +61,49 @@ export async function readSSE(response: Response, signal: AbortSignal, onText?: 
   } finally {await reader.cancel().catch(()=>{});reader.releaseLock();}
   return {content,usage,finishReason};
 }
+export async function withProviderRetry<T>(signal:AbortSignal,request:()=>Promise<T>):Promise<T>{
+  signal.throwIfAborted();
+  try{return await request();}
+  catch(error){
+    signal.throwIfAborted();
+    const delay=retryDelayMs(error,0);
+    if(delay===undefined)throw error;
+    await new Promise<void>((resolve,reject)=>{
+      const timer=setTimeout(()=>{signal.removeEventListener('abort',abort);resolve();},delay);
+      const abort=()=>{clearTimeout(timer);reject(new DOMException('已取消','AbortError'));};
+      signal.addEventListener('abort',abort,{once:true});
+    });
+    signal.throwIfAborted();
+    return request();
+  }
+}
+
+async function requestChatCompletion(profile:Profile,body:Record<string,unknown>,signal:AbortSignal,onText?:(text:string)=>void){
+  signal.throwIfAborted();
+  if(profile.disableThinking){
+    if(profile.type==='deepseek')body.thinking={type:'disabled'};
+    else body.enable_thinking=false;
+  }
+  const timeout=AbortSignal.timeout(90000);
+  const headerTimeout=new AbortController();
+  const headerTimer=setTimeout(()=>headerTimeout.abort(),25000);
+  const combined=AbortSignal.any([signal,timeout,headerTimeout.signal]);
+  let response:Response;
+  try{response=await fetch(endpointFor(profile.baseUrl).url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${profile.apiKey}`},body:JSON.stringify(body),signal:combined,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});}
+  catch(error){if(signal.aborted)throw new DOMException('已取消','AbortError');if(timeout.aborted||headerTimeout.signal.aborted)throw new ProviderError('模型响应超时。请稍后重试。');throw new ProviderError('无法连接模型服务。请检查地址、权限或网络。');}
+  finally{clearTimeout(headerTimer);}
+  if(!response.ok){const snippet=await errorSnippet(response);const messages:Record<number,string>={400:'模型或请求参数不受支持。可尝试关闭 JSON 模式、流式响应，或检查模型名称。',401:'API Key 无效，请在设置中更新。',402:'模型账户余额不足。',403:'服务拒绝访问，请检查账户与权限。',404:'接口地址或模型不存在。',429:'请求过于频繁，请稍后再试。'};if(isRateLimitPayload(response.status,snippet))throw new RateLimitError(messages[429]);throw new ProviderError(messages[response.status]??`模型服务暂不可用（${response.status}）。`,response.status>=500);}
+  let content:string,usage:Record<string,number>,finishReason:string|undefined;
+  try {
+    if(profile.stream){({content,usage,finishReason}=await readSSE(response,combined,onText));}
+    else { const raw=await boundedJson(response,combined);content=raw.choices?.[0]?.message?.content;usage=raw.usage??{};finishReason=raw.choices?.[0]?.finish_reason;if(typeof content!=='string')throw new ProviderError('模型返回了空内容。'); }
+  } catch(error) {if(signal.aborted)throw new DOMException('已取消','AbortError');if(timeout.aborted)throw new ProviderError('模型响应超时。');throw error;}
+  const tokens=(value:unknown)=>Number.isFinite(Number(value))?Math.max(0,Number(value)):0;
+  const inputTokens=tokens(usage.prompt_tokens),outputTokens=tokens(usage.completion_tokens);
+  const used={input:inputTokens,output:outputTokens,estimatedCost:(inputTokens*profile.inputPrice+outputTokens*profile.outputPrice)/1000000,requests:1};
+  return {content,usage:used,finishReason};
+}
+
 export interface ProviderAdapter { translate(profile:Profile,input:TranslationInput,signal:AbortSignal,onText?:(text:string)=>void):Promise<TranslationResult> }
 export class CompatibleAdapter implements ProviderAdapter {
   async translate(profile:Profile,input:TranslationInput,signal:AbortSignal,onText?:(text:string)=>void):Promise<TranslationResult> {
@@ -93,27 +136,8 @@ export class CompatibleAdapter implements ProviderAdapter {
       messages:[{role:'system',content:systemPrompt(input,language,plainLive)},
       {role:'user',content:JSON.stringify({blocks:input.blocks})}]};
     if(profile.jsonMode)body.response_format={type:'json_object'};
-    if(profile.disableThinking){
-      if(profile.type==='deepseek')body.thinking={type:'disabled'};
-      else body.enable_thinking=false;
-    }
-    const timeout=AbortSignal.timeout(90000);
-    const headerTimeout=new AbortController();
-    const headerTimer=setTimeout(()=>headerTimeout.abort(),25000);
-    const combined=AbortSignal.any([signal,timeout,headerTimeout.signal]);
-    let response:Response;
-    try{response=await fetch(endpointFor(profile.baseUrl).url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${profile.apiKey}`},body:JSON.stringify(body),signal:combined,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});}
-    catch(error){if(signal.aborted)throw new DOMException('已取消','AbortError');if(timeout.aborted||headerTimeout.signal.aborted)throw new ProviderError('模型响应超时。请稍后重试。');throw new ProviderError('无法连接模型服务。请检查地址、权限或网络。');}
-    finally{clearTimeout(headerTimer);}
-    if(!response.ok){const snippet=await errorSnippet(response);const messages:Record<number,string>={400:'模型或请求参数不受支持。可尝试关闭 JSON 模式、流式响应，或检查模型名称。',401:'API Key 无效，请在设置中更新。',402:'模型账户余额不足。',403:'服务拒绝访问，请检查账户与权限。',404:'接口地址或模型不存在。',429:'请求过于频繁，请稍后再试。'};if(isRateLimitPayload(response.status,snippet))throw new RateLimitError(messages[429]);throw new ProviderError(messages[response.status]??`模型服务暂不可用（${response.status}）。`,response.status>=500);}
-    let content:string,usage:Record<string,number>,finishReason:string|undefined;
-    try {
-      if(profile.stream){({content,usage,finishReason}=await readSSE(response,combined,onText));}
-      else { const raw=await boundedJson(response,combined);content=raw.choices?.[0]?.message?.content;usage=raw.usage??{};finishReason=raw.choices?.[0]?.finish_reason;if(typeof content!=='string')throw new ProviderError('模型返回了空译文。'); }
-    } catch(error) {if(signal.aborted)throw new DOMException('已取消','AbortError');if(timeout.aborted)throw new ProviderError('模型响应超时。');throw error;}
-    const tokens=(value:unknown)=>Number.isFinite(Number(value))?Math.max(0,Number(value)):0;
-    const inputTokens=tokens(usage.prompt_tokens),outputTokens=tokens(usage.completion_tokens);
-    const used={input:inputTokens,output:outputTokens,estimatedCost:(inputTokens*profile.inputPrice+outputTokens*profile.outputPrice)/1000000,requests:1};onUsage(used);
+    const {content,usage:used,finishReason}=await requestChatCompletion(profile,body,signal,onText);
+    onUsage(used);
     if(finishReason==='length')throw new IncompleteOutputError('模型输出被截断，缩小批次后仍未完成。可重试失败部分。');
     if(finishReason==='content_filter')throw new ProviderError('模型服务未返回这部分内容，原文已保留。');
     let segments;
@@ -164,72 +188,10 @@ export async function generateNotes(
       { role: 'user', content: prompt.user }
     ]
   };
-  if (profile.disableThinking) {
-    if (profile.type === 'deepseek') body.thinking = { type: 'disabled' };
-    else body.enable_thinking = false;
-  }
-  const timeout = AbortSignal.timeout(90000);
-  const headerTimeout = new AbortController();
-  const headerTimer = setTimeout(() => headerTimeout.abort(), 25000);
-  const combined = AbortSignal.any([signal, timeout, headerTimeout.signal]);
-  let response: Response;
-  try {
-    response = await fetch(endpointFor(profile.baseUrl).url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${profile.apiKey}` },
-      body: JSON.stringify(body),
-      signal: combined,
-      credentials: 'omit',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer'
-    });
-  } catch {
-    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-    if (timeout.aborted || headerTimeout.signal.aborted) throw new ProviderError('模型响应超时，请稍后重试。');
-    throw new ProviderError('无法连接模型服务，请检查地址、权限或网络。');
-  } finally {
-    clearTimeout(headerTimer);
-  }
-  if (!response.ok) {
-    const snippet = await errorSnippet(response);
-    const messages: Record<number, string> = {
-      400: '模型或请求参数不受支持，请检查模型配置。',
-      401: 'API Key 无效，请在设置中更新。',
-      402: '模型账户余额不足。',
-      403: '服务拒绝访问，请检查账户与权限。',
-      404: '接口地址或模型不存在。',
-      429: '请求过于频繁，请稍后再试。'
-    };
-    if (isRateLimitPayload(response.status, snippet)) throw new RateLimitError(messages[429]);
-    throw new ProviderError(messages[response.status] ?? `模型服务暂不可用（${response.status}）。`, response.status >= 500);
-  }
-  let content = '', usage: Record<string, number> = {}, finishReason: string | undefined;
-  try {
-    if (profile.stream) {
-      ({ content, usage, finishReason } = await readSSE(response, combined, onText));
-    } else {
-      const raw = await boundedJson(response, combined);
-      content = raw.choices?.[0]?.message?.content ?? '';
-      usage = raw.usage ?? {};
-      finishReason = raw.choices?.[0]?.finish_reason;
-    }
-  } catch (error) {
-    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-    if (timeout.aborted) throw new ProviderError('模型响应超时，请稍后重试。');
-    throw error;
-  }
+  const {content, usage, finishReason} = await withProviderRetry(signal, () =>
+    requestChatCompletion(profile, body, signal, onText));
   if (finishReason === 'content_filter') throw new ProviderError('模型服务过滤了纪要内容，未返回结果。');
   if (!content.trim()) throw new ProviderError('模型未返回有效纪要内容。');
   const noteText = finishReason === 'length' ? `${content.trim()}\n\n> 注：本段模型输出达到长度上限，已截断。` : content.trim();
-  const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
-  const inputTokens = num(usage.prompt_tokens), outputTokens = num(usage.completion_tokens);
-  return {
-    content: noteText,
-    usage: {
-      input: inputTokens,
-      output: outputTokens,
-      estimatedCost: (inputTokens * profile.inputPrice + outputTokens * profile.outputPrice) / 1_000_000,
-      requests: 1
-    }
-  };
+  return {content: noteText, usage};
 }

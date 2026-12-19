@@ -38,21 +38,43 @@ function cleanId(raw, fallback) {
   return s.length >= 3 ? s : fallback;
 }
 
-async function signPayload(payload, pkcs8B64) {
-  const key = await crypto.subtle.importKey('pkcs8', fromBase64(pkcs8B64), 'Ed25519', false, ['sign']);
+let signingKey;
+function getSigningKey(secret) {
+  if (typeof secret !== 'string' || !secret.trim()) throw new Error('Missing signing key');
+  if (signingKey?.secret !== secret) {
+    const key = crypto.subtle.importKey('pkcs8', fromBase64(secret), 'Ed25519', false, ['sign']);
+    signingKey = { secret, key };
+  }
+  return signingKey.key;
+}
+
+function validLicense(raw, nowSec) {
+  if (raw?.plan !== 'annual' && raw?.plan !== 'lifetime') return false;
+  const exp = raw.exp;
+  if (exp === undefined || exp === null) return raw.plan === 'lifetime';
+  return Number.isSafeInteger(exp) && exp > nowSec && exp <= MAX_EXP_SEC;
+}
+
+async function signPayload(payload, key) {
   const body = toBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
   const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', key, new TextEncoder().encode(`SI1.${body}`)));
   return `SI1.${body}.${toBase64Url(sig)}`;
 }
 
 async function verifyLemonSqueezy(licenseKey, instanceName, expectedStoreId) {
-  const res = await fetch('https://api.lemonsqueezy.com/v1/licenses/activate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: new URLSearchParams({ license_key: licenseKey, instance_name: instanceName })
-  });
-  const data = await res.json();
-  if (!res.ok || !data.activated) return { ok: false, error: '激活码无效、已过期或已达设备上限。' };
+  let res, data;
+  try {
+    res = await fetch('https://api.lemonsqueezy.com/v1/licenses/activate', {
+      method: 'POST',
+      signal: AbortSignal.timeout(8000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({ license_key: licenseKey, instance_name: instanceName })
+    });
+    data = await res.json();
+  } catch {
+    return { ok: false, status: 502, error: '激活服务暂时不可用，请稍后重试。' };
+  }
+  if (!res.ok || data?.activated !== true || !data.license_key?.id) return { ok: false, error: '激活码无效、已过期或已达设备上限。' };
   if (expectedStoreId && String(data.meta?.store_id) !== String(expectedStoreId)) {
     return { ok: false, error: '激活码不属于当前产品。' };
   }
@@ -68,7 +90,7 @@ async function verifyLemonSqueezy(licenseKey, instanceName, expectedStoreId) {
   }
   return {
     ok: true,
-    id: cleanId(`ls-${data.license_key?.id ?? ''}`, `ls-${licenseKey.slice(0, 12)}`),
+    id: cleanId('ls-' + data.license_key.id, 'ls-unknown'),
     plan: exp !== undefined ? 'annual' : 'lifetime',
     exp,
     seats: Math.max(1, Math.min(100, Number(data.license_key?.activation_limit) || 3)),
@@ -76,9 +98,33 @@ async function verifyLemonSqueezy(licenseKey, instanceName, expectedStoreId) {
   };
 }
 
+// Coalesce simultaneous retries on this isolate. KV handles subsequent requests.
+const activations = new WeakMap();
+async function activateLemon(code, deviceId, env, nowSec) {
+  const kv = env.LICENSES_KV, store = String(env.LEMONSQUEEZY_STORE_ID ?? '');
+  if (!kv) return verifyLemonSqueezy(code, deviceId, store);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code));
+  const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  const key = 'ls_bind:' + hash + ':' + deviceId;
+  let pending = activations.get(kv);
+  if (!pending) activations.set(kv, pending = new Map());
+  const binding = store + ':' + key;
+  if (pending.has(binding)) return pending.get(binding);
+  const activation = (async () => {
+    const cached = await kv.get(key, 'json');
+    if (cached?.ok === true && cached.store === store && cached.id && validLicense(cached, nowSec)) return cached;
+    const meta = await verifyLemonSqueezy(code, deviceId, store);
+    if (meta.ok && validLicense(meta, nowSec)) await kv.put(key, JSON.stringify({ ...meta, store }));
+    return meta;
+  })();
+  pending.set(binding, activation);
+  try { return await activation; }
+  finally { pending.delete(binding); }
+}
+
 export default {
   async fetch(request, env) {
-    const corsOrigin = env.ALLOWED_ORIGIN || '*';
+    const corsOrigin = env?.ALLOWED_ORIGIN || '*';
     const headers = {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': corsOrigin,
@@ -107,21 +153,23 @@ export default {
         return new Response(JSON.stringify({ ok: false, error: '缺少有效的设备标识（deviceId）。' }), { status: 400, headers });
       }
 
+      const kv = env?.LICENSES_KV;
+      if ((provider === 'kv' || kv != null) && (typeof kv?.get !== 'function' || typeof kv?.put !== 'function')) {
+        throw new Error('Missing license storage');
+      }
+      // Validate the key before consuming a seat.
+      const key = await getSigningKey(env?.ED25519_PRIVATE_KEY_PKCS8_B64);
       const nowSec = Math.floor(Date.now() / 1000);
       let meta;
       if (provider === 'lemonsqueezy') {
-        meta = await verifyLemonSqueezy(cleanCode, deviceId, env.LEMONSQUEEZY_STORE_ID);
+        meta = await activateLemon(cleanCode, deviceId, env, nowSec);
       } else {
         // Domestic order key stored in KV: key = `order:<code>`, value = JSON { id, plan, exp?, seats, devices: [], email? }
         const raw = await env.LICENSES_KV.get(`order:${cleanCode}`, 'json');
-        if (!raw) {
+        if (!validLicense(raw, nowSec)) {
           return new Response(JSON.stringify({ ok: false, error: '激活码无效、已过期或已达设备上限。' }), { status: 403, headers });
         }
-        const plan = raw.plan === 'annual' ? 'annual' : 'lifetime';
-        const exp = raw.exp !== undefined ? Number(raw.exp) : undefined;
-        if (plan === 'annual' && (!Number.isSafeInteger(exp) || exp <= nowSec || exp > MAX_EXP_SEC)) {
-          return new Response(JSON.stringify({ ok: false, error: '激活码无效、已过期或已达设备上限。' }), { status: 403, headers });
-        }
+        const { plan, exp } = raw;
         const devices = Array.isArray(raw.devices) ? raw.devices.filter(d => typeof d === 'string') : [];
         const seats = Math.max(1, Math.min(100, Number(raw.seats) || 3));
         if (!devices.includes(deviceId)) {
@@ -135,24 +183,26 @@ export default {
           ok: true,
           id: cleanId(raw.id, `ord-${cleanCode.slice(0, 12)}`),
           plan,
-          exp: plan === 'annual' ? exp : undefined,
+          exp: exp ?? undefined,
           seats,
           email: typeof raw.email === 'string' ? raw.email.trim().slice(0, 160) : undefined
         };
       }
 
-      if (!meta.ok) return new Response(JSON.stringify({ ok: false, error: meta.error }), { status: 403, headers });
+      if (!meta.ok || !validLicense(meta, Math.floor(Date.now() / 1000))) {
+        return new Response(JSON.stringify({ ok: false, error: meta.error ?? '激活码已过期或有效期异常。' }), { status: meta.status ?? 403, headers });
+      }
 
       const payload = {
         v: 1,
         id: meta.id,
         plan: meta.plan,
         iat: nowSec,
-        ...(meta.exp !== undefined ? { exp: meta.exp } : {}),
+        ...(meta.exp != null ? { exp: meta.exp } : {}),
         ...(meta.seats ? { seats: meta.seats } : {}),
         ...(meta.email ? { email: meta.email } : {})
       };
-      const token = await signPayload(payload, env.ED25519_PRIVATE_KEY_PKCS8_B64);
+      const token = await signPayload(payload, key);
       return new Response(JSON.stringify({ ok: true, token }), { status: 200, headers });
     } catch {
       return new Response(JSON.stringify({ ok: false, error: '激活服务暂时不可用，请稍后重试。' }), { status: 500, headers });

@@ -2,7 +2,7 @@ import {EMPTY_VIDEO_STATUS,NO_VIDEO_CAPTION_MESSAGE,type PublicConfig,type Trans
 import {randomId} from './core/text';
 import {detectPlayerSite,type PlayerSite} from './core/player';
 import {cueIndex,activeSubtitle,subtitleText,YouTubeCaptionTracker,type SubtitleCue} from './core/subtitles';
-import {parseYouTubeTimedText,selectYouTubeTrack,withJson3Format,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
+import {readTimedText,parseYouTubeTimedText,selectYouTubeTrack,withJson3Format,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
 import {DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPages,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
 import {LiveReader} from './core/live-reader';
 import {SmoothTextPacer} from './core/live-pacer';
@@ -17,6 +17,7 @@ function boot(){
   let status:VideoStatus={...EMPTY_VIDEO_STATUS};
   let video:HTMLVideoElement|undefined,track:TextTrack|undefined,originalMode:TextTrackMode|undefined;
   let config:PublicConfig|undefined,host:HTMLDivElement|undefined,original:HTMLDivElement|undefined,translated:HTMLDivElement|undefined;
+  let timelineRequest:AbortController|undefined;
   let task='',generation=0,timer:ReturnType<typeof setInterval>|undefined,loadingTimer:ReturnType<typeof setTimeout>|undefined;
   let entries=new Map<string,Entry>(),current:SubtitleCue[]=[],timelineCues:SubtitleCue[]=[],ytTimelineActive=false,ytHideStyle:HTMLStyleElement|undefined,working=false;
   let youtube=false,siteMode:PlayerSite|undefined,videoId='',mediaSource='',lastTime=0,lastError='',transcriptSessionId='';
@@ -51,7 +52,7 @@ function boot(){
     const msg=error instanceof Error?error.message:String(error??'');
     return !chrome.runtime?.id||/Extension context invalidated/i.test(msg);
   }
-  async function rpc<T=unknown>(value:unknown):Promise<T>{
+  async function rpc<T=unknown>(value:{type:string;[key:string]:unknown}):Promise<T>{
     if(!chrome.runtime?.id){stop('扩展已更新或重新加载，请刷新页面后重试。');throw new Error('扩展已更新或重新加载，请刷新页面后重试。');}
     let r:any;
     try{r=await chrome.runtime.sendMessage(value);}
@@ -79,6 +80,7 @@ function boot(){
     let low=0,high=cues.length;while(low<high){const mid=(low+high)>>>1;if(cues[mid].start<time)low=mid+1;else high=mid;}return low;
   }
   function stop(message='字幕翻译已停止。'){
+    timelineRequest?.abort();timelineRequest=undefined;
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
     reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';previousLine=undefined;liveTools=undefined;paintScheduled=false;
@@ -198,7 +200,6 @@ function boot(){
     }
     shadow.append(style,card);document.documentElement.append(host);
     listen(window,'resize',()=>{finishGesture(true);render();});
-    const run=generation,epoch=layoutEpoch;void rpc<CaptionLayout>({type:'caption:get'}).then(s=>{if(run!==generation||epoch!==layoutEpoch)return;useLayout(s);render();}).catch(()=>{});
   }
   function beginGesture(e:PointerEvent,corner?:CaptionCorner){
     if(layout.locked||e.button!==0||drag||!host||!card)return;e.preventDefault();e.stopPropagation();
@@ -222,7 +223,7 @@ function boot(){
     const run=generation,epoch=layoutEpoch;void rpc<CaptionLayout>({type:'caption:geometry',context:key,position,size,...(fontSize!==undefined?{fontSize}:{})}).then(s=>{if(run===generation&&epoch===layoutEpoch&&!drag){useLayout(s);render();}}).catch(()=>{});
   }
   function useLayout(next:CaptionLayout){layout=next;status.bilingual=layout.showOriginal;}
-  async function ensureLayout(){const run=generation,epoch=layoutEpoch;try{const stored=await rpc<CaptionLayout>('caption:get');if(run!==generation||epoch!==layoutEpoch)return;useLayout(normalizeCaption(stored));}catch{status.bilingual=layout.showOriginal;}}
+  async function ensureLayout(){const run=generation,epoch=layoutEpoch;try{const stored=await rpc<CaptionLayout>({type:'caption:get'});if(run!==generation||epoch!==layoutEpoch)return;useLayout(normalizeCaption(stored));}catch{status.bilingual=layout.showOriginal;}}
   function savePosition(full:boolean){void rpc({type:'caption:position',context:full?'fullscreen':'normal',position:layout[full?'fullscreen':'normal']}).catch(()=>{});}
   function currentSiteVideoKey(site:PlayerSite|undefined){
     const u=new URL(location.href);
@@ -482,14 +483,18 @@ function boot(){
     finally{clearTimeout(timeout);if(run===generation){working=false;void pump();}}
   }
   async function loadYouTubeTimeline(targetLang:string):Promise<{cues:SubtitleCue[];label:string}|undefined>{
+    const request=new AbortController();
+    timelineRequest=request;
+    const signal=AbortSignal.any([request.signal,AbortSignal.timeout(4500)]);
     try{
       const info=await rpc<{videoId?:string;activeTrack?:YouTubeActiveTrack;tracks?:YouTubeTrackInfo[]}>({type:'video:youtube-tracks'});
       const chosen=selectYouTubeTrack(info?.tracks??[],info?.activeTrack,targetLang);
       if(!chosen)return undefined;
       const tryFetch=async(url:string)=>{
-        const res=await fetch(url,{credentials:'include'});
-        if(!res.ok)return '';
-        return (await res.text()).slice(0,2_000_000);
+        signal.throwIfAborted();
+        const res=await fetch(url,{credentials:'include',signal});
+        if(!res.ok||!res.body){void res.body?.cancel().catch(()=>{});return '';}
+        return readTimedText(res.body,signal);
       };
       let raw=await tryFetch(withJson3Format(chosen.baseUrl));
       let cues=parseYouTubeTimedText(raw,{isAuto:chosen.kind==='asr',trackId:chosen.vssId||chosen.languageCode});
@@ -501,6 +506,7 @@ function boot(){
       const trackLabel=chosen.name||chosen.languageCode;
       return {cues,label:chosen.kind==='asr'?`YouTube 自动字幕（${trackLabel}）`:`YouTube 字幕（${trackLabel}）`};
     }catch{return undefined;}
+    finally{if(timelineRequest===request)timelineRequest=undefined;}
   }
   async function start(next:PublicConfig){
     stop();const run=generation;await ensureLayout();if(run!==generation)return;
@@ -535,9 +541,9 @@ function boot(){
     listen(video,'emptied',()=>stop('视频已更换，请重新开启字幕翻译。'));listen(document,'fullscreenchange',render);
     if(track){listen(track,'cuechange',tick);listen(video.textTracks,'change',()=>{if(video&&Array.from(video.textTracks).some(t=>t!==track&&t.mode==='showing'))stop('字幕语言已切换，请重新开启字幕翻译。');});}
     timer=setInterval(tick,200);tick();
-    loadingTimer=setTimeout(()=>{if(status.state==='active'&&!entries.size&&!ytTracker.hasContent)status.message='未读到字幕。请开启播放器字幕，或检查轨道是否加载成功。';},6000);
+    loadingTimer=setTimeout(()=>{if(status.state==='active'&&!ytTimelineActive&&!entries.size&&!ytTracker.hasContent)status.message='未读到字幕。请开启播放器字幕，或检查轨道是否加载成功。';},6000);
   }
-  chrome.runtime.onMessage.addListener((m,sender,respond)=>{
+  const onMessage:Parameters<typeof chrome.runtime.onMessage.addListener>[0]=(m,sender,respond)=>{
     if(sender.id!==chrome.runtime.id||!m?.type?.startsWith('video:'))return;
     if(m.type==='video:layout'){layoutEpoch++;if(drag){pendingLayout=m.layout;if(m.layout.locked)finishGesture(true);}else{useLayout(m.layout);render();}respond(true);return;}
     if(m.type==='video:subtitle-progress'){if(!liveSession&&youtube&&m.requestId&&m.requestId===ytStreamRequestId&&typeof m.text==='string'){ytStreamText=m.text;render();}respond(true);return;}
@@ -606,10 +612,18 @@ function boot(){
     if(m.type==='video:display'){layoutEpoch++;const showOriginal=m.bilingual!==false;useLayout({...layout,showOriginal});if(pendingLayout)pendingLayout={...pendingLayout,showOriginal};render();respond(status);return;}
     if(m.type==='video:retry'){lastError='';for(const e of entries.values())if(e.state==='failed')e.state='pending';if(youtube)ytTracker.retry(Date.now());tick();respond(status);return;}
     if(m.type==='video:start'){void start(m.config).then(()=>{notifyPlayer();respond(status);},error=>{stop();status.state='error';status.message=error instanceof Error?error.message:'无法开启字幕翻译。';notifyPlayer();respond(status);});return true;}
-  });
-  // The background owns navigation: a same-page refresh preserves the existing capture.
-  window.addEventListener('pagehide',()=>stop());
-  const onTeardown=()=>{stop('扩展已更新或重新加载，字幕翻译已停止。');scope.__siVideoTranslate=false;};
+  };
+  chrome.runtime.onMessage.addListener(onMessage);
+  const onPageHide=()=>stop();
+  window.addEventListener('pagehide',onPageHide);
+  const onTeardown=()=>{
+    stop('扩展已更新或重新加载，字幕翻译已停止。');
+    window.removeEventListener('pagehide',onPageHide);
+    document.removeEventListener('si-translate:teardown',onTeardown);
+    document.removeEventListener('si-translate:teardown-video',onTeardown);
+    scope.__siVideoTranslate=false;
+    chrome.runtime?.onMessage?.removeListener(onMessage);
+  };
   document.addEventListener('si-translate:teardown',onTeardown);
   document.addEventListener('si-translate:teardown-video',onTeardown);
 }

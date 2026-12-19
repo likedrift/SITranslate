@@ -4,7 +4,7 @@ import type {ContextDraft,ContextStyle,GlossaryStore} from '../core/glossary';
 import type {LicenseStatus} from '../core/license';
 import {endpointFor,validateSettings} from '../core/validation';
 import {rpc,el,value,check,languageOptions,sitePattern,openSidePanelDirect} from './client';
-import {normalizeSpeech,isStreaming,speechStatusOrIdle,vadSilenceMs,type SpeechSettings} from '../core/speech';
+import {clipSpeechContextForModel,normalizeSpeech,isStreaming,speechStatusOrIdle,vadSilenceMs,type SpeechSettings} from '../core/speech';
 let settings:Settings,editing='',origins:string[]=[],dirty=false,ready=false,speechReady=false,currentWindowId:number|undefined;
 el('app-version').textContent=`VERSION ${chrome.runtime.getManifest().version}`;
 function setNavDirty(hash:string,on:boolean){
@@ -227,7 +227,9 @@ async function saveSpeech(test=false){
   const profileId=value('speech-profile').trim();
   const data:SpeechSettings={apiKey:value('speech-key').trim(),endpoint:value('speech-endpoint').trim(),model:value('speech-model').trim(),language:value('speech-language') as SpeechSettings['language'],context:value('speech-context').trim(),silenceDurationMs:Number(value('speech-vad')) as SpeechSettings['silenceDurationMs'],...(profileId?{profileId}:{})};
   try{
-    const next=normalizeSpeech(data);await rpc('speech:settings-save',{settings:next});el<HTMLInputElement>('speech-endpoint').value=next.endpoint;readSpeechAddress();speechStatus('语音配置已保存。','success');
+    const next=normalizeSpeech({...data,context:clipSpeechContextForModel(data.context,data.model)});
+    await rpc('speech:settings-save',{settings:{...next,context:data.context}});
+    el<HTMLInputElement>('speech-endpoint').value=next.endpoint;readSpeechAddress();speechStatus('语音配置已保存。','success');
     if(test){await rpc('speech:test');const deadline=Date.now()+18000;while(Date.now()<deadline){await new Promise(resolve=>setTimeout(resolve,400));const state=speechStatusOrIdle(await rpc('speech:status'));speechStatus(state.message,state.state==='error'?'error':'');if(state.state!=='connecting')return;}speechStatus('连接测试超时，请检查网络与地域。','error');}
   }catch(error){speechStatus(error instanceof Error?error.message:'语音配置保存失败。','error');}
   finally{speechBusy=false;el<HTMLButtonElement>('speech-save').disabled=false;el<HTMLButtonElement>('speech-test').disabled=false;}
@@ -241,7 +243,7 @@ el('speech-form').addEventListener('input',event=>{
 });
 el('speech-vad').addEventListener('change',()=>{if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');});
 el('speech-profile').addEventListener('change',()=>{if(speechReady&&!speechBusy)speechStatus('有未保存的语音配置。','dirty');});
-function speechModelHelp(){const streaming=isStreaming(value('speech-model').trim());el<HTMLTextAreaElement>('speech-context').maxLength=streaming?400:2000;el('speech-context-help').textContent=streaming?'3.1 Streaming 最多 400 字。直播翻译会附上精简后的同一段。':'原版术语最多 2000 字。直播翻译会附上精简后的同一段。';el('speech-address-help').textContent=streaming?'3.1 需要业务空间地址。填写 Workspace ID 后自动生成，Key 须匹配地域和业务空间。':'可使用默认地址或业务空间地址，Key 须匹配地域。';}
+function speechModelHelp(){const streaming=isStreaming(value('speech-model').trim());el<HTMLTextAreaElement>('speech-context').maxLength=2000;el('speech-context-help').textContent=streaming?'场景包最多 2000 字。3.1 Streaming 仅同步前 400 字用于语音识别。':'原版术语最多 2000 字。直播翻译会附上精简后的同一段。';el('speech-address-help').textContent=streaming?'3.1 需要业务空间地址。填写 Workspace ID 后自动生成，Key 须匹配地域和业务空间。':'可使用默认地址或业务空间地址，Key 须匹配地域。';}
 function readSpeechAddress(){try{const url=new URL(value('speech-endpoint')),match=url.hostname.match(/^([a-zA-Z0-9-]+)\.(cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com$/);el<HTMLInputElement>('speech-workspace').value=match?.[1]??'';el<HTMLSelectElement>('speech-region').value=match?.[2]??(url.hostname==='dashscope-intl.aliyuncs.com'?'ap-southeast-1':'cn-beijing');}catch{}}
 function buildSpeechAddress(){
   const workspace=value('speech-workspace').trim(),region=value('speech-region'),streaming=isStreaming(value('speech-model').trim());speechModelHelp();
@@ -252,6 +254,7 @@ function buildSpeechAddress(){
   speechStatus(streaming&&!workspace&&!local?'请填写对应地域的 Workspace ID，或粘贴完整业务空间地址。':'有未保存的语音配置。',streaming&&!workspace&&!local?'error':'dirty');
 }
 for(const id of ['speech-model','speech-region','speech-workspace'])el(id).addEventListener('change',buildSpeechAddress);
+el('speech-workspace').addEventListener('input',buildSpeechAddress);
 el('speech-endpoint').addEventListener('change',readSpeechAddress);
 const navLinks=[...document.querySelectorAll<HTMLAnchorElement>('.nav-link')];
 function setActiveNav(id:string){
@@ -303,6 +306,8 @@ function renderGlossaries(){
 async function refreshGlossaries(){
   const res=await rpc<{store:GlossaryStore}>('glossary:get');
   glossaryStore=res.store;
+  const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
+  if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
   creatingGlossary=false;
   renderGlossaries();
 }

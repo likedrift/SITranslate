@@ -56,6 +56,19 @@ try{
     const s=await rpc('settings:get');s.profiles[0]={...s.profiles[0],type:'compatible',baseUrl:origin+'/v1',apiKey:'test-text-key',model:'mock',stream:false};await rpc('settings:save',{settings:s});
     assert.equal(mock.stats.authorized,0);assert.equal((await rpc('speech:status')).state,'idle');
   });
+  await step('Speech-only translation profile controls stream warnings and diagnostics until removed',async()=>{
+    const settings=await rpc('settings:get'),speech=await rpc('speech:settings-get');
+    const profiles=[...settings.profiles,{...settings.profiles[0],id:'voice',model:'voice-model',stream:true}];
+    await rpc('settings:save',{settings:{...settings,profiles}});
+    await rpc('speech:settings-save',{settings:{...speech,profileId:'voice'}});
+    await until(async()=>await popup.locator('#speech-stream-warning').isHidden());
+    await popup.reload();await until(async()=>await popup.locator('#profile').inputValue()===settings.activeProfileId);
+    assert.equal(await popup.locator('#speech-stream-warning').isHidden(),true);
+    assert.equal((await rpc('speech:diagnostics')).settings.textModel,'voice-model');
+    await rpc('settings:save',{settings});
+    assert.equal((await rpc('speech:settings-get')).profileId,undefined);
+    await until(async()=>await popup.locator('#speech-stream-warning').isVisible());
+  });
   await step('Connection test verifies websocket authentication and Japanese session without recording audio',async()=>{
     await rpc('speech:test');await until(async()=> {const s=await rpc('speech:status');if(s.state==='error')throw new Error(s.message);return s.state==='stopped';});assert.match((await rpc('speech:status')).message,/连接成功/);assert.equal(mock.stats.config.input_audio_transcription.language,'ja');assert.equal(mock.stats.config.turn_detection.silence_duration_ms,600);assert.equal(mock.stats.frames,0);
     assert.equal((await worker.evaluate(()=>chrome.declarativeNetRequest.getSessionRules())).length,0);
@@ -212,7 +225,7 @@ try{
   });
   await step('Streaming settings generate regional workspace addresses, validate missing workspace, and preserve the key when switching models',async()=>{
     const authorized=mock.stats.authorized;await ui.locator('#speech-endpoint').fill('wss://dashscope.aliyuncs.com/api-ws/v1/realtime');await ui.locator('#speech-endpoint').press('Tab');await ui.locator('#speech-model').fill('qwen-audio-3.1-asr-flash-streaming');await ui.locator('#speech-model').press('Tab');await ui.locator('#speech-save').click();await until(async()=>/Workspace ID/.test(await ui.locator('#speech-feedback').textContent()));assert.equal(mock.stats.authorized,authorized);
-    await ui.locator('#speech-region').selectOption('ap-southeast-1');await ui.locator('#speech-workspace').fill('workspace-test');await ui.locator('#speech-workspace').press('Tab');assert.equal(await ui.locator('#speech-endpoint').inputValue(),'wss://workspace-test.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference');
+    await ui.locator('#speech-region').selectOption('ap-southeast-1');await ui.locator('#speech-workspace').fill('workspace-test');assert.equal(await ui.locator('#speech-endpoint').inputValue(),'wss://workspace-test.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference');
     await ui.locator('#speech-model').fill('qwen3-asr-flash-realtime');await ui.locator('#speech-model').press('Tab');assert.ok((await ui.locator('#speech-endpoint').inputValue()).endsWith('/realtime'));assert.equal(await ui.locator('#speech-key').inputValue(),'test-speech-key');
     await ui.locator('#speech-model').fill('qwen-audio-3.1-asr-flash-streaming');await ui.locator('#speech-model').press('Tab');await ui.locator('#speech-endpoint').fill(origin.replace('http:','ws:')+'/api-ws/v1/inference');await ui.locator('#speech-context').fill('出演者は山田太郎です。');await ui.locator('#speech-save').click();await until(async()=>(await rpc('speech:settings-get')).model==='qwen-audio-3.1-asr-flash-streaming');assert.equal((await rpc('speech:settings-get')).endpoint,origin.replace('http:','ws:')+'/api-ws/v1/inference');assert.equal(mock.stats.authorized,authorized);glossaryPromptAt=prompts.length;
     await ui.screenshot({path:'artifacts/streaming-settings.png'});
@@ -342,9 +355,21 @@ try{
     await toggle.click();await until(async()=>await button.isEnabled());const before=mock.stats.authorized;assert.equal((await rpc('speech:status')).state,'stopped');
     await button.click();await until(async()=> (await rpc('speech:status')).state==='active');assert.ok(mock.stats.authorized>before);assert.equal(await button.getAttribute('aria-checked'),'true');
     const session=(await rpc('speech:status')).sessionId;
+    const recognition=(await rpc('speech:status')).recognitionId,connections=mock.stats.authorized;
+    await page.evaluate(()=>{location.hash='chapter';});
+    await page.waitForURL('**#chapter');
+    await new Promise(r=>setTimeout(r,350));
+    assert.equal((await rpc('speech:status')).recognitionId,recognition);
+    assert.equal(mock.stats.authorized,connections);
     // No page message may borrow the sender's permissions to act on the tabId in its payload.
     const other=await context.newPage();await other.goto('https://www.youtube.com/watch?v=other');
     const otherId=await worker.evaluate(async()=> (await chrome.tabs.query({url:'https://www.youtube.com/watch?v=other'}))[0].id);
+    await worker.evaluate(id=>chrome.tabs.update(id,{active:true}),otherId);
+    for(const action of ['start','stop']){
+      await rpc('video:action',{action});
+      const live=await rpc('speech:status');
+      assert.equal(live.state,'active');assert.equal(live.sessionId,session);assert.equal(live.recognitionId,recognition);
+    }
     const response=await worker.evaluate(async({otherId,tabId})=>(await chrome.scripting.executeScript({target:{tabId:otherId},func:tabId=>chrome.runtime.sendMessage({type:'player:action',mode:'speech',action:'stop',tabId}),args:[tabId]}))[0].result,{otherId,tabId});
     assert.equal(response.ok,false);assert.match(response.error,/其他标签页/);assert.equal((await rpc('speech:status')).sessionId,session);await other.close();
     await activate();await page.reload();await until(async()=> (await rpc('speech:status')).state==='active'&&await toggle.getAttribute('data-active')==='true');

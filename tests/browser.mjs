@@ -174,6 +174,19 @@ try{
     const strings=requests.flatMap(r=>r.blocks.flatMap(b=>b.segments.map(s=>s.text))).join('\n');assert.ok(!strings.includes('Do not translate my input'));assert.ok(!strings.includes('Do not translate code'));assert.ok(!strings.includes('Hidden content'));
     await page.screenshot({path:'artifacts/translated-page.png'});
   });
+  await step('Anchor navigation and history.pushState keep dynamic translation and the original budget',async()=>{
+    const budget=()=>worker.evaluate(async()=>Object.keys((await chrome.storage.session.get('taskBudgets')).taskBudgets));
+    const initial=await budget();assert.ok(initial.some(k=>k.startsWith(tabId+':0:')));
+    for(const path of ['#chapter','/article?route=two']){
+      await page.evaluate(path=>{if(path.startsWith('#'))location.hash=path;else history.pushState({},'',path);},path);
+      await page.locator('#dynamic').evaluate((el,path)=>{
+        const p=document.createElement('p');p.className='spa';p.textContent='New route '+path;el.append(p);
+      },path);
+      await until(async()=>await page.locator('.spa').last().textContent()==='译：New route '+path);
+      assert.deepEqual(await budget(),initial);assert.equal((await status()).failed,0);
+    }
+    await page.evaluate(()=>{history.replaceState({},'','/article');document.querySelectorAll('.spa').forEach(p=>p.remove());});
+  });
   await step('Dynamic additions translate once and translation writes do not loop',async()=>{
     const before=requests.length;await page.locator('#dynamic').evaluate(el=>{const p=document.createElement('p');p.id='added';p.textContent='New dynamic content.';el.append(p);});
     await until(async()=>await page.locator('#added').textContent()==='动态新增内容。');await new Promise(resolve=>setTimeout(resolve,800));assert.equal(requests.length,before+1);
@@ -183,6 +196,17 @@ try{
     await until(async()=>await page.locator('#shadow-card p').textContent()==='译：Shadow article text.');
     await until(async()=>await page.locator('#hidden').textContent()==='译：Hidden content');
     assert.ok(!requests.some(r=>r.blocks.some(b=>b.segments.some(s=>s.text==='Closed hidden text.'))));
+  });
+  await step('Removing an isolated node never schedules a body scan',async()=>{
+    const count=()=>worker.evaluate(async id=>(await chrome.scripting.executeScript({target:{tabId:id},func:()=>globalThis.bodyScans}))[0].result,tabId);
+    await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{
+      globalThis.bodyScans=0;
+      const walker=document.createTreeWalker;
+      document.createTreeWalker=function(root,...args){if(root===document.body)globalThis.bodyScans++;return walker.call(this,root,...args);};
+    }}),tabId);
+    await page.locator('closed-card').evaluate(el=>el.remove());
+    await new Promise(r=>setTimeout(r,550));
+    assert.equal(await count(),0);
   });
   await step('Display switch and restore keep website updates',async()=>{
     const settings=await rpc('settings:get');await rpc('preferences:save',{target:settings.target,display:'bilingual',profileId:settings.activeProfileId});await act('display');
@@ -324,6 +348,18 @@ try{
     const metadata=await worker.evaluate(()=>chrome.storage.session.get('jobHistory'));assert.equal(metadata.jobHistory['forced-interruption'].state,'interrupted');
     const before=requests.length;await act('start');await complete();assert.equal(requests.length,before);await act('restore');await session.detach();
   });
+  await step('Content and video teardown detach old message handlers and observers before reinjection',async()=>{
+    await act('start');await complete();
+    await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},files:['video.js']}),tabId);
+    await page.evaluate(()=>document.dispatchEvent(new CustomEvent('si-translate:teardown')));
+    const replies=await worker.evaluate(id=>Promise.all(['page:get-status','video:get-status'].map(type=>
+      chrome.tabs.sendMessage(id,{type},{frameId:0}).catch(()=>undefined))),tabId);
+    assert.ok(replies.every(r=>!r));
+    const before=requests.length;
+    await page.evaluate(()=>{const p=document.createElement('p');p.textContent='No lingering translation';document.body.append(p);});
+    await new Promise(r=>setTimeout(r,500));
+    assert.equal(requests.length,before);
+  });
   await step('100K-character page scan and render remain responsive with bounded script footprint',async()=>{
     await page.goto(`${origin}/article?performance`);await until(isInjected);
     await page.evaluate(()=>{document.body.replaceChildren();for(let i=0;i<1800;i++){const p=document.createElement('p');p.textContent=`Paragraph ${i}: Clear language makes a better reading experience.`;document.body.append(p);}globalThis.longTasks=[];new PerformanceObserver(list=>globalThis.longTasks.push(...list.getEntries().map(e=>e.duration))).observe({type:'longtask',buffered:false});});
@@ -350,6 +386,32 @@ try{
     assert.equal(await page.locator('video').evaluate(v=>v.textTracks[0].mode),'hidden');
     await activate();await popup.reload();await until(async()=>await popup.locator('#video-start').textContent()==='重新开始');
     await page.screenshot({path:'artifacts/video-bilingual.png'});
+  });
+  await step('Video timeline and layout still operate after a real MV3 worker restart',async()=>{
+    await until(async()=>(await rpc('transcript:list')).sessions.some(s=>s.entries.length));
+    await new Promise(r=>setTimeout(r,1300));
+    const session=await context.newCDPSession(ui),versions=new Map(),stopped=new Set();
+    session.on('ServiceWorker.workerVersionUpdated',event=>{for(const v of event.versions){versions.set(v.versionId,v);if(v.runningStatus==='stopped')stopped.add(v.versionId);}});await session.send('ServiceWorker.enable');
+    await until(()=>[...versions.values()].some(v=>v.scriptURL===worker.url()));const version=[...versions.values()].find(v=>v.scriptURL===worker.url());
+    const backgroundUrl=worker.url();
+    // A UI poll may restart the worker before the next sampling tick; retain the actual stopped event.
+    stopped.delete(version.versionId);await session.send('ServiceWorker.stopWorker',{versionId:version.versionId});await until(()=>stopped.has(version.versionId));
+    const config=await rpc('settings:get');await until(()=>versions.get(version.versionId).runningStatus==='running');worker=context.serviceWorkers().find(w=>w.url()===backgroundUrl)??worker;assert.equal(config.profiles[0].model,'mock-translator');
+    await session.detach();
+    const before=requests.length;
+    const result=await worker.evaluate(async id=>(await chrome.scripting.executeScript({target:{tabId:id},func:async()=>{
+      const send=message=>chrome.runtime.sendMessage(message);
+      return Promise.all([
+        send({type:'caption:quick',patch:{showOriginal:false}}),
+        send({type:'transcript:record',sessionId:'restart-test',startMs:8123,source:'restart',translation:'恢复'})
+      ]);
+    }}))[0].result,tabId);
+    assert.ok(result.every(r=>r.ok));
+    assert.equal((await rpc('video:status')).bilingual,false);
+    assert.equal((await rpc('transcript:list')).sessions.find(s=>s.id==='restart-test').entries[0].translation,'恢复');
+    await rpc('transcript:delete',{id:'restart-test'});
+    await rpc('caption:save',{patch:{showOriginal:true}});
+    assert.equal((await rpc('video:status')).bilingual,true);assert.equal(requests.length,before);
   });
   await step('Fullscreen containers preserve caption overlays and page translation does not stop the video session',async()=>{
     await page.locator('#fullscreen').click();await until(async()=>await page.evaluate(()=>document.fullscreenElement?.id==='movie_player'));
@@ -741,7 +803,7 @@ try{
         }]}}
       };
     </script></head><body><div id="movie_player"><video src="${origin}/silence.wav" muted width="640" height="360"></video><div class="ytp-caption-window-container"><span class="ytp-caption-segment">Native fallback</span></div><div class="ytp-right-controls"><button class="ytp-subtitles-button">CC</button></div></div></body></html>`;
-    const json3Body=JSON.stringify({
+    let json3Body=JSON.stringify({
       events:[
         {tStartMs:0,dDurationMs:1500,segs:[{utf8:'Hello'}]},
         {tStartMs:1500,dDurationMs:1500,segs:[{utf8:'world.'}]},
@@ -769,10 +831,74 @@ try{
       assert.equal(requests.length,afterPrefetch,'Prefetched future cue must display with zero new model requests');
       await videoAct('stop');
       assert.equal(await page.locator('[data-si-owned="video-hide-yt"]').count(),0,'Stopping must restore native YouTube captions');
+      json3Body=JSON.stringify({events:[{tStartMs:100000,dDurationMs:5000,segs:[{utf8:'Long opening.'}]}]});
+      await rpc('caption:save',{patch:{showOriginal:false}});
+      const quiet=await videoAct('start');
+      assert.equal(quiet.bilingual,false);assert.match(quiet.source,/YouTube 自动字幕/);
+      await new Promise(r=>setTimeout(r,6100));
+      assert.doesNotMatch((await rpc('video:status')).message,/未读到字幕/);
+      await videoAct('stop');await rpc('caption:reset');
+      let pending;
+      await context.route('https://www.youtube.com/api/timedtext*',route=>{pending=route;});
+      const start=videoAct('start');await until(()=>!!pending);
+      await videoAct('stop');
+      assert.equal((await start).state,'stopped');
+      await pending.abort().catch(()=>{});
+      assert.equal(await page.locator('[data-si-owned="video"]').count(),0);
     }finally{
       await context.unroute('https://www.youtube.com/watch*');
       await context.unroute('https://www.youtube.com/api/timedtext*');
     }
+  });
+  await step('3.1 voice settings reload the complete scene pack and only send 400 characters to ASR',async()=>{
+    const saved=await rpc('speech:settings-get'),terms='长术语'.repeat(300);
+    await rpc('speech:settings-save',{settings:{...saved,model:'qwen-audio-3.1-asr-flash-streaming',
+      endpoint:'wss://workspace-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference',context:terms}});
+    await ui.reload();
+    await until(async()=>await ui.locator('#speech-context').inputValue()===terms);
+    await ui.locator('#speech-save').click();
+    await until(async()=>await ui.locator('#speech-feedback').textContent()==='语音配置已保存。');
+    assert.equal((await rpc('speech:settings-get')).context,terms.slice(0,400));
+    const {store}=await rpc('glossary:get');
+    assert.equal(store.profiles.find(p=>p.id===store.activeId).terms,terms);
+    await rpc('speech:settings-save',{settings:saved});
+  });
+  await step('Isolated side panel fixture hides unrelated summaries and cancels the generating session on pagehide',async()=>{
+    const sp=await context.newPage();
+    try{
+      await sp.goto('chrome-extension://'+extensionId+'/sidepanel.html');
+      await sp.evaluate(()=>{
+        const sessions=['alpha','beta'].map(id=>({id,title:id,url:'',sourceType:'track',
+          entries:[{id,seq:1,startMs:0,endMs:1000,source:id,translation:id}]}));
+        let calls=0;
+        chrome.runtime.sendMessage=async m=>{
+          if(m.type==='transcript:list')return {ok:true,data:{sessions,license:{active:true,state:'active'}}};
+          if(m.type==='transcript:summarize'){
+            if(++calls===1)return {ok:true,data:{markdown:'Summary of alpha'}};
+            return new Promise(resolve=>{globalThis.finishSummary=()=>resolve({ok:true,data:{markdown:'Late summary'}});});
+          }
+          if(m.type==='transcript:summarize-cancel')globalThis.cancelled=m.sessionId;
+          return {ok:true};
+        };
+      });
+      await ui.evaluate(()=>chrome.runtime.sendMessage({type:'transcript:updated'}).catch(()=>{}));
+      const select=sp.locator('#session-select');
+      await until(async()=>await select.inputValue()==='alpha');
+      await sp.locator('#ai-summary-btn').click();
+      await until(async()=>await sp.locator('#summary-box').isVisible());
+      await select.selectOption('beta');
+      assert.equal(await sp.locator('#summary-box').isHidden(),true);
+      await sp.locator('#ai-summary-btn').click();
+      await select.selectOption('alpha');
+      const cancelled=await sp.evaluate(()=>{
+        window.dispatchEvent(new PageTransitionEvent('pagehide'));
+        globalThis.finishSummary();
+        return globalThis.cancelled;
+      });
+      assert.equal(cancelled,'beta');
+      await until(async()=>await sp.locator('#ai-summary-btn').isEnabled());
+      assert.equal(await sp.locator('#summary-box').isHidden(),true);
+    }finally{await sp.close();}
   });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));
   console.log(`${results.length} browser tests passed. Screenshots and performance report: artifacts/`);

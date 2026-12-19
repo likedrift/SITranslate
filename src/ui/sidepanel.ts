@@ -9,7 +9,7 @@ let vocabItems: VocabItem[] = [];
 let vocabTermSet = new Set<string>();
 let license: LicenseStatus | undefined;
 let autoScroll = true;
-let lastSummaryMarkdown = '';
+let lastSummaryMarkdown = '', summarySessionId = '';
 let summarizingSessionId = '';
 
 // Incremental DOM cache for timeline entries so live speech updates never destroy scroll or text selection.
@@ -222,6 +222,11 @@ function updateEntryRow(row: HTMLElement, entry: TranscriptEntry, session: Trans
 
 function renderTimeline() {
   renderSessionOptions();
+  if (summarySessionId && summarySessionId !== selectedSessionId) {
+    el('summary-box').hidden = true;
+    el('summary-text').textContent = '';
+    lastSummaryMarkdown = summarySessionId = '';
+  }
   const list = el('timeline-list');
   const session = activeSession();
   const q = value('timeline-search').trim().toLowerCase();
@@ -278,18 +283,18 @@ function renderTimeline() {
         entryNodes.delete(id);
       }
     }
-    const frag = document.createDocumentFragment();
+    // A seek can insert an earlier cue. Preserve existing rows and their focus.
+    let cursor = list.firstElementChild;
     for (const entry of filtered) {
-      const existing = entryNodes.get(entry.id);
-      if (existing) {
-        updateEntryRow(existing, entry, session);
-      } else {
-        const row = createEntryRow(entry, session);
+      let row = entryNodes.get(entry.id);
+      if (row) updateEntryRow(row, entry, session);
+      else {
+        row = createEntryRow(entry, session);
         entryNodes.set(entry.id, row);
-        frag.append(row);
       }
+      if (row === cursor) cursor = cursor.nextElementSibling;
+      else list.insertBefore(row, cursor);
     }
-    if (frag.childNodes.length) list.append(frag);
   }
 
   renderedSessionId = session.id;
@@ -484,10 +489,12 @@ el('ai-summary-btn').addEventListener('click', async () => {
   const heartbeat = setInterval(() => void rpc('task:heartbeat').catch(() => {}), 15000);
   try {
     const res = await rpc<{ markdown: string }>('transcript:summarize', { sessionId: session.id });
+    showNotice('sp-notice', '');
+    if (selectedSessionId !== session.id || summarizingSessionId !== session.id) return;
+    summarySessionId = session.id;
     lastSummaryMarkdown = res.markdown;
     el('summary-text').textContent = res.markdown;
     el('summary-box').hidden = false;
-    showNotice('sp-notice', '');
   } catch (err) {
     showNotice('sp-notice', err instanceof Error ? err.message : '生成纪要失败。');
   } finally {
@@ -498,6 +505,9 @@ el('ai-summary-btn').addEventListener('click', async () => {
   }
 });
 
+window.addEventListener('pagehide', () => {
+  if (summarizingSessionId) void rpc('transcript:summarize-cancel', { sessionId: summarizingSessionId }).catch(() => {});
+});
 el('ai-summary-cancel').addEventListener('click', () => {
   if (!summarizingSessionId) return;
   void rpc('transcript:summarize-cancel', { sessionId: summarizingSessionId })

@@ -58,3 +58,11 @@ test('another page or another frame cannot inherit the active recording',async()
   await h.navigate({url:'https://example.test/watch?v=two',status:'loading'});
   assert.equal((await h.status()).state,'stopped');assert.equal(h.closed,1);await h.navigate({status:'complete'});assert.equal(h.injected.length,0);
 });
+
+test('hash-only loading and completion keep the same recognition socket and in-flight requests',async()=>{
+  const h=harness();await h.status();
+  await h.navigate({url:url+'#chapter',status:'loading'});await h.navigate({status:'complete'});
+  await h.navigate({url,status:'loading'});
+  assert.equal((await h.status()).recognitionId,'old');
+  assert.equal(h.commands.length,0);assert.equal(h.cancelled.length,0);assert.equal(h.injected.length,0);
+});

@@ -23,6 +23,38 @@ function activeSession(){
 }
 
 describe('live translation session',{concurrency:1},()=>{
+  test('two concurrent sentences retain their own capture times across reverse completion and reconnect',async()=>{
+    const session=activeSession(),entries:any[]=[],gates=[deferred(),deferred(),deferred(),deferred()];
+    const local=speechLocal();
+    local.settings.profiles.push({id:'other',model:'speech-only',stream:false});
+    Object.assign(local.speechSettings,{profileId:'other',language:'ru'});
+    installChrome(session,local,[]);
+    let index=0;
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>session.speechConfig as never,cancel(){},
+      onTranscript:entry=>entries.push(entry),translate:async input=>{
+        await gates[index++].promise;
+        return {segments:[{id:'live',text:'译'+input.blocks[0].segments[0].text}],cached:false,usage:{input:1,output:1,estimatedCost:0}};
+      }});
+    const flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
+    const report=await speech.route({type:'speech:diagnostics'},ui) as any;
+    assert.equal(report.settings.textModel,'speech-only');assert.equal(report.settings.textStream,false);
+    assert.equal(report.settings.language,'ru');
+    await speech.route({...transcript('one','第一句。'),beginMs:80,endMs:510},offscreen);
+    await speech.route({...transcript('two','第二句。'),beginMs:700,endMs:3700},offscreen);
+    gates[1].resolve();await flush();assert.equal(entries.length,0);
+    gates[0].resolve();await flush();
+    assert.deepEqual(entries.map(e=>[e.startMs,e.endMs]),[[80,510],[700,3700]]);
+    await speech.route({type:'speech:warning',sessionId:'sess',reconnecting:true},offscreen);
+    await speech.route({type:'speech:ready',sessionId:'sess'},offscreen);
+    await speech.route({...transcript('one','重连后。'),beginMs:0,endMs:400},offscreen);
+    gates[2].resolve();await flush();
+    assert.equal(entries[2].startMs,3700);assert.equal(entries[2].endMs,4100);
+    assert.notEqual(entries[2].id,entries[0].id);
+    const health=(seconds:number)=>speech.route({type:'speech:health',sessionId:'sess',seconds},offscreen);
+    await health(9);await speech.route(transcript('untimed','无时间。'),offscreen);await health(17);
+    gates[3].resolve();await flush();
+    assert.equal(entries[3].startMs,7000);assert.equal(entries[3].endMs,9000);
+  });
   test('player status exposes only its own state and never another tab transcript or session identifiers',async()=>{
     const captions:unknown[]=[];installChrome(activeSession(),speechLocal(),captions);
     const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,translate:async()=>{throw new Error('must not translate');},cancel(){}});

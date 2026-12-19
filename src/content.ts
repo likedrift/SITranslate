@@ -37,7 +37,7 @@ function boot(){
   }
   async function refreshSelection(){try{const state=await message<{enabled:boolean}>({type:'selection:state'});selectionEnabled=state.enabled;if(!selectionEnabled)closePanel();}catch{selectionEnabled=false;}}
 
-  async function message<T=unknown>(value:unknown):Promise<T>{
+  async function message<T=unknown>(value:{type:string;[key:string]:unknown}):Promise<T>{
     if(!chrome.runtime?.id)throw new Error('扩展已更新或重新加载，请刷新网页后重试。');
     let response;
     try{response=await chrome.runtime.sendMessage(value);}
@@ -48,7 +48,7 @@ function boot(){
     }
     if(!response?.ok)throw new Error(response?.error??'翻译连接中断，请重试。');return response.data as T;
   }
-  document.addEventListener('si-translate:teardown',()=>{closePanel();selectionEnabled=false;scope.__siTranslate=false;});
+  const listeners=new AbortController(),signal=listeners.signal;
   function publish(immediate=false){
     if(statusTimer)clearTimeout(statusTimer);
     const send=()=>{statusTimer=undefined;message({type:'page:status',status}).catch(()=>{});};
@@ -191,38 +191,47 @@ function boot(){
   }
   async function processChanges(){
     mutationTimer=undefined;if(!active)return;
-    const run=generation,nodes=[...changed];changed.clear();
+    const run=generation,nodes=new Set(changed);changed.clear();
     let cleanupStart=performance.now();
     for(const [node,record] of records){
       if(!node.isConnected){record.annotation?.remove();records.delete(node);}
-      else if(node.data!==record.applied){mutedWrite(()=>record.annotation?.remove());record.version++;records.delete(node);}
+      else if(nodes.size&&node.data!==record.applied){mutedWrite(()=>record.annotation?.remove());record.version++;records.delete(node);}
       if(performance.now()-cleanupStart>6){await yieldThread();cleanupStart=performance.now();if(run!==generation||!active)return;}
     }
     // Skip descendants if a changed ancestor is already scheduled.
-    const roots=nodes.filter(n=>n.isConnected&&!n.parentElement?.closest('[data-si-owned]')&&!nodes.some(other=>other!==n&&other.contains(n)));
-    for(const root of roots)await collect(root,run);
+    if(!nodes.size)return;
+    roots: for(const node of nodes){
+      if(performance.now()-cleanupStart>6){await yieldThread();cleanupStart=performance.now();if(run!==generation||!active)return;}
+      if(!node.isConnected||node.parentElement?.closest('[data-si-owned]'))continue;
+      for(let parent=node.parentNode;parent;parent=parent.parentNode)if(nodes.has(parent))continue roots;
+      await collect(node,run);
+      if(run!==generation||!active)return;
+    }
     if(run===generation)void drain(run);
   }
   function watch(){
     observedShadows=new WeakSet();
     observer=new MutationObserver(events=>{
       if(muted||!active)return;
+      let removed=false;
       for(const event of events){
         if(event.target instanceof Element&&event.target.closest('[data-si-owned]'))continue;
+        if(!removed)for(const node of event.removedNodes){
+          if(!(node instanceof Element&&node.hasAttribute('data-si-owned'))){removed=true;break;}
+        }
         if(event.type==='attributes')changed.add(event.target);
         else if(event.type==='characterData'){const record=records.get(event.target as Text);if(record&&event.target.textContent===record.applied)continue;changed.add(event.target);}
         else for(const node of event.addedNodes)if(!(node instanceof Element&&node.hasAttribute('data-si-owned')))changed.add(node);
       }
-      if(events.some(e=>[...e.removedNodes].some(n=>!(n instanceof Element&&n.hasAttribute('data-si-owned'))))&&!changed.size)changed.add(document.body);
-      if(changed.size){if(mutationTimer)clearTimeout(mutationTimer);mutationTimer=setTimeout(()=>void processChanges(),350);}
+      if(changed.size||removed){if(mutationTimer)clearTimeout(mutationTimer);mutationTimer=setTimeout(()=>void processChanges(),350);}
     });observer.observe(document.body,observeOptions);
   }
-  function stop(invalidateStart=true){
+  function stop(invalidateStart=true,publishStatus=true){
     if(invalidateStart)startToken++;
     const oldTask=taskId;active=false;generation++;processing=false;observer?.disconnect();observer=undefined;
     if(mutationTimer)clearTimeout(mutationTimer);mutationTimer=undefined;changed.clear();pending=[];
     if(oldTask)message({type:'task:cancel',taskId:oldTask}).catch(()=>{});
-    status.state='stopped';publish(true);
+    status.state='stopped';if(publishStatus)publish(true);
   }
   async function restore(invalidateStart=true){
     stop(invalidateStart);const run=generation;let start=performance.now();
@@ -533,13 +542,16 @@ function boot(){
     selectionRange=range;selectionAnchor=anchor;trigger();
   }
   // No text leaves the page in these selection listeners; only an explicit click invokes translation.
-  document.addEventListener('pointerup',event=>{if(panelHost&&event.composedPath().includes(panelHost))return;rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,90);},{passive:true});
-  document.addEventListener('keyup',event=>{if(event.key==='Escape'){if(selectionTimer)clearTimeout(selectionTimer);closePanel();return;}if(event.shiftKey||['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)){if(panelHost&&event.composedPath().includes(panelHost))return;rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,100);}});
-  document.addEventListener('pointerdown',event=>{if(panelHost&&!panelPinned&&!event.composedPath().includes(panelHost)&&selectionPhase!=='button')closePanel();},{passive:true});
-  document.addEventListener('scroll',()=>{if(selectionPhase==='button')closePanel();},{passive:true,capture:true});
-  window.addEventListener('resize',positionPanel,{passive:true});
-  window.addEventListener('pagehide',()=>{stop();closePanel();});
-  chrome.runtime.onMessage.addListener((value,_sender,respond)=>{
+  document.addEventListener('pointerup',event=>{if(panelHost&&event.composedPath().includes(panelHost))return;rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,90);},{signal,passive:true});
+  document.addEventListener('keyup',event=>{if(event.key==='Escape'){if(selectionTimer)clearTimeout(selectionTimer);closePanel();return;}if(event.shiftKey||['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)){if(panelHost&&event.composedPath().includes(panelHost))return;rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,100);}},{signal});
+  document.addEventListener('pointerdown',event=>{if(panelHost&&!panelPinned&&!event.composedPath().includes(panelHost)&&selectionPhase!=='button')closePanel();},{signal,passive:true});
+  document.addEventListener('scroll',()=>{if(selectionPhase==='button')closePanel();},{signal,passive:true,capture:true});
+  window.addEventListener('resize',positionPanel,{signal,passive:true});
+  window.addEventListener('pagehide',()=>{
+    stop(true,false);closePanel();
+    if(statusTimer)clearTimeout(statusTimer);
+  },{signal});
+  const onMessage:Parameters<typeof chrome.runtime.onMessage.addListener>[0]=(value,_sender,respond)=>{
     if(value?.type==='selection:refresh'){void refreshSelection();respond(true);return;}
     if(value?.type==='selection:progress'&&value.requestId===selectionRequest&&selectionPhase==='loading'){const displayed=selectionPacer.setTarget(selectionRequest,value.text,performance.now(),{snap:reducedMotion()});showResult(displayed,false,true);if(selectionPacer.hasPending())ensureSelectionSmooth();respond(true);return;}
     if(value?.type==='selection:open'){
@@ -555,6 +567,14 @@ function boot(){
       case 'page:get-status':return status;
     }};
     operation().then(respond,()=>respond(false));return true;
-  });
+  };
+  chrome.runtime.onMessage.addListener(onMessage);
+  document.addEventListener('si-translate:teardown',()=>{
+    listeners.abort();stop();closePanel();
+    if(selectionTimer)clearTimeout(selectionTimer);
+    if(statusTimer)clearTimeout(statusTimer);
+    selectionEnabled=false;scope.__siTranslate=false;
+    chrome.runtime?.onMessage?.removeListener(onMessage);
+  },{signal});
   void refreshSelection();
 }

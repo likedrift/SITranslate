@@ -113,12 +113,14 @@ async function saveStep1(runTest: boolean) {
   const apiKey = value('w-api-key').trim();
   const target = value('w-target');
   if (!baseUrl || !model) { setStatus('w-step1-status', '请填写服务地址和模型名称。', 'error'); return; }
-  if (!apiKey && !/127\.0\.0\.1|localhost/.test(baseUrl)) { setStatus('w-step1-status', '请先粘贴 API Key。', 'error'); return; }
-
   let permission: string;
   try { permission = endpointFor(baseUrl).permission; }
   catch (err) { setStatus('w-step1-status', (err as Error).message, 'error'); return; }
 
+  if (!apiKey && !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(baseUrl).hostname)) {
+    setStatus('w-step1-status', '请先粘贴 API Key。', 'error');
+    return;
+  }
   const grant = chrome.permissions.request({ origins: [permission] });
   el<HTMLButtonElement>('w-save-test').disabled = true;
   el<HTMLButtonElement>('w-save-only').disabled = true;
