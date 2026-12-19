@@ -6,7 +6,10 @@ import {mkdir,cp,readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {mockASR} from './fixtures/mock-asr.mjs';
 const results=[],requests=[],prompts=[],streamTimings=[];let translationDelay=0,glossaryPromptAt=Number.POSITIVE_INFINITY;
-const translatedText=text=>text==='長文表示。'?'这是一段正在生成的中文字幕。'.repeat(7)+'末页新字':text==='皆さん、こんにちは。'?'大家好。':text==='閲読一。'?'第一句字幕需要保留足够的时间才能看完。':text==='閲読二。'?'第二句字幕已经到达，前一句也应该可以回看。':text==='検証失敗。'?'需要撤回的临时译文':text.startsWith('検証')?'译：'+text:'这是直播中文字幕。';
+const opening='新しいモデルについては',continuation='実は社内でも議論が続いていて、まず一部のユーザーに試してもらってから公開時期を調整する予定です。';
+const paragraph='关于新模型，公司内部一直在讨论。我们准备先邀请一部分用户试用，听听他们的意见，再根据反馈调整发布计划，确保大家都能顺利使用新功能。';
+const longSource='長い字幕を最後のページまで表示できるかどうか確認します。';
+const translatedText=text=>text===opening+continuation?paragraph:text===longSource?'这是一段正在生成的中文字幕。'.repeat(7)+'末页新字':text==='皆さん、こんにちは。'?'大家好。':text==='閲読一。'?'第一句字幕需要保留足够的时间才能看完。':text==='閲読二。'?'第二句字幕已经到达，前一句也应该可以回看。':text==='検証失敗。'?'需要撤回的临时译文':text.startsWith('検証')?'译：'+text:'这是直播中文字幕。';
 const server=http.createServer(async(req,res)=>{
   if(req.url==='/v1/chat/completions'){
     let raw='';for await(const c of req)raw+=c;const input=JSON.parse(raw),blocks=JSON.parse(input.messages[1].content).blocks;requests.push(blocks);prompts.push(String(input.messages?.[0]?.content??''));if(translationDelay)await new Promise(r=>setTimeout(r,translationDelay));const segments=blocks.flatMap(b=>b.segments.map(s=>({id:s.id,text:translatedText(s.text)})));
@@ -36,6 +39,17 @@ const activate=()=>worker.evaluate(id=>chrome.tabs.update(id,{active:true}),tabI
 async function until(fn,timeout=18000){const end=Date.now()+timeout;while(Date.now()<end){if(await fn())return;await new Promise(resolve=>setTimeout(resolve,100));}throw new Error('Condition timed out: '+JSON.stringify(await rpc('speech:status')));}
 async function step(name,fn){await fn();results.push({name,passed:true});console.log('PASS '+name);}
 async function captionTexts(){const cdp=await context.newCDPSession(page);try{return (await cdp.send('Accessibility.getFullAXTree')).nodes.filter(n=>n.role?.value==='StaticText').map(n=>n.name?.value??'');}finally{await cdp.detach();}}
+async function captionCard(){
+  return worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:()=>{
+    const host=document.querySelector('[data-si-owned=video]');
+    const root=host&&chrome.dom.openOrClosedShadowRoot(host);
+    const card=root?.querySelector('.caption'),target=root?.querySelector('.target'),prev=root?.querySelector('.prev-line');
+    if(!card||!target||!prev)return null;
+    const style=getComputedStyle(target);
+    return {paragraph:card.dataset.paragraph,align:style.textAlign,wrap:style.textWrap,target:target.textContent,
+      previous:prev.hidden?'':prev.textContent,lines:Math.round(target.getBoundingClientRect().height/parseFloat(style.lineHeight))};
+  }}))[0].result,tabId);
+}
 async function captionHas(name){const cdp=await context.newCDPSession(page);try{return (await cdp.send('Accessibility.getFullAXTree')).nodes.some(n=>n.role?.value==='button'&&n.name?.value===name);}finally{await cdp.detach();}}
 async function captionClick(name){const cdp=await context.newCDPSession(page);try{const node=(await cdp.send('Accessibility.getFullAXTree')).nodes.find(n=>n.role?.value==='button'&&n.name?.value===name);assert.ok(node,'Missing caption control: '+name);const {model}=await cdp.send('DOM.getBoxModel',{backendNodeId:node.backendDOMNodeId});await page.mouse.click((model.content[0]+model.content[2])/2,(model.content[1]+model.content[5])/2);}finally{await cdp.detach();}}
 try{
@@ -128,7 +142,33 @@ try{
     const merged=[3,4,5,6].map(n=>`検証待機${n}。`).join('');
     await until(async()=> (await rpc('speech:status')).lastTranslation==='译：'+merged);assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証待機1。','検証待機2。',merged]);translationDelay=0;await rpc('speech:stop');
   });
+  await step('Default sentence mode stitches a Japanese breath into one request and shows a four-line paragraph with an unlabelled predecessor',async()=>{
+    assert.equal((await rpc('caption:get')).readingMode,'sentence');
+    assert.equal(await popup.locator('#caption-reading option[value=sentence]').textContent(),'成段顺译（自然连贯 · 推荐）');
+    await activate();await rpc('speech:start');
+    await until(async()=>(await captionCard())?.target==='大家好。');
+    const short=await captionCard();
+    assert.equal(short.align,'center');assert.match(short.wrap,/balance/);
+    const before=requests.length;
+    mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'thought-start',transcript:opening});
+    await until(async()=>(await rpc('speech:status')).lastSource===opening);
+    await new Promise(r=>setTimeout(r,600));
+    mock.emit({type:'conversation.item.input_audio_transcription.text',item_id:'thought-end',text:'',stash:'実は社内でも'});
+    await until(async()=>(await rpc('speech:status')).lastSource==='実は社内でも');
+    await new Promise(r=>setTimeout(r,700));
+    assert.equal(requests.length,before);
+    mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'thought-end',transcript:continuation});
+    await until(async()=>(await captionCard())?.target===paragraph);
+    const card=await captionCard();
+    assert.equal(card.paragraph,'true');assert.equal(card.align,'left');assert.match(card.wrap,/pretty/);
+    assert.equal(card.lines,4);assert.equal(card.previous,'大家好。');
+    assert.ok(!(await captionTexts()).some(t=>t.includes('上一条：')));
+    assert.deepEqual(requests.slice(before).map(blocks=>blocks[0].segments[0].text),[opening+continuation]);
+    assert.equal(requests.at(-1)[0].context,'皆さん、こんにちは。 => 大家好。');
+    await rpc('speech:stop');
+  });
   await step('A realtime timed prefix is translated once and the final cumulative snapshot sends only new words',async()=>{
+    await rpc('caption:save',{patch:{readingMode:'balanced'}});
     await activate();await rpc('speech:start');await until(async()=>(await rpc('speech:status')).completed>0);
     const before=requests.length,prefix='検証の前半の紹介を詳しく始めます',suffix='検証の後半も説明します。';
     mock.emit({type:'conversation.item.input_audio_transcription.text',item_id:'timed-growth',text:prefix,stash:'まだ未確認'});
@@ -137,6 +177,7 @@ try{
     await until(async()=>(await rpc('speech:status')).lastTranslation==='译：'+suffix);
     assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),[prefix,suffix]);
     assert.ok(requests.at(-1)[0].context.includes(prefix));await rpc('speech:stop');
+    await rpc('caption:save',{patch:{readingMode:'sentence'}});
   });
   await step('Worker restart keeps the capture session and restores its translation configuration',async()=>{
     await activate();await rpc('speech:start');await until(async()=> (await rpc('speech:status')).state==='active');
@@ -306,23 +347,23 @@ try{
     await page.evaluate(()=>{globalThis.pageClicks=0;document.body.addEventListener('click',()=>globalThis.pageClicks++);});
     const end=mock.stats.audioMs;await new Promise(r=>setTimeout(r,120));mock.emitStreaming({sentence_id:20,begin_time:0,end_time:end,sentence_end:true,text:'閲読一。'});
     await until(async()=>(await captionTexts()).includes(translatedText('閲読一。')));assert.ok(!(await captionTexts()).some(t=>t.includes('暂停滚动仍在采集和计费')));assert.match(await popup.locator('#caption-pause-note').textContent()??'',/不会停止采集和计费/);await captionClick('字幕操作');assert.ok((await captionTexts()).some(t=>t.includes('暂停滚动仍在采集和计费')));await captionClick('暂停字幕滚动');mock.emitStreaming({sentence_id:21,begin_time:end,end_time:mock.stats.audioMs,sentence_end:true,text:'閲読二。'});await until(async()=>(await rpc('speech:status')).lastTranslation===translatedText('閲読二。'));
-    assert.ok((await captionTexts()).includes(translatedText('閲読一。')));assert.ok(!(await captionTexts()).includes(translatedText('閲読二。')));await captionClick('回到最新');await until(async()=>(await captionTexts()).includes(translatedText('閲読二。')));assert.ok((await captionTexts()).some(t=>t.startsWith('上一条：')));await captionClick('上一条译文');assert.ok((await captionTexts()).includes(translatedText('閲読一。')));await page.screenshot({path:'artifacts/live-reading-controls.png'});await captionClick('回到最新');
+    assert.ok((await captionTexts()).includes(translatedText('閲読一。')));assert.ok(!(await captionTexts()).includes(translatedText('閲読二。')));await captionClick('回到最新');await until(async()=>(await captionTexts()).includes(translatedText('閲読二。')));assert.equal((await captionCard()).previous,translatedText('閲読一。'));await captionClick('上一条译文');assert.ok((await captionTexts()).includes(translatedText('閲読一。')));await page.screenshot({path:'artifacts/live-reading-controls.png'});await captionClick('回到最新');
     const d=await rpc('speech:diagnostics');assert.ok(d.metrics.asrMs?.samples>0);assert.ok(d.metrics.displayWaitMs?.samples>0);assert.equal(await page.evaluate(()=>globalThis.pageClicks),0);
   });
   await step('Balanced mode protects reading time while live mode follows the growing last page before SSE completes',async()=>{
     await rpc('caption:save',{patch:{readingMode:'balanced'}});await rpc('cache:clear');
     const done=(await rpc('speech:status')).completed;
-    mock.emitStreaming({sentence_id:40,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'長文表示。'});
+    mock.emitStreaming({sentence_id:40,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:longSource});
     // In balanced mode, the just-shown current sentence stays readable instead of being evicted within 200 ms.
     await new Promise(r=>setTimeout(r,500));
     assert.ok((await captionTexts()).includes(translatedText('閲読二。')));
     await until(async()=>(await captionTexts()).some(t=>t.includes('正在生成的中文字幕')));
-    assert.ok((await captionTexts()).some(t=>t.startsWith('上一条：')));
+    assert.equal((await captionCard()).previous,translatedText('閲読二。'));
     await until(async()=>(await rpc('speech:status')).completed>done);
     // Live mode exposes the growing streamed last page immediately before SSE completion.
     await rpc('caption:save',{patch:{readingMode:'live'}});await rpc('cache:clear');
     const liveDone=(await rpc('speech:status')).completed;
-    mock.emitStreaming({sentence_id:401,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'長文表示。'});
+    mock.emitStreaming({sentence_id:401,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:longSource});
     await until(async()=>(await captionTexts()).some(t=>t.endsWith('末页新字')));
     assert.equal((await rpc('speech:status')).completed,liveDone);assert.ok(!streamTimings.at(-1).doneAt);
     await until(async()=>(await rpc('speech:status')).completed>liveDone);

@@ -1,5 +1,8 @@
 export interface LiveCaption {id:string;version:string;source:string;text:string;final:boolean;streamed?:boolean;traceId?:string;sourceEndAt?:number;arrivedAt:number}
 export const readingMs=(text:string)=>Math.min(6000,Math.max(1800,1100+Array.from(text).length*95));
+export function sentenceHoldMs(text:string):number{
+  return Math.min(5200,Math.max(1200,900+Array.from(text).length*75));
+}
 // Bounded reading buffer; no audio, DOM or timers. The page owns its existing refresh timer.
 export class LiveReader {
   private confirmed=new Map<string,LiveCaption>();
@@ -36,8 +39,12 @@ export class LiveReader {
     if(mode==='sentence'){
       // Hold steady on the complete current sentence until the next complete sentence is ready.
       if(!next.final)return;
-      const minHold=this.pending>=2?600:1000;
-      const deadline=Math.min(this.shownAt+minHold,next.arrivedAt+1200);
+      const hold=sentenceHoldMs(current.text);
+      // An old arrival time must not erase the reading floor after a backlog or pause.
+      const backlog=this.items.slice(i+2).some(c=>c.final);
+      const deadline=backlog
+        ?Math.max(this.shownAt+1150,Math.min(this.shownAt+Math.round(hold*.52),next.arrivedAt+1300))
+        :Math.max(this.shownAt+Math.min(hold,2500),Math.min(this.shownAt+hold,next.arrivedAt+2200));
       if(now<deadline)return;
       this.show(next,now);return;
     }

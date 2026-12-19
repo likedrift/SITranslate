@@ -136,6 +136,7 @@ export class CompatibleAdapter implements ProviderAdapter {
       messages:[{role:'system',content:systemPrompt(input,language,plainLive)},
       {role:'user',content:JSON.stringify({blocks:input.blocks})}]};
     if(profile.jsonMode)body.response_format={type:'json_object'};
+    if(input.kind==='subtitle'&&profile.disableThinking&&!/^(?:o[134](?:$|-)|.*reasoner)/i.test(profile.model.trim()))body.temperature=0.2;
     const {content,usage:used,finishReason}=await requestChatCompletion(profile,body,signal,onText);
     onUsage(used);
     if(finishReason==='length')throw new IncompleteOutputError('模型输出被截断，缩小批次后仍未完成。可重试失败部分。');

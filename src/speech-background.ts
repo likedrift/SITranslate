@@ -2,9 +2,9 @@ import {DEFAULT_SPEECH,IDLE_SPEECH,isSpeechStatus,clipSpeechContextForModel,norm
 import {normalizeGlossaries,type GlossaryStore} from './core/glossary';
 import {liveInterruptHint} from './core/live-hints';
 import type {PublicConfig,TranslationInput,TranslationResult,TranslationObserver} from './core/types';
-import {Utterances,enqueuePiece,LIVE_QUEUE_LIMIT,pieceParts,pieceTraceIds,type SpeechPiece} from './core/utterances';
+import {Utterances,SemanticThoughtBuffer,pieceItemId,enqueuePiece,LIVE_QUEUE_LIMIT,pieceParts,pieceTraceIds,type SpeechPiece} from './core/utterances';
 import {SpeechDiagnostics,diagnosticSettings,type SpeechTrace} from './core/speech-diagnostics';
-import {liveContext,liveGlossary,liveRequestContext,isLiveContextLeak} from './core/live-translate';
+import {LiveDialogueMemory,liveGlossary,liveRequestContext,isLiveContextLeak} from './core/live-translate';
 import {RateLimitError} from './core/provider';
 import {rateLimitBackoffMs} from './core/rate-limit';
 const SKIP_AFTER_MS=12000,EXPIRE_AFTER_MS=15000,TRANSLATION_TIMEOUT_MS=12000;
@@ -18,9 +18,10 @@ interface InflightJob{
 }
 export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number,url?:string,documentId?:string)=>void|Promise<void>;onTabDetach?:(tabId:number)=>Promise<void>;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;serializeGlossary?:<T>(operation:()=>Promise<T>)=>Promise<T>;onGlossarySync?:(store:GlossaryStore)=>void;speechTermsForTab?:(url?:string)=>string|undefined;pipelineConcurrency?:number}){
   const maxPipeline=Math.max(1,Math.min(MAX_LIVE_PIPELINE,deps.pipelineConcurrency??MAX_LIVE_PIPELINE));
-  let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],epoch=0,context='',shownOrder=-1;
+  let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],epoch=0,shownOrder=-1;
   let inflightJobs:InflightJob[]=[],pipelineLimit=maxPipeline,cleanStreak=0,rateLimitUntil=0,draining=false;
-  const utterances=new Utterances(),latest=new Map<string,string>(),translatedPieces=new Map<string,string>(),finalItems=new Set<string>();
+  const utterances=new Utterances('paragraph'),thought=new SemanticThoughtBuffer(),dialogue=new LiveDialogueMemory();
+  const latest=new Map<string,string>(),translatedPieces=new Map<string,string>(),finalItems=new Set<string>();
   const diagnostics=new SpeechDiagnostics(),sourceMeta=new Map<string,{firstAt:number;receivedAt:number;sourceEndAt?:number;startMs?:number;endMs?:number}>();
   let counters={asrEvents:0,asrIntermediate:0,asrStableIntermediate:0};
   let tailTimer:ReturnType<typeof setTimeout>|undefined,rateLimitTimer:ReturnType<typeof setTimeout>|undefined;
@@ -29,28 +30,38 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   function scheduleTailFlush(now=Date.now()){
     clearTailTimer();
     if(!['connecting','active'].includes(state.state))return;
-    const due=utterances.nextTailFlushAt();if(due===undefined)return;
+    const due=Math.min(utterances.nextTailFlushAt()??Infinity,thought.nextFlushAt()??Infinity);
+    if(!Number.isFinite(due))return;
     const run=epoch,sessionId=state.sessionId;
     tailTimer=setTimeout(()=>{
       tailTimer=undefined;
       if(run!==epoch||sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;
-      enqueue(utterances.flush());scheduleTailFlush();
+      accept(utterances.flush());scheduleTailFlush();
     },Math.max(0,due-now));
   }
-  function enqueue(pieces:SpeechPiece[]){
-    for(let piece of pieces){
-      if(translatedPieces.get(piece.id)===piece.text)continue;
-      const meta=sourceMeta.get(piece.id.slice(0,piece.id.lastIndexOf(':'))),traceId=crypto.randomUUID();
+  function accept(pieces:SpeechPiece[],event?:{itemId:string;final:boolean;active:boolean}){
+    const fresh=pieces.filter(piece=>translatedPieces.get(piece.id)!==piece.text);
+    for(const piece of fresh){
+      const meta=sourceMeta.get(pieceItemId(piece));
       const capturedMs=Math.floor(state.seconds*1000);
-      const startMs=meta?.startMs??Math.max(state.timeOffsetMs??0,capturedMs-2000);
-      const endMs=meta?.endMs??(capturedMs>startMs&&meta?.startMs===undefined?capturedMs:undefined);
-      piece={...piece,traceId,startMs,endMs,sourceEndAt:meta?.sourceEndAt};
-      diagnostics.add({id:traceId,createdAt:piece.at,sourceChars:piece.text.length,
-        ...(meta?{commitMs:Math.max(0,piece.at-meta.receivedAt)}:{}),
-        ...(meta?.sourceEndAt!==undefined?{asrMs:Math.max(0,meta.receivedAt-meta.sourceEndAt)}:{})});
-      const prior=queue;
+      piece.startMs=meta?.startMs??Math.max(state.timeOffsetMs??0,capturedMs-2000);
+      piece.endMs=meta?.endMs??(capturedMs>piece.startMs&&meta?.startMs===undefined?capturedMs:undefined);
+      piece.sourceEndAt=meta?.sourceEndAt;
+      piece.traceId=crypto.randomUUID();
       latest.delete(piece.id);latest.set(piece.id,piece.text);
-      queue=enqueuePiece(queue,{...piece,context:liveContext(context,piece.context??'')});
+    }
+    enqueue(utterances.mode==='paragraph'?thought.update(fresh,Date.now(),event):fresh);
+  }
+  function enqueue(pieces:SpeechPiece[]){
+    for(const piece of pieces){
+      for(const part of pieceParts(piece)){
+        const meta=sourceMeta.get(pieceItemId(part));
+        diagnostics.add({id:part.traceId!,createdAt:part.at,sourceChars:part.text.length,
+          ...(meta?{commitMs:Math.max(0,part.at-meta.receivedAt)}:{}),
+          ...(meta?.sourceEndAt!==undefined?{asrMs:Math.max(0,meta.receivedAt-meta.sourceEndAt)}:{})});
+      }
+      const prior=queue;
+      queue=enqueuePiece(queue,piece);
       for(const old of prior)for(const id of pieceTraceIds(old)){
         if(queue.some(p=>pieceTraceIds(p).includes(id)))continue;
         const part=pieceParts(old).find(p=>p.traceId===id);
@@ -62,10 +73,25 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     }
     void pump();
   }
-  let lock=Promise.resolve<unknown>(undefined),testing=false,rateLimitStreak=0,speechGlossary='';
+  function applyReadingMode(readingMode:unknown){
+    const mode=readingMode==='balanced'||readingMode==='live'?'streaming':'paragraph';
+    if(utterances.mode===mode)return;
+    utterances.mode=mode;
+    if(mode==='streaming'){
+      enqueue(thought.flush());
+      accept(utterances.flush());
+    }
+    thought.reset();
+    scheduleTailFlush();
+  }
+  chrome.storage.onChanged?.addListener((changes,area)=>{
+    if(area==='local'&&changes.captionLayout)applyReadingMode(changes.captionLayout.newValue?.readingMode);
+  });
+  let lock=Promise.resolve<unknown>(undefined),testing=false,stopping=false,rateLimitStreak=0,speechGlossary='';
   async function refreshGlossary(){const saved=await chrome.storage.local.get('speechSettings');speechGlossary=liveGlossary((saved.speechSettings as {context?:unknown}|undefined)?.context);}
   const loaded=deps.ready.then(async()=>{const data=await chrome.storage.session.get(['speechState','speechConfig','speechDiagnostics']);if(isSpeechStatus(data.speechState))state=data.speechState;if(data.speechConfig)config=data.speechConfig;if(data.speechDiagnostics){diagnostics.load(data.speechDiagnostics.rows);counters={...counters,...data.speechDiagnostics.counters};}
     await refreshGlossary();
+    applyReadingMode((await chrome.storage.local.get('captionLayout')).captionLayout?.readingMode);
     const contexts=await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.OFFSCREEN_DOCUMENT]});
     if(!contexts.length&&['active','connecting'].includes(state.state)){state={...state,state:'stopped',message:'上次音频会话已中断，请重新开启。'};await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[891]});}
     if(contexts.length&&['active','connecting'].includes(state.state)){for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';await caption({resetProvisional:true});}
@@ -85,8 +111,12 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   const running=()=>['active','connecting'].includes(state.state);
   const samePage=(url:string)=>!!state.pageUrl&&url.split('#')[0]===state.pageUrl.split('#')[0];
   function resetPipeline(){
-    clearTailTimer();clearRateLimitTimer();
+    clearTailTimer();clearRateLimitTimer();thought.reset();
     inflightJobs=[];queue=[];rateLimitStreak=0;rateLimitUntil=0;pipelineLimit=maxPipeline;cleanStreak=0;draining=false;
+  }
+  function resetRecognition(){
+    resetPipeline();utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();
+    finalItems.clear();dialogue.reset();shownOrder=-1;
   }
   // Streaming timestamps restart at zero on each socket, while the capture clock continues.
   function advanceTimeBase(){
@@ -99,7 +129,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     advanceTimeBase();
     epoch++;deps.cancel(`subtitle-live-${state.sessionId}`);
     for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';
-    resetPipeline();utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();context='';shownOrder=-1;
+    resetRecognition();
     state={...state,state:'connecting',recognitionId:crypto.randomUUID(),resumePending:true,lastSource:'',lastTranslation:'',sourceTime:undefined,timing:undefined,message:'正在同步播放位置，随后自动继续翻译…'};
     await command({action:'suspend',sessionId:state.sessionId,recognitionId:state.recognitionId});
     await caption({reset:true});await persist(true);
@@ -116,7 +146,8 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     if(attached===false)throw new Error('字幕恢复失败。');
   }
   async function stop(message='实时语音翻译已停止。',error=false,hint=''){
-    epoch++;speechGlossary='';for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';resetPipeline();utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();deps.cancel(`subtitle-live-${state.sessionId}`);
+    stopping=true;
+    epoch++;speechGlossary='';for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';resetRecognition();deps.cancel(`subtitle-live-${state.sessionId}`);
     try{if((await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.OFFSCREEN_DOCUMENT]})).length){await command({action:'stop'});await chrome.offscreen.closeDocument();}}catch{ /* Closing a tab may have already released capture. */ }
     await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[891]});
     if(running()&&state.tabId>=0)await deps.onTabDetach?.(state.tabId);
@@ -175,6 +206,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         diagnostics.update(head.traceId,{targetChars:state.lastTranslation.length});
         state.timing={queueMs:head.queueMs,translationMs:s.doneAt-head.networkAt,textToCaptionMs:s.doneAt-head.item.at};
         const {startMs,endMs,id,text}=head.item;
+        dialogue.add(text,state.lastTranslation);
         const entryId=state.timeOffsetMs?state.timeOffsetMs+'-'+id:id;
         deps.onTranscript?.({sessionId:state.sessionId,tabId:state.tabId,url:state.pageUrl,id:entryId,startMs:startMs!,endMs,source:text,translation:state.lastTranslation});
         await caption({source:head.item.text,translation:state.lastTranslation,pieceId:head.item.id,version:head.version,traceId:head.traceId,sourceEndAt:head.item.sourceEndAt});
@@ -197,7 +229,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     const note=(patch:Partial<SpeechTrace>)=>{for(const id of job.traceIds)diagnostics.update(id,patch);};
     const isHead=()=>inflightJobs[0]===job;
     const valid=()=>run===epoch&&state.state==='active'&&jobUnchanged(job)&&job.item.order>=shownOrder;
-    const reqContext=liveRequestContext(job.item.context??'',job.item.text);
+    const reqContext=liveRequestContext(dialogue.context(job.item.context),job.item.text);
     const timeout=setTimeout(()=>{
       if(run===epoch&&!job.settled){
         deps.cancel(`subtitle-live-${sessionId}`);
@@ -205,7 +237,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         for(const queued of queue)for(const id of pieceTraceIds(queued))diagnostics.update(id,{outcome:'skipped'});
         epoch++;
         const head=inflightJobs[0]??job;
-        resetPipeline();
+        resetPipeline();scheduleTailFlush();
         void caption({failed:true,pieceId:head.item.id,version:head.version});
         state.message='文字翻译超时，已跳过，继续识别。';
         void persist(true);
@@ -278,7 +310,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     const effectiveTerms=pageTerms!==undefined?clipSpeechContextForModel(pageTerms,baseSettings.model):baseSettings.context;
     const settings:SpeechSettings={...baseSettings,context:effectiveTerms};
     speechGlossary=liveGlossary(settings.context);
-    testing=test;state={...IDLE_SPEECH,state:'connecting',sessionId:crypto.randomUUID(),recognitionId:crypto.randomUUID(),pageUrl:test?undefined:tab.url,tabId:test?-1:tab.id!,message:test?'正在测试语音连接…':'正在连接语音服务…'};context='';shownOrder=-1;await persist(true);
+    stopping=false;testing=test;state={...IDLE_SPEECH,state:'connecting',sessionId:crypto.randomUUID(),recognitionId:crypto.randomUUID(),pageUrl:test?undefined:tab.url,tabId:test?-1:tab.id!,message:test?'正在测试语音连接…':'正在连接语音服务…'};await persist(true);
     try{
       if(!test)await attachCaption();
       await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[891],addRules:[speechAuthRule(settings.endpoint,settings.model,settings.apiKey,chrome.runtime.id)]});
@@ -305,12 +337,12 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     }
     if(['speech:health','speech:ready','speech:transcript','speech:failed','speech:warning'].includes(m.type)){
       if(!offscreen)throw new Error('语音事件只允许来自音频处理页。');
-      if(m.sessionId!==state.sessionId||m.recognitionId!==state.recognitionId||!['connecting','active'].includes(state.state))return;
+      if(stopping||m.sessionId!==state.sessionId||m.recognitionId!==state.recognitionId||!['connecting','active'].includes(state.state))return;
       if(m.type==='speech:failed')return serial(()=>m.sessionId===state.sessionId&&m.recognitionId===state.recognitionId?stop(String(m.message??'音频连接失败。').slice(0,300),true):Promise.resolve(state));
       if(m.type==='speech:ready'){if(testing)return serial(()=>m.sessionId===state.sessionId?stop('语音连接成功，可以开始直播翻译。'):Promise.resolve(state));state.state='active';state.message='已连接，等待标签页声音。';await caption({resumed:true});await persist(true);return;}
-      if(m.type==='speech:warning'){if(m.reconnecting){advanceTimeBase();for(const active of inflightJobs)for(const id of active.traceIds)diagnostics.update(id,{outcome:'cancelled'});if(inflightJobs[0])void caption({failed:true,pieceId:inflightJobs[0].item.id,version:inflightJobs[0].version});for(const p of queue)for(const id of pieceTraceIds(p))diagnostics.update(id,{outcome:'cancelled'});epoch++;resetPipeline();deps.cancel(`subtitle-live-${state.sessionId}`);state.state='connecting';utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();finalItems.clear();shownOrder=-1;}state.message=String(m.message).slice(0,300);await persist(true);return;}
-      if(m.type==='speech:health'){state.seconds=Math.max(0,Number(m.seconds)||0);state.sentBytes=Math.max(0,Number(m.sentBytes)||0);state.hasAudio=!!m.hasAudio;if(m.asrUsage&&['inputTokens','outputTokens','totalTokens'].every(k=>Number.isSafeInteger(m.asrUsage[k])&&m.asrUsage[k]>=0&&m.asrUsage[k]<=2e12))state.asrUsage={inputTokens:m.asrUsage.inputTokens,outputTokens:m.asrUsage.outputTokens,totalTokens:m.asrUsage.totalTokens};const silentSeconds=Math.max(0,Number(m.silentSeconds)||0);const hasErrorNotice=/失败|过于频繁/.test(state.message);if(!hasErrorNotice){if(!state.hasAudio&&silentSeconds>=20&&state.completed>0)state.message='持续静音中（暂停或静音仍在计费，不用时请停止）。';else if(!state.hasAudio&&state.seconds>8)state.message='未检测到声音，请播放直播并检查播放器是否静音。';}if(m.sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;enqueue(utterances.flush());scheduleTailFlush();await persist();return;}
-      if(state.resumePending)return;
+      if(m.type==='speech:warning'){if(m.reconnecting){advanceTimeBase();for(const active of inflightJobs)for(const id of active.traceIds)diagnostics.update(id,{outcome:'cancelled'});if(inflightJobs[0])void caption({failed:true,pieceId:inflightJobs[0].item.id,version:inflightJobs[0].version});for(const p of queue)for(const id of pieceTraceIds(p))diagnostics.update(id,{outcome:'cancelled'});epoch++;resetRecognition();deps.cancel(`subtitle-live-${state.sessionId}`);state.state='connecting';}state.message=String(m.message).slice(0,300);await persist(true);return;}
+      if(m.type==='speech:health'){state.seconds=Math.max(0,Number(m.seconds)||0);state.sentBytes=Math.max(0,Number(m.sentBytes)||0);state.hasAudio=!!m.hasAudio;if(m.asrUsage&&['inputTokens','outputTokens','totalTokens'].every(k=>Number.isSafeInteger(m.asrUsage[k])&&m.asrUsage[k]>=0&&m.asrUsage[k]<=2e12))state.asrUsage={inputTokens:m.asrUsage.inputTokens,outputTokens:m.asrUsage.outputTokens,totalTokens:m.asrUsage.totalTokens};const silentSeconds=Math.max(0,Number(m.silentSeconds)||0);const hasErrorNotice=/失败|过于频繁/.test(state.message);if(!hasErrorNotice){if(!state.hasAudio&&silentSeconds>=20&&state.completed>0)state.message='持续静音中（暂停或静音仍在计费，不用时请停止）。';else if(!state.hasAudio&&state.seconds>8)state.message='未检测到声音，请播放直播并检查播放器是否静音。';}if(m.sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;accept(utterances.flush());scheduleTailFlush();await persist();return;}
+      if(state.resumePending||state.state!=='active')return;
       const text=typeof m.text==='string'?m.text.trim().slice(-1500):'',preview=typeof m.preview==='string'?m.preview.slice(0,500):'';
       const itemId=String(m.itemId??'unknown').slice(0,100);
       const transcriptEpoch=epoch;state.lastSource=(text+preview).slice(0,2000);void caption({source:state.lastSource,fixed:text,draft:preview,itemId,preview:true});
@@ -323,8 +355,9 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(startMs!==undefined&&(endMs??startMs)>=(state.sourceTime?.endMs??state.sourceTime?.beginMs??0)){
         state.sourceTime={beginMs:startMs,endMs};
       }
-      sourceMeta.set(itemId,{startMs,endMs,firstAt:previous?.firstAt??receivedAt,receivedAt,...(sourceEndAt!==undefined?{sourceEndAt}:{})});while(sourceMeta.size>SOURCE_META_LIMIT)sourceMeta.delete(sourceMeta.keys().next().value!);enqueue(utterances.update(itemId,text,!!m.final));
-      if(m.final&&!finalItems.has(itemId)){finalItems.add(itemId);if(finalItems.size>FINAL_ITEM_LIMIT)finalItems.delete(finalItems.values().next().value!);context=liveContext(context,text);}
+      sourceMeta.set(itemId,{startMs,endMs,firstAt:previous?.firstAt??receivedAt,receivedAt,...(sourceEndAt!==undefined?{sourceEndAt}:{})});while(sourceMeta.size>SOURCE_META_LIMIT)sourceMeta.delete(sourceMeta.keys().next().value!);
+      accept(utterances.update(itemId,text,!!m.final),{itemId,final:!!m.final,active:!finalItems.has(itemId)&&!!(text||preview.trim())});
+      if(m.final&&!finalItems.has(itemId)){finalItems.add(itemId);if(finalItems.size>FINAL_ITEM_LIMIT)finalItems.delete(finalItems.values().next().value!);}
       scheduleTailFlush();
       if(m.final)await persist();return;
     }
@@ -392,7 +425,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       }catch{await stop('页面字幕恢复失败，请重新点击开始。',true);}
     });}).catch(()=>{});
   });
-  const footprint=()=>({diagnostics:diagnostics.rows.length,sourceMeta:sourceMeta.size,latest:latest.size,translatedPieces:translatedPieces.size,finalItems:finalItems.size,utterances:utterances.size,utteranceEmitted:utterances.emittedCount,queue:queue.length,contextChars:context.length});
+  const footprint=()=>({diagnostics:diagnostics.rows.length,sourceMeta:sourceMeta.size,latest:latest.size,translatedPieces:translatedPieces.size,finalItems:finalItems.size,utterances:utterances.size,utteranceEmitted:utterances.emittedCount,queue:queue.length,contextChars:dialogue.context().length});
   async function statusForTab(tabId:number){await loaded;const own=state.tabId===tabId;return {state:own?state.state:'idle',message:own?state.message:IDLE_SPEECH.message,needsActivation:own&&state.needsActivation===true};}
   async function controlTab(tabId:number,action:'start'|'stop'|'toggle'){
     await loaded;return serial(async()=>{

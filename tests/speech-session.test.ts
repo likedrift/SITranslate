@@ -2,7 +2,7 @@ import {describe,test} from 'node:test';import assert from 'node:assert/strict';
 import {createSpeechController} from '../src/speech-background.ts';
 import {RateLimitError} from '../src/core/provider.ts';
 import {rateLimitBackoffMs} from '../src/core/rate-limit.ts';
-import {LIVE_CONTEXT_CHARS, liveGlossary} from '../src/core/live-translate.ts';
+import {LIVE_CONTEXT_CHARS, LIVE_DIALOGUE_MAX_CHARS, liveGlossary} from '../src/core/live-translate.ts';
 import {systemPrompt} from '../src/core/provider.ts';
 import {DEFAULT_SPEECH,IDLE_SPEECH} from '../src/core/speech.ts';
 import {LiveReader} from '../src/core/live-reader.ts';
@@ -23,6 +23,44 @@ function activeSession(){
 }
 
 describe('live translation session',{concurrency:1},()=>{
+  test('default sentence mode joins preview activity, respects silence and drains or clears buffers on mode and session changes',async()=>{
+    const session=activeSession(),captions:Record<string,unknown>[]=[],entries:any[]=[],seen:TranslationInput[]=[];
+    installChrome(session,{},captions);
+    let change!:(changes:object,area:string)=>void;
+    Object.assign(chrome.storage,{onChanged:{addListener(fn:typeof change){change=fn;}}});
+    const switchMode=(readingMode:string)=>change({captionLayout:{newValue:{readingMode}}},'local');
+    const clock=installClock(1_700_000_000_000);
+    try{
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>session.speechConfig as never,cancel(){},
+        onTranscript:entry=>entries.push(entry),translate:async input=>{
+          seen.push(input);
+          return {segments:[{id:'live',text:'译文'+seen.length}],cached:false,usage:{input:1,output:1,estimatedCost:0}};
+        }});
+      const send=async(item:string,text:string,extra={})=>{
+        await speech.route({...transcript(item,text),...extra},offscreen);
+        await drain([]);
+      };
+      await send('a','新しいモデルについては',{beginMs:150,endMs:1300});
+      clock.advance(600);await send('b','',{final:false,preview:'仮の草稿'});
+      clock.advance(1050);assert.equal(seen.length,0);
+      await send('b','実は社内でも議論が続いています。',{beginMs:1900,endMs:2900,sourceEndAt:clock.now()-30});
+      const joined='新しいモデルについては実は社内でも議論が続いています。';
+      assert.deepEqual(seen.map(input=>input.blocks[0].segments[0].text),[joined]);
+      assert.deepEqual(entries.map(e=>[e.source,e.startMs,e.endMs]),[[joined,150,2900]]);
+      assert.equal(captions.at(-1)?.sourceEndAt,clock.now()-30);
+      await send('c','本当？');assert.equal(seen[1].blocks[0].context,joined+' => 译文1');
+      await send('d','はい。');assert.equal(seen[2].blocks[0].context,'');
+      await send('e','静かな間');clock.advance(1099);assert.equal(seen.length,3);
+      clock.advance(1);await drain([]);assert.equal(seen[3].blocks[0].segments[0].text,'静かな間');
+      await send('f','途中で');switchMode('balanced');await drain([]);
+      assert.equal(seen[4].blocks[0].segments[0].text,'途中で');
+      switchMode('sentence');await send('g','次の話は');
+      await speech.route({type:'speech:warning',sessionId:'sess',reconnecting:true},offscreen);
+      await speech.route({type:'speech:ready',sessionId:'sess'},offscreen);
+      clock.advance(5000);await send('h','接続を再開しました。');
+      assert.equal(seen.length,6);assert.equal(seen[5].blocks[0].context,'');
+    }finally{clock.restore();}
+  });
   test('two concurrent sentences retain their own capture times across reverse completion and reconnect',async()=>{
     const session=activeSession(),entries:any[]=[],gates=[deferred(),deferred(),deferred(),deferred()];
     const local=speechLocal();
@@ -230,7 +268,7 @@ describe('live translation session',{concurrency:1},()=>{
       assert.equal(report.rows.find(row=>row.sourceChars===tail.length)?.commitMs,UTTERANCE_TAIL_HOLD_MS);
     }finally{clock.restore();}
   });
-  test('live requests keep at most 300 characters of prior transcript',async()=>{
+  test('live requests keep three confirmed bilingual turns plus a bounded same-utterance prefix',async()=>{
     const captions:Record<string,unknown>[]=[],session=activeSession();
     const local={speechSettings:{...DEFAULT_SPEECH,apiKey:'secret-speech-key'},settings:{version:1,activeProfileId:'p',target:'zh-Hans',profiles:[{id:'p',model:'deepseek-flash',stream:true}]},captionLayout:{readingMode:'balanced'}};
     installChrome(session,local,captions);
@@ -252,18 +290,17 @@ describe('live translation session',{concurrency:1},()=>{
     assert.equal(seen.length,40);
     assert.equal(seen[0].context,'');
     assert.equal(line(0).length,11);
-    for(const row of seen){assert.ok(row.context.length<=LIVE_CONTEXT_CHARS,String(row.context.length));assert.equal(row.taskId,'subtitle-live-sess');}
+    for(const row of seen){assert.ok(row.context.length<=LIVE_DIALOGUE_MAX_CHARS,String(row.context.length));assert.equal(row.taskId,'subtitle-live-sess');}
     const last=seen.at(-1)!;
     assert.equal(last.text,line(39));
-    assert.ok(last.context.length<=LIVE_CONTEXT_CHARS&&last.context.length>=LIVE_CONTEXT_CHARS-1);
-    assert.equal(last.context.endsWith(line(38)),true);
+    assert.equal(last.context,[36,37,38].map(i=>line(i)+' => 译').join('\n'));
     assert.equal(last.context.includes(line(0)),false);
     const chunk='続'.repeat(35)+'。';
     await speech.route({type:'speech:transcript',sessionId:'sess',itemId:'split',text:chunk.repeat(3),preview:'',final:true,receivedAt:Date.now()},offscreen);
     await settled();
     const split=seen.slice(40);
     assert.ok(split.length>=2);
-    for(const row of split)assert.ok(row.context.length<=LIVE_CONTEXT_CHARS);
+    for(const row of split)assert.ok(row.context.length<=LIVE_DIALOGUE_MAX_CHARS+1+LIVE_CONTEXT_CHARS);
     assert.equal(split[1].context.includes('続'),true);
     assert.equal(split[1].context.endsWith(chunk),true);
   });

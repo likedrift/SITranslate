@@ -135,6 +135,27 @@ test('Utterance items stay capped at 32 across a long run of distinct item ids',
   const u=new Utterances();for(let i=0;i<80;i++)u.update(`id-${i}`,'一句。',true,i);assert.equal(u.size,32);assert.equal(u.emittedCount,32);
   assert.equal(u.update('id-0','一句。',true,80).length,1);assert.equal(u.size,32);assert.equal(u.emittedCount,32);
 });
+test('YouTube waits for tiny additions but dispatches punctuation after 150ms and keeps the two latest completed lines',()=>{
+  const yt=new YouTubeCaptionTracker();
+  yt.update(['An opening'],0);
+  yt.applyTranslations([{source:'An opening',translation:'开场'}],400);
+  yt.update(['An opening word'],500);
+  assert.deepEqual(yt.readyToTranslate(1599),[]);
+  assert.deepEqual(yt.readyToTranslate(1600),[{text:'An opening word',context:''}]);
+  yt.update(['An opening word.'],1650);
+  assert.deepEqual(yt.readyToTranslate(1799),[]);
+  assert.equal(yt.readyToTranslate(1800)[0].text,'An opening word.');
+  yt.applyTranslations([{source:'An opening word.',translation:'开场白。'}],1850);
+  yt.update(['An opening word.','Next.'],2000);
+  yt.applyTranslations([{source:'Next.',translation:'接着。'}],2200);
+  yt.update(['Next.','Third.'],2300);
+  assert.deepEqual(yt.readyToTranslate(2450),[{text:'Third.',context:'An opening word.\nNext.'}]);
+  yt.applyTranslations([{source:'Third.',translation:'第三。'}],2500);
+  yt.update([],2600);yt.update(['End.'],2700);
+  assert.equal(yt.readyToTranslate(2850)[0].context,'Next.\nThird.');
+  yt.reset();yt.update(['Fresh.'],3000);assert.equal(yt.readyToTranslate(3150)[0].context,'');
+});
+
 test('YouTube rolling word-by-word captions do not starve debounce and keep overlapping translations visible',()=>{
   const yt=new YouTubeCaptionTracker();
   // Word arrives every 200 ms: previously 350 ms debounce reset forever and starved requests.

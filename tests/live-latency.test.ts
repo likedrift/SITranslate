@@ -1,7 +1,7 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {streamLiveText,parseLivePlainText,streamSegment} from '../src/core/stream-text.ts';
 import {SmoothTextPacer} from '../src/core/live-pacer.ts';
-import {LiveReader,readingMs,type LiveCaption} from '../src/core/live-reader.ts';
+import {LiveReader,readingMs,sentenceHoldMs,type LiveCaption} from '../src/core/live-reader.ts';
 import {AudioClock} from '../src/core/audio-clock.ts';
 import {SpeechDiagnostics,diagnosticSettings} from '../src/core/speech-diagnostics.ts';
 const prefix='{"segments":[{"id":"live","text":"';
@@ -97,6 +97,24 @@ test('streamLiveText streams plain text from token #1, strips leaked think block
   assert.throws(()=>parseLivePlainText('<think>only reasoning</think>',500));
 });
 
+test('Sentence reading protects a long paragraph and only accelerates for multiple finished translations',()=>{
+  assert.equal(sentenceHoldMs('第一句完整译文。'),1500);
+  assert.equal(sentenceHoldMs('长'.repeat(40)),3900);
+  assert.equal(sentenceHoldMs('😀'.repeat(80)),5200);
+  const r=new LiveReader();
+  r.receive(cue('one','长'.repeat(45)),0,'sentence');
+  r.receive(cue('two','下一句',true,50),50,'sentence');
+  r.receive(cue('three','流式中',false,90),90,'sentence');
+  r.tick(2499,'sentence');assert.equal(r.current?.id,'one');
+  r.tick(2500,'sentence');assert.equal(r.current?.id,'two');
+  const busy=new LiveReader();
+  busy.receive(cue('a','长'.repeat(45)),0,'sentence');
+  for(const id of ['b','c','d'])busy.receive(cue(id,'长'.repeat(40),true,100),100,'sentence');
+  busy.tick(1399,'sentence');assert.equal(busy.current?.id,'a');
+  busy.tick(1400,'sentence');assert.equal(busy.current?.id,'b');
+  busy.tick(2549,'sentence');assert.equal(busy.current?.id,'b');
+  busy.tick(2550,'sentence');assert.equal(busy.current?.id,'c');
+});
 test('Sentence mode waits for complete paired sentences, ignores partial flicker, and reports cleanly in diagnostics',()=>{
   const r=new LiveReader();
   r.receive(cue('s1','半',false,0),0,'sentence');
@@ -107,7 +125,7 @@ test('Sentence mode waits for complete paired sentences, ignores partial flicker
   r.receive(cue('s2','第二',false,500),500,'sentence');
   r.tick(2000,'sentence');
   assert.equal(r.current?.id,'s1');
-  // Once sentence 2 finishes, it swaps cleanly as a complete sentence after min hold (1000ms already elapsed).
+  // Sentence 1 has already had its 1500 ms reading period when sentence 2 finishes.
   r.receive(cue('s2','第二句完整译文。',true,2100),2100,'sentence');
   assert.equal(r.current?.text,'第二句完整译文。');
   assert.equal(r.previous?.text,'第一句完整译文。');

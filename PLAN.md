@@ -186,3 +186,72 @@
 ### 6.3 版本与验收门禁（`v0.11.2`）
 - 同步版本号至 `0.11.2`：`package.json`、`public/manifest.json`（零新增权限）、`options.html`、`CHANGELOG.md`，并更新 `DESIGN.md`、`README.md`、`VERIFICATION.md`、`docs/player-controls.md`。
 - 验收门禁：`pnpm.cmd run check`、`pnpm.cmd test`、`pnpm.cmd run build -- --zip`、`pnpm.cmd run verify:release -- --check-dist`、`pnpm.cmd run build:pro -- --zip`、`pnpm.cmd run verify:release -- --check-dist`、`pnpm.cmd run build`、`pnpm.cmd run test:browser`、`pnpm.cmd run test:speech`、`pnpm.cmd run test:smoke` 全部退出码为 `0`；工作区保留未提交状态交由技术负责人审查后统一提交推送。
+
+
+---
+
+## 七、语义成段同传与人体工学字幕表现升级规划（v0.12.0）
+
+针对用户实测反馈的“实时翻译语序碎裂、上下文衔接生硬、长句上屏闪退及多行排版阅读吃力”核心痛点，确立 **“流式非必须，完整成段、意义通顺、上下文恰当、符合人体感”** 的商用级设计准则。本轮包含向下兼容的核心同传成段引擎与字幕视觉形态升级，目标版本号定为 **`0.12.0`（MINOR）**。
+
+### 7.1 四大核心架构与体验升级
+
+#### 1. 语义成段缓冲引擎（Semantic Thought-Group Aggregator）
+- **文件范围**：`src/core/utterances.ts`、`src/speech-background.ts`、`popup.html`。
+- **分级切句策略（与 `readingMode` 联动）**：
+  - `Utterances` 支持双切句配置（`mode: 'streaming' | 'paragraph'`，默认构造参数保持 `'streaming'` 以 100% 兼容既有流式单测；当 `captionLayout.readingMode ?? 'sentence'` 为 `'sentence'` 时，`speech-background.ts` 自动启用 `'paragraph'` 成段模式，并在 `captionLayout` 存储变更时动态同步）：
+    - 在 `'paragraph'` 模式下，将单句切块上限由 `36` 提升至 **`92` 加权字**（`PARAGRAPH_CHUNK_CHARS = 92`），不再在 `12` 字 / `850ms` 处抢发未完结的 `final=false` 半截前缀；仅当无标点连续长独白超过 **`72` 加权字且持续 `2800ms`** 时才在自然从句边界做安全兜底切分，杜绝把一句完整的日语（SOV 句尾谓语/否定）或英语复合从句腰斩成两半。
+- **ASR 活跃感知的句法完形合并（`SemanticThoughtBuffer`）**：
+  - 在 `'paragraph'`（`readingMode === 'sentence'`）模式下，收到 ASR 的 `final=true` 片段时判断句法完形度（`isThoughtIncomplete`）：
+    - **已完结句立即放行（零额外延迟）**：若文本具备明确句末终结标点（`[。！？!?…]` 或带右引号终结，且不以逗号或悬空连词/助词结尾），且当前无新 `itemId` 正在说话，**0ms 立即送译**；
+    - **未完结分句弹性并段**：若文本无终结标点，或以开放接续标志结尾（日语 `て/で/けど/けれど/だけど/から/ので/のに/たり/ながら/し/ば/たら/なら/について/に関して` 及格助词/系助词 `は/が/を/に/へ/と/や/も`、韩语连接词尾 `고/며/는데/지만/아서/어서/니까`、英语连词/介词/关系词 `and/but/or/so/because/since/although/while/when/if/that/which/who/where/to/for/of/with/about`、或逗号/分号/冒号/破折号），开启 **`1100ms` 句法前瞻窗口**（`CLAUSE_STITCH_HOLD_MS = 1100`）；
+    - **说话态智能延展**：若在前瞻窗口内监测到新的 ASR `itemId` 已开始说话（收到非空中间识别或 `preview`），自动等待该紧邻分句完成（总意群上限 `MAX_THOUGHT_CHARS = 96` 加权字、总跨度上限 `MAX_THOUGHT_SPAN_MS = 4200` ms），拼合为**一段完整通顺的话**（`joinSpokenClauses`：拉丁词间补空格，无标点 CJK 分句间自然衔接）后一次性送大模型翻译，使 API 请求次数下降 45%～65%。
+    - 在会话 `stop`、`suspendRecognition` 或断线重连时安全清理/刷出缓冲定时器。
+- **界面文案更新**：`popup.html` 中 `#caption-reading` 的 `value="sentence"` 选项文案更新为 **`成段顺译（自然连贯 · 推荐）`**（保持存储枚举值 `'sentence'` 不变，无缝兼容历史配置与诊断 Schema）。
+
+#### 2. 「原文 ⇄ 已译译文」双语滑动记忆 + 口语顺句提示词 + 低温度确定性解码
+- **文件范围**：`src/core/live-translate.ts`、`src/core/provider.ts`、`src/speech-background.ts`。
+- **双语配对对话记忆（`LiveDialogueMemory`）**：
+  - 在 `speech-background.ts` 中维护最近 **3 轮已完成双语对话**（`Array<{ source: string; translation: string }>`，总长度受控于 `LIVE_DIALOGUE_MAX_CHARS = 420`，严格满足 `validation.ts` 的 `2500` 字上限），格式化为清晰的 `原文 => 译文` 历史行注入 `block.context`（重置、拖动 seek、重连或停止时同步清空）。
+  - **精细化短句上下文策略（`liveRequestContext`）**：
+    - 纯语气附和词（`<= 4` 字的纯原文背景，或匹配典型无实义应答词如 `はい/ええ/うん/あと/네/예/嗯/ok/yeah`）继续剥离长历史，防止小模型复读前文（确保既有 `liveRequestContext` 单测 100% 兼容）；
+    - 有实际语义的短回应（如双语记忆开启下的 `無理です。`、`違うよ`、`本当？`、`Why not?` 等非纯语气词）保留最近 **1 轮**紧凑双语问答对（`<= 140` 字），配合 `isLiveContextLeak` 防泄漏兜底，解决短句主语与否定指代盲猜问题。
+- **商用同传顺句提示词升级（`liveJsonInstruction` / `livePlainInstruction`）**：
+  - 在保持提示词精炼（长度严格 `< pagePrompt.length * 0.8` 并保留既有 JSON / plain 协议契约关键字）的前提下，明确要求模型：**忽略口语无意义语气词与口吃重复（`えーと/あの/uh/um`），结合 `block.context` 中的双语前文补全口语省略的主语/指代、纠正 ASR 同音误听、统一专词译法，并重组为自然通顺的地道母语口语句段**。
+- **确定性低温度采样（`temperature: 0.2`）**：
+  - 在 `CompatibleAdapter.once`（`src/core/provider.ts`）中，当 `profile.disableThinking` 为真（且模型名非 `o1/o3/o4/reasoner` 纯推理模型）时，为字幕与实时同传请求设置 `temperature: 0.2`，降低随机漂移与偶发幻觉。
+
+#### 3. 人体工学阅读驻留算法修复（杜绝长句秒闪）
+- **文件范围**：`src/core/live-reader.ts`。
+- **修复 `sentence` 模式硬编码 600～1000ms 闪退缺陷**：
+  - 新增成段阅读时长函数 `sentenceHoldMs(text: string)`（按人眼 12～14 字/秒阅读速度 + 视线定位开销计算，如 **`clamp(900 + chars * 75, 1200, 5200)`** ms：8 字短句约 `1500ms`，25 字中句约 `2775ms`，45 字长段约 `4275ms`）。
+  - 在 `LiveReader.tick` 的 `mode === 'sentence'` 分支中：
+    - 仅当 `next.final === true` 时才允许切换；
+    - `pending === 1` 时：`hold = sentenceHoldMs(current.text)`，等待至 `Math.min(this.shownAt + hold, Math.max(this.shownAt + Math.min(hold, 2400), next.arrivedAt + 2200))`（既保证 40 字长段至少有 ~2.4–4.2 秒充裕阅读时间，又保证 8 字短句在 1.5s 后顺畅切换）；
+    - `pending >= 2` 时（语速极快、后台已积压 ≥2 段成稿）：温和加速至 `Math.max(1150, Math.round(hold * 0.52))`（上限等待 `next.arrivedAt + 1300`），平滑追赶不卡死、亦绝不低于 1.15 秒可读底线。
+
+#### 4. 商用级双槽段落字幕卡片与滚动 CC 稳定器
+- **文件范围**：`src/video.ts`、`src/core/subtitles.ts`。
+- **去标签化双槽对话卡片**：
+  - 移除 `src/video.ts` 中生硬的 `'上一条：'` 文字前缀；将 `.prev-line` 升级为轻量、无前缀干扰的浅色上文缓冲槽（字号 `0.78em`、柔和对比度与细分隔线/底边距），呈现自然的“上文余韵 + 当前主段”双槽同传观感（同步更新 `tests/speech-browser.mjs` 中对旧 `'上一条：'` 字符串的两处断言）。
+- **短句居中 / 长段左对齐自适应排版 + 4 行舒适单屏容量**：
+  - 当当前译文为单行短句（`<= 24` 个字符且不含换行）时保持居中对齐（`text-align: center; text-wrap: balance`）；
+  - 当当前译文为多行完整段落（`> 24` 个字符或含多句/换行）时，为卡片设置 `data-paragraph="true"`，自动切换为**左对齐段落阅读排版**（`text-align: left; text-wrap: pretty; overflow-wrap: break-word`），使每行左侧视线起点严格对齐；
+  - 将单页字符容量行数系数由 `3` 行扩展至 **`4` 行**（`Math.max(16, Math.floor((bounds.width - 32) / layout.fontSize) * 4)`），让 70～100 字完整译文尽量一屏完整展示，避免阅读中途自动翻页打断；并为成段切换增加柔和微动效（遵守 `prefers-reduced-motion`）。
+- **网站滚动可见 CC 字幕防抖增强（`YouTubeCaptionTracker`）**：
+  - 在 `src/core/subtitles.ts` 中：保持带句末标点行 `150ms` 快速发车；当某行已有已译前缀、且新增长的未完结无标点尾巴不足 6 个字符时适度延缓重复送译，并将 `readyToTranslate` 附带的前文上下文扩展至最近 2 行已确认字幕（最多 800 字），减少直播滚动 CC 半句反复推翻重译。
+
+---
+
+### 7.2 验收标准与十道必过门禁（`v0.12.0`）
+
+1. **核心约束不退化**：
+   - `public/manifest.json` 零新增权限；`src/content.ts` 保持轻量不引入同传模块；所有自动化浏览器/语音/冒烟测试全程保持 `--mute-audio` 静音；四处版本号（`package.json`、`public/manifest.json`、`options.html`、`CHANGELOG.md`）严格同步为 `0.12.0`。
+2. **新增单测与 E2E 回归必测项**：
+   - 验证 `'paragraph'`（默认 `sentence` 模式）下：已带终结标点的完整句 0ms 直发；被 600ms 换气切断的日语/英语未完分句（如 `新しいモデルについては` + `実は社内でも議論が続いています。`、`The reason we delayed` + `was never about performance.`）自动合并为 **1 次完整模型请求**；说话态（中间 `preview` 到达）可智能延展合并窗口，静音超时后按时刷出；
+   - 验证 `LiveDialogueMemory` 将最近 3 轮 `原文 => 译文` 双语上下文传入后续请求，有实义短回应句可获最近 1 轮问答上下文，纯语气词（`はい。`/`あと。`）仍不带长历史；
+   - 验证 `CompatibleAdapter` 在标准非推理模式下携带 `temperature: 0.2`；
+   - 验证 `LiveReader` 在 `sentence` 模式下对 40+ 字长段提供 ≥2.4s 舒适阅读保护（不再 0.6～1.0s 秒闪），积压 ≥2 段时温和加速；
+   - 验证字幕叠加层去掉 `'上一条：'` 标签前缀、长段落自动启用 `data-paragraph="true"` 左对齐排版、单屏 4 行容量生效。
+3. **十道门禁全部退出码为 `0`**：
+   `pnpm.cmd run check` → `pnpm.cmd test` → `pnpm.cmd run build -- --zip` → `pnpm.cmd run verify:release -- --check-dist` → `pnpm.cmd run build:pro -- --zip` → `pnpm.cmd run verify:release -- --check-dist` → `pnpm.cmd run build` → `pnpm.cmd run test:browser` → `pnpm.cmd run test:speech` → `pnpm.cmd run test:smoke` + `git diff --check`。

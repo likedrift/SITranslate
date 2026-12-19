@@ -12,6 +12,8 @@ export interface YouTubePendingLine {text:string;context:string}
 const YT_STABLE_MS = 300;
 const YT_SENTENCE_MS = 150;
 const YT_MAX_WAIT_MS = 750;
+const YT_FRAGMENT_MS = 1100;
+const YT_END = /[.!?。！？…」』"']\s*$/;
 const YT_MAX_CACHE = 240;
 
 function hasTextOverlap(a:string,b:string){
@@ -42,21 +44,21 @@ export class YouTubeCaptionTracker {
   private lines:string[]=[];
   private translations=new Map<string,string>();
   private failed=new Set<string>();
-  private previousLine='';
+  private previousLines:string[]=[];
+  private visibleSince=new Map<string,number>();
   private firstPendingAt:number|undefined;
-  private lastChangedAt=0;
   private pendingSignature='';
 
   reset(){
     this.lines=[];this.translations.clear();this.failed.clear();
-    this.previousLine='';this.firstPendingAt=undefined;this.lastChangedAt=0;this.pendingSignature='';
+    this.previousLines=[];this.visibleSince.clear();this.firstPendingAt=undefined;this.pendingSignature='';
   }
 
   retry(now:number){
     this.failed.clear();
     if(this.untranslated().length){
       this.firstPendingAt=now-YT_MAX_WAIT_MS;
-      this.lastChangedAt=now-YT_STABLE_MS;
+      for(const line of this.lines)this.visibleSince.set(line,now-YT_FRAGMENT_MS);
     }
   }
 
@@ -68,12 +70,13 @@ export class YouTubeCaptionTracker {
       const clean=subtitleText(raw);
       if(clean&&next.at(-1)!==clean)next.push(clean);
     }
-    if(!next.length){
-      this.lines=[];this.pendingSignature='';this.firstPendingAt=undefined;return;
-    }
     for(const prev of this.lines){
-      if(prev.length>=4&&!next.some(line=>line===prev||line.startsWith(prev)))this.previousLine=prev;
+      if(this.translations.has(prev)&&!next.some(line=>line.startsWith(prev))&&this.previousLines.at(-1)!==prev){
+        this.previousLines.push(prev);
+        if(this.previousLines.length>2)this.previousLines.shift();
+      }
     }
+    this.visibleSince=new Map(next.map(line=>[line,this.visibleSince.get(line)??now]));
     this.lines=next;
     const missing=this.untranslated();
     const sig=missing.join('\n');
@@ -82,7 +85,6 @@ export class YouTubeCaptionTracker {
     }
     if(sig!==this.pendingSignature){
       if(!this.pendingSignature||this.firstPendingAt===undefined)this.firstPendingAt=now;
-      this.lastChangedAt=now;
       this.pendingSignature=sig;
     }
   }
@@ -90,15 +92,22 @@ export class YouTubeCaptionTracker {
   readyToTranslate(now:number):YouTubePendingLine[]{
     const missing=this.untranslated();
     if(!missing.length)return [];
-    const stable=now-this.lastChangedAt>=YT_STABLE_MS;
     const maxWait=this.firstPendingAt!==undefined&&now-this.firstPendingAt>=YT_MAX_WAIT_MS;
-    const last=missing[missing.length-1];
-    const sentenceEnd=/[.!?。！？…」』"']\s*$/.test(last)&&now-this.lastChangedAt>=YT_SENTENCE_MS;
-    if(!stable&&!maxWait&&!sentenceEnd)return [];
-    return missing.map(text=>{
+    return missing.filter(text=>{
+      const age=now-this.visibleSince.get(text)!;
+      if(YT_END.test(text))return age>=YT_SENTENCE_MS;
+      if(age<YT_FRAGMENT_MS){
+        // Probe just the last five code points, independent of the size of the translation cache.
+        const chars=Array.from(text);
+        for(let n=1;n<=5&&n<chars.length;n++){
+          if(this.translations.has(chars.slice(0,-n).join('')))return false;
+        }
+      }
+      return age>=YT_STABLE_MS||maxWait;
+    }).map(text=>{
       const idx=this.lines.indexOf(text);
-      const prev=idx>0?this.lines[idx-1]:this.previousLine;
-      const context=prev&&!text.startsWith(prev)?prev.slice(-800):'';
+      const prior=[...this.previousLines,...this.lines.slice(0,idx).filter(line=>this.translations.has(line))];
+      const context=prior.filter(line=>!text.startsWith(line)).slice(-2).join('\n').slice(-800);
       return {text,context};
     });
   }

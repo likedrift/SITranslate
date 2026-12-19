@@ -9,6 +9,7 @@ import {Utterances} from '../src/core/utterances.ts';
 import {LIVE_CONTEXT_CHARS, LIVE_GLOSSARY_MAX_CHARS, LIVE_GLOSSARY_MAX_ITEMS, LIVE_MAX_TOKENS_CAP, LIVE_MAX_TOKENS_FLOOR, LIVE_TERMS_PREFIX, isLiveContextLeak, isLiveSubtitle, liveContext, liveGlossary, liveJsonInstruction, liveMaxTokens, liveRequestContext} from '../src/core/live-translate.ts';
 import {validateInput} from '../src/core/validation.ts';
 import {cacheKey} from '../src/core/cache.ts';
+import {LiveDialogueMemory, LIVE_DIALOGUE_MAX_CHARS, livePlainInstruction} from '../src/core/live-translate.ts';
 
 const pageInput: TranslationInput = {kind:'page', profileId:'deepseek-default', taskId:'task', requestId:'request', target:'zh-Hans', blocks:[{id:'b1', context:'前文', segments:[{id:'s1', text:'Hello'}]}]};
 const liveInput = (text: string, taskId = 'subtitle-live-sess'): TranslationInput => ({kind:'subtitle', profileId:'deepseek-default', taskId, requestId:'request', target:'zh-Hans', blocks:[{id:'live', context:'前の文です。', segments:[{id:'live', text}]}]});
@@ -34,6 +35,51 @@ test('live subtitle prompt is shorter, spoken, and still names the existing JSON
   assert.equal(live.includes('links and formatting'), false);
   assert.equal(live.includes('same paragraph'), false);
   assert.match(live, /Target language: 简体中文 \(zh-Hans\)\./);
+  for(const prompt of [live,livePlainInstruction]){
+    assert.match(prompt,/source => translation/);
+    assert.match(prompt,/omitted subjects/);
+    assert.match(prompt,/fillers .*stutters/);
+    assert.match(prompt,/homophone mishearings/);
+  }
+});
+
+test('only non-reasoning subtitle requests with thinking disabled opt into low temperature',async()=>{
+  const original=globalThis.fetch;
+  const temperatures:unknown[]=[];
+  globalThis.fetch=async(_url,options)=>{
+    const body=JSON.parse(String(options?.body));
+    temperatures.push(body.temperature);
+    const id=JSON.parse(body.messages[1].content).blocks[0].segments[0].id;
+    return Response.json({choices:[{message:{content:JSON.stringify({segments:[{id,text:'译文'}]})}}]});
+  };
+  try{
+    const send=(model:string,input=liveInput('Hello.'),disableThinking=true)=>new CompatibleAdapter().translate(
+      {...DEFAULT_SETTINGS.profiles[0],model,disableThinking,stream:false},input,new AbortController().signal);
+    await send('chat');
+    await send('chat',liveInput('Track.','subtitle-cue'));
+    await send('chat',pageInput);
+    await send('chat',liveInput('Hello.'),false);
+    for(const model of ['o1',' o3-mini','O4-mini','deepseek-reasoner'])await send(model);
+    assert.deepEqual(temperatures,[.2,.2,undefined,undefined,undefined,undefined,undefined,undefined]);
+  }finally{globalThis.fetch=original;}
+});
+
+test('dialogue keeps three bounded pairs and short replies use only the latest pair, excluding fillers',()=>{
+  const memory=new LiveDialogueMemory();
+  for(let n=1;n<=4;n++)memory.add('source '+n,'译文'+n);
+  assert.equal(memory.context(),'source 2 => 译文2\nsource 3 => 译文3\nsource 4 => 译文4');
+  const history=memory.context('同一句前半段');
+  assert.ok(liveRequestContext(history,'A new long sentence.').endsWith('\n同一句前半段'));
+  for(const text of ['無理です。','違うよ','本当？','Why not?'])assert.equal(liveRequestContext(history,text),'source 4 => 译文4');
+  for(const text of ['はい。','あと。','ええ','うん','네.','예.','嗯','OK!','yeah.'])assert.equal(liveRequestContext(history,text),'');
+  assert.equal(liveRequestContext('原文背景','本当？'),'');
+  for(let n=0;n<3;n++)memory.add('原'.repeat(400),'译'.repeat(400));
+  assert.ok(memory.context().length<=LIVE_DIALOGUE_MAX_CHARS);
+  assert.equal(memory.context().split('\n').length,3);
+  const brief=liveRequestContext(memory.context(),'本当？');
+  assert.match(brief,/^原+ => 译+$/);assert.ok(brief.length<=140);
+  assert.equal(isLiveContextLeak('本当？','复制'.repeat(30),brief,'zh-Hans'),true);
+  memory.reset();assert.equal(memory.context(),'');
 });
 
 test('only subtitle-live task ids take the live request path', () => {
