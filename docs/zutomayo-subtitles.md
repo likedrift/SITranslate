@@ -18,6 +18,8 @@
 | ACAね | ACAね | [官方简介](https://zutomayo.net/profile/)列出作词、作曲和主唱。直播自述用“我”。 |
 | しょうが／しょうがさん | 生姜 | 她养的猫。语气亲昵可以说“生姜呀”，介绍服装用“生姜卫衣”，拿猫和周边比较时可说“生姜本猫”。 |
 | しょうがストリングス／アポ取りしょうがストリングス | 生姜弦乐团／预约专员生姜弦乐团 | 前缀是取名梗。听到「アポ取り」要联系后面的预约笑话，别把不同年份的前缀混用。[周边原文](https://zutomayomart.net/v2/product/detail/ZMY594) |
+| ショガスト／しょうが氏 | 生姜弦乐团／生姜 | P17 吹风时连喊两声简称。P19 说洗衣机总把它吓一跳。P20 谈到在家看家的「大納言」，结合当期语境译“大纳言生姜”，别把这个前缀加到其他年份。 |
+| グレイくん | GRAY | 见[官方挂件](https://zutomayomart.net/v2/product/detail/ZMY296)。P22 中「海馬のグレイくん」指《海马成长痛》里的角色，和紧接着介绍的几款韭菜酱玩偶分开。 |
 | にらちゃん／にらぬい | 韭菜酱／韭菜酱玩偶 | MV 角色和她的玩偶。说蔬菜时才用“韭菜”。[角色资料](https://zutomayo.net/news/334/) |
 | うにぐりくん／UNIGURI | UNIGURI，中文昵称待确认 | [官方周边标注](https://zutomayo.net/news/242/)。和生姜、韭菜酱分别核对，别和歌曲《海胆与栗子》混用。[三者同框的联名说明](https://zutomayo.net/news/646/) |
 | しゃもじ／しゃもじライト | 应援饭勺／发光应援饭勺 | 讲周边和演出时用。说做饭时按实物译“饭勺”。[官方应援说明](https://zutomayo.net/shamoji/) |
@@ -36,6 +38,8 @@
 | 形 | 《形》 | [Pain Give Form](https://www.bilibili.com/video/BV1gqMvzWEgq/) |
 | TAIDADA | 《TAIDADA》 | [《胆大党》片尾曲](https://www.bilibili.com/video/BV1gqifYJE23/) |
 | Blues in the Closet | Blues in the Closet | [官方 MV](https://www.bilibili.com/video/BV13f421X711/)，整行标题过长时可省书名号。 |
+| あかねさす頃 | 《晚霞时分》 | [官方中文账号](https://www.bilibili.com/list/1191329045?bvid=BV1Xe411Y7TU&oid=239272410)。P21 先说「あかねさす」再补全名，保留“《晚霞》也是，《晚霞时分》也是啊”。说到《万叶集》里的「あかねさす」时按诗句处理。 |
+| 夏枯れ | 《靡靡盛夏》 | [官方中文账号](https://www.bilibili.com/list/1191329045?bvid=BV1Xe411Y7TU&oid=239272410)的《漂流家园》插曲。 |
 
 ### 点歌、简称和双关
 
@@ -64,6 +68,10 @@
 | 勘冴えて悔しいわ | 勘冴え | 《直觉如此敏锐》，[中文资料](https://bangumi.tv/subject/451347) |
 | ミラーチューン | Mirror Tune | 《Mirror Tune》 |
 | Ham／JK BOMBER | ハム／ジェイケーボンバー | 《Ham》／《JK BOMBER》 |
+| 綺羅キラー | キラキラー | 《绮罗杀手》，参照[原题](https://zutomayo.net/news/285/)与[中文译例](https://game.udn.com/game/story/122089/6836200)。 |
+| 彷徨い酔い温度／機械油 | 彷徨い酔い | 《彷徨醉意温度》／《机械油》。P21 把两段连着演的版本叫「彷徨い酔い機械油音頭」，玩笑译作“《彷徨醉意机械油》音头舞”。[曲目表](https://zutomayo.net/release/27/) |
+| 正しくなれない／不死身の訓練 | 正しく／不死身 | 《无法成为正解》／《不死身的训练》。P21 提到的《ultra魂》《MILABO》保留[官方大小写](https://zutomayo.net/ztmysounds/)。 |
+| lowmotion algae | ローモーションアルジー | 沿用[官方英文原题](https://zutomayo.net/ztmysounds/)。P19 洗衣机声里提到想开一整场只演这首的演出。P22 介绍拉链衬衫时又提到它，[背后布标](https://zutomayomart.net/v2/product/detail/ZMY999)印有这首歌的创作笔记。 |
 
 ## 专辑、巡演和场次
 
@@ -71,7 +79,12 @@
 - 「ラブペガ」「愛ペガ」统一简称「爱的飞马」。区分[原巡演](https://zutomayo.net/pegasus/)与[横滨公演「羅武の香辛龍」](https://zutomayo.net/release/30/)，说话人省略的部分无需补进日文。
 - 「名巧」是「名巧は愚なるが如し」的简称。[「里世博会」是演出的设定](https://zutomayo.net/release/32/)，不要跟本人去大阪·关西世博会逛展馆的经历混写。
 - 「コズダン」指[宇宙泥团巡演](https://zutomayo.net/special/cosmic_dorodango_tour/)。只听到「泥团」时先核对年份，别和[「元素泥团」](https://zutomayo.net/gensodorodango/)混用。
-- 新素材预查词包括[《无花果烟》「イチジク煙」](https://zutomayo.net/news/635/)和[「文禍伝雷」奈良·平城京](https://zutomayo.net/bunka-denrai/)。保留演出名用字，先辨别地名、歌名和公演名。
+- 「スナネコ」指[スナネコ建設の磨き仕上げ](https://zutomayo.net/yakiyakiyankeetour2/)，P09、P22 统一简称[「砂猫」](https://www.bilibili.com/video/BV198nFzsELQ/)。旧字幕「沙猫建设」是同一企划。
+- P19 由洗衣机联想到两场不同的演出。[ZUTOMAYO FACTORY](https://zutomayo.net/release/27/) 用「ZUTOMAYO 工厂」，[CLEANING LABO「温れ落ち度」](https://zutomayo.net/news/167/) 用「清洗实验室」，提到副标题时保留原字。
+- P20 的[《无花果烟》](https://zutomayo.net/news/635/)读作「イチジクけむり」。区分新歌、排练中的组合 [SPICEEZ](https://zutomayomart.net/v2/product/detail/ZMY777) 和对角色的戏称“烟韭菜酱”。
+- 「ゾンクラ」指 ZOMBIE CRAB LABO，口语简称「丧尸蟹」。[奈良·平城京的「文禍伝雷」](https://zutomayo.net/bunka-denrai/)是另一场特别公演，保留原名用字。P22 讲蓝光碟时两场都提到了。
+- P21 讲奈良的[当地联名](https://zutomayo.net/bunka-denrai/)时，「名巧」也指与当地匠人合作的系列，「长屋王」在饮品语境中是酒名。せんとくん、しかまろくん分别用“迁都君”“鹿麻吕君”。
+- P21、P22 的[「アピクラ電機」](https://zutomayo.net/apicula/)用「APICULA 电机」，简称「APICULA」。ルニムラル写作 LÚ.NIM.LÀL。[巡演周边](https://zutomayo.net/apicula_Item_preorder/)中的 BOMBER JK 和歌名《JK BOMBER》词序相反，保留她说反又改口的笑点。蜂蜜时钟线圈指[拼接卫衣](https://zutomayomart.net/v2/product/detail/ZMY997)背面的装置图。
 
 ## 交付前
 
