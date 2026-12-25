@@ -22,6 +22,7 @@
 | グレイくん | GRAY | 见[官方挂件](https://zutomayomart.net/v2/product/detail/ZMY296)。P22 中「海馬のグレイくん」指《海马成长痛》里的角色，和紧接着介绍的几款韭菜酱玩偶分开。 |
 | にらちゃん／にらぬい | 韭菜酱／韭菜酱玩偶 | MV 角色和她的玩偶。说蔬菜时才用“韭菜”。[角色资料](https://zutomayo.net/news/334/) |
 | うにぐりくん／UNIGURI | UNIGURI，中文昵称待确认 | [官方周边标注](https://zutomayo.net/news/242/)。和生姜、韭菜酱分别核对，别和歌曲《海胆与栗子》混用。[三者同框的联名说明](https://zutomayo.net/news/646/) |
+| ゆかさん／しがさん | Yuka／Shiga | 2022 年 2 月 24 日直播中，ACAね 说到一半把姓改成了名。设计师志賀祐香的[日文署名](https://cattleya-arts.com/press/page/2)和[英文署名 Yuka Shiga](https://www.hanamaruki.co.jp/news/details/2022030113840.html)可交叉核对，字幕保留改口。 |
 | しゃもじ／しゃもじライト | 应援饭勺／发光应援饭勺 | 讲周边和演出时用。说做饭时按实物译“饭勺”。[官方应援说明](https://zutomayo.net/shamoji/) |
 | ずとまよマート／プレミアム | 官方商城、ZUTOMAYO MART／PREMIUM 会员 | 区分商城、会员资格和周边名称。 |
 
@@ -75,6 +76,8 @@
 
 ## 专辑、巡演和场次
 
+- 2022 年 2 月 24 日直播开头的「伸び仕草」是[迷你专辑《伸び仕草懲りて暇乞い》](https://zutomayo.net/news/214/)的简称，保留日文短名。她先说专辑拿了第一，再拿生姜的毛开玩笑。后来提到的[电影《借来的 100 天》](https://zutomayo.net/news/223/)原名 HOMESTAY，主题曲是《袖口的绗缝》。
+- 该期「今日から誰でも買える」对应[「Z FACTORY」周边一般开售](https://zutomayo.net/news/232/)。[BODYSONG. 联名衬衫](https://zutomayomart.net/v2/product/detail/ZMY035)另走会员抽选。紫色长袖 T 恤的[插画作者是 TV♡CHANY，模特为 Ada](https://zutomayomart.net/v2/product/detail/ZMY022)。11:45 说“不送生姜”指她自己别上去的猫咪徽章。25:00 展示的是[扭蛋小方巾](https://zutomayomart.net/v2/product/detail/ZMY051)。
 - 《潜潜话》《沉香学》分别对应「潜潜話」「沈香学」。谈录音、封面、曲序时都可能只提专辑名。
 - 「ラブペガ」「愛ペガ」统一简称「爱的飞马」。区分[原巡演](https://zutomayo.net/pegasus/)与[横滨公演「羅武の香辛龍」](https://zutomayo.net/release/30/)，说话人省略的部分无需补进日文。
 - 「名巧」是「名巧は愚なるが如し」的简称。[「里世博会」是演出的设定](https://zutomayo.net/release/32/)，不要跟本人去大阪·关西世博会逛展馆的经历混写。
