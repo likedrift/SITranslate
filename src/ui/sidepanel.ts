@@ -1,5 +1,5 @@
 import { exportMarkdown, exportSRT, exportText, exportVTT, formatClock, type TranscriptEntry, type TranscriptExportMode, type TranscriptSession } from '../core/transcript';
-import { exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, type VocabItem } from '../core/vocab';
+import { exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, normalizeVocab, type VocabItem } from '../core/vocab';
 import { hasProFeature, type LicenseStatus } from '../core/license';
 import { rpc, el, value } from './client';
 
@@ -7,6 +7,7 @@ let sessions: TranscriptSession[] = [];
 let selectedSessionId = '';
 let vocabItems: VocabItem[] = [];
 let vocabTermSet = new Set<string>();
+let vocabRevision = 0;
 let license: LicenseStatus | undefined;
 let autoScroll = true;
 let lastSummaryMarkdown = '', summarySessionId = '';
@@ -175,8 +176,6 @@ function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTM
       sourceUrl: url,
       sourceTitle: title,
       timestampMs: startMs
-    }).then(() => {
-      applyStarState(starBtn, true);
     }).catch(err => showNotice('sp-notice', err instanceof Error ? err.message : '收藏失败。'));
   });
 
@@ -336,13 +335,7 @@ function renderVocab() {
     del.className = 'sp-ghost danger';
     del.textContent = '移除';
     del.addEventListener('click', () => {
-      void rpc<VocabItem[]>('vocab:remove', { id: item.id })
-        .then(next => {
-          vocabItems = next;
-          vocabTermSet = new Set(vocabItems.map(v => v.term.trim().toLowerCase()));
-          renderVocab();
-          syncTimelineStars();
-        })
+      void rpc('vocab:remove', { id: item.id })
         .catch(err => showNotice('vocab-notice', err instanceof Error ? err.message : '移除生词失败。'));
     });
     head.append(term, del);
@@ -371,14 +364,20 @@ async function refreshTimeline() {
   renderTimeline();
 }
 
-async function refreshVocab() {
-  const data = await rpc<{ items: VocabItem[]; license: LicenseStatus }>('vocab:list');
-  vocabItems = data.items ?? [];
+// Commit the count, list and stars together, even when a row changes during a save.
+function applyVocab(items: VocabItem[]) {
+  vocabRevision++;
+  vocabItems = items;
   vocabTermSet = new Set(vocabItems.map(v => v.term.trim().toLowerCase()));
-  license = data.license;
-  paintLicense();
   renderVocab();
   syncTimelineStars();
+}
+
+async function loadVocab() {
+  const revision = vocabRevision;
+  const data = await rpc<{ items: VocabItem[] }>('vocab:list');
+  // An onChanged event can arrive before the initial read completes.
+  if (revision === vocabRevision) applyVocab(data.items ?? []);
 }
 
 function wireTwoClickConfirm(btnId: string, idleText: string, confirmText: string, onConfirm: () => Promise<void>, target = () => btnId) {
@@ -448,10 +447,6 @@ wireTwoClickConfirm('vocab-clear', '清空', '确认清空？', async () => {
   if (!vocabItems.length) return;
   try {
     await rpc('vocab:clear');
-    vocabItems = [];
-    vocabTermSet.clear();
-    renderVocab();
-    syncTimelineStars();
     showNotice('vocab-notice', '已清空生词本。');
   } catch (err) {
     showNotice('vocab-notice', err instanceof Error ? err.message : '清空生词本失败。');
@@ -551,15 +546,13 @@ el('sp-settings').addEventListener('click', () => void chrome.runtime.openOption
 
 chrome.runtime.onMessage.addListener(msg => {
   if (msg?.type === 'transcript:updated') void refreshTimeline().catch(() => {});
-  if (msg?.type === 'vocab:updated') void refreshVocab().catch(() => {});
 });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.licenseToken) {
-    void refreshTimeline().catch(() => {});
-    void refreshVocab().catch(() => {});
-  }
+  if (area !== 'local') return;
+  if (changes.vocabItems) applyVocab(normalizeVocab(changes.vocabItems.newValue));
+  if (changes.licenseToken) void refreshTimeline().catch(() => {});
 });
 
-void Promise.all([refreshVocab(), refreshTimeline()]).catch(err => {
+void Promise.all([loadVocab(), refreshTimeline()]).catch(err => {
   showNotice('sp-notice', err instanceof Error ? err.message : '加载工作台失败。');
 });

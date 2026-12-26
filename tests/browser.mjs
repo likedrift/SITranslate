@@ -779,15 +779,44 @@ try{
 
     // 3. SidePanel incremental DOM update preserves node identity and starring syncs vocab.
     const sp=await context.newPage();await sp.setViewportSize({width:360,height:640});await sp.emulateMedia({colorScheme:'dark'});
+    // Deliver the empty startup snapshot after the first save. The "saved"
+    // indicator, count and list must agree even while a read is outstanding.
+    await sp.addInitScript(()=>{
+      const send=chrome.runtime.sendMessage.bind(chrome.runtime);
+      const gate=new Promise(resolve=>{globalThis.releaseVocabRead=resolve;});
+      chrome.runtime.sendMessage=async message=>{
+        const reply=await send(message);
+        if(message.type==='vocab:list'){
+          globalThis.vocabReadPending=true;
+          await gate;
+        }
+        return reply;
+      };
+    });
     await sp.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await until(()=>sp.evaluate(()=>globalThis.vocabReadPending));
     await until(async()=>(await sp.locator('#timeline-list .sp-entry').count())>=1);
     await sp.locator('#timeline-list .sp-entry').first().evaluate(el=>{el.dataset.auditMarker='kept';});
     await page.locator('.bpx-player-subtitle-panel-text').evaluate(el=>el.textContent='English and 日本語 mixed.');
     await until(async()=>(await sp.locator('#timeline-list').textContent()??'').includes('英语和日语混合。'));
     assert.equal(await sp.locator('#timeline-list .sp-entry[data-audit-marker="kept"]').count(),1,'Incremental render must preserve existing timeline entry DOM node');
-    await sp.locator('#timeline-list .sp-entry [data-role="star"]').first().click();
-    await until(async()=>await sp.locator('#timeline-list .sp-entry [data-role="star"]').first().textContent()==='★ 已藏');
-    assert.ok(Number(await sp.locator('#vocab-count').textContent())>=1);
+    const star=sp.locator('#timeline-list .sp-entry [data-role="star"]').first();
+    const vocabState=()=>sp.evaluate(()=>({
+      label:document.querySelector('#timeline-list [data-role="star"]').textContent,
+      count:Number(document.querySelector('#vocab-count').textContent),
+      terms:[...document.querySelectorAll('#vocab-list .sp-term')].map(el=>el.textContent)
+    }));
+    const saved={label:'★ 已藏',count:1,terms:['Hello world.']};
+    await star.click();
+    await until(async()=>await star.textContent()===saved.label);
+    assert.deepEqual(await vocabState(),saved);
+    await sp.evaluate(()=>globalThis.releaseVocabRead());
+    const {items}=await rpc('vocab:list');
+    assert.deepEqual(items.map(item=>item.term),saved.terms);
+    assert.deepEqual(await vocabState(),saved,'a late empty snapshot must not undo a newer save');
+    await rpc('vocab:remove',{id:items[0].id});
+    await until(async()=>await star.textContent()==='☆ 收藏');
+    assert.deepEqual(await vocabState(),{label:'☆ 收藏',count:0,terms:[]});
     await sp.close();
     await videoAct('stop');await context.unroute('https://www.bilibili.com/video/*');
   });

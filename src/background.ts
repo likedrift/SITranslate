@@ -680,7 +680,6 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       const out=addVocabItem(list,{term:String(message.term??''),translation:String(message.translation??''),context:String(message.context??''),sourceUrl:String(message.sourceUrl??sender.url??''),sourceTitle:String(message.sourceTitle??sender.tab?.title??''),timestampMs:Number.isFinite(message.timestampMs)?Number(message.timestampMs):undefined});
       await chrome.storage.local.set({vocabItems:out.items});
       result={added:out.added,updated:out.updated,total:out.items.length};
-      void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
     });
     await vocabWrites;
     return result;
@@ -846,7 +845,6 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       vocabWrites=vocabWrites.catch(()=>{}).then(async()=>{
         nextList=removeVocabItem(normalizeVocab((await chrome.storage.local.get('vocabItems')).vocabItems),String(message.id??''));
         await chrome.storage.local.set({vocabItems:nextList});
-        void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
       });
       await vocabWrites;
       return nextList;
@@ -854,7 +852,6 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     case 'vocab:clear':{
       vocabWrites=vocabWrites.catch(()=>{}).then(async()=>{
         await chrome.storage.local.set({vocabItems:[]});
-        void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
       });
       await vocabWrites;
       return true;
@@ -972,7 +969,6 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
         settings=res.bundle.settings;
         if(importedGlossaries)glossaryStore=importedGlossaries;
         cacheEpoch++;cache.clear();
-        if(res.bundle.vocab)void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
         await Promise.all([flushCacheClear(),broadcastLayout(res.bundle.captionLayout)]);
       });
       captionWrites=vocabWrites=imported;
