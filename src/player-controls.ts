@@ -149,6 +149,8 @@ function boot(){
   const ctxAiBtn=get<HTMLButtonElement>('context-ai'),ctxAiVal=get<HTMLElement>('context-ai-val');
   const feedback=get<HTMLElement>('feedback');
   const reloadBtn=get<HTMLButtonElement>('reload-page');
+  // A failed capture can outlive the menu that requested it, even across reloads.
+  let speechStartRequested=false;
   let state:PlayerState|undefined,busy=false,aiBusy=false,invalidated=false,opened=false,refreshing=false,again=false,frame=0,notice='',noticeTone:'info'|'warn'|'error'='error',poll:ReturnType<typeof setInterval>|undefined;
   const INVALIDATED_NOTICE='扩展已更新或重新加载，原实时翻译已自动停止。请刷新当前页面以恢复控制。';
   const active=(value:string|undefined)=>value==='active'||value==='connecting'||value==='loading';
@@ -209,12 +211,13 @@ function boot(){
     get<HTMLButtonElement>('settings').disabled=invalidated;
     fontDec.disabled=disabled||currentFont<=14;
     fontInc.disabled=disabled||currentFont>=40;
-    const activation=!invalidated&&state?.speech.needsActivation?(state.shortcut?`当前标签页需要音频授权，请按 ${state.shortcut} 开始实时翻译；之后可在此开关。`:'当前标签页需要音频授权，请先设置“开始 / 停止实时语音翻译”快捷键，再按快捷键启动。'):'';
-    const errMsg=invalidated?'':[state?.speech,state?.captions].find(s=>s?.state==='error')?.message||'';
+    const activation=speechStartRequested&&!busy&&!notice&&state?.speech.needsActivation
+      ?(state.shortcut?`按 ${state.shortcut} 授权并开始实时翻译。`:'请从工具栏的「思译」授权并启动，或先设置快捷键。'):'';
+    const errMsg=[state?.speech.needsActivation?undefined:state?.speech,state?.captions].find(s=>s?.state==='error')?.message||'';
     const infoMsg=captionsOn&&state?.captions.message&&/开启字幕|等待播放器/.test(state.captions.message)?state.captions.message:'';
     feedback.textContent=invalidated?INVALIDATED_NOTICE:(notice||activation||errMsg||infoMsg||'');
     feedback.dataset.tone=invalidated?'warn':notice?noticeTone:activation?'warn':errMsg?'error':'info';
-    get('shortcuts').hidden=invalidated||!state?.speech.needsActivation;
+    get('shortcuts').hidden=!activation;
     reloadBtn.hidden=!invalidated;
     positionPanel();
   }
@@ -225,6 +228,7 @@ function boot(){
   }
   function open(value:boolean){
     opened=value;panel.hidden=!value;toggle.setAttribute('aria-expanded',String(value));
+    if(!value&&speechStartRequested){speechStartRequested=false;render();}
     // The browser top layer keeps this menu above draggable captions and outside player clipping.
     if(value){panel.showPopover();positionPanel();}else panel.hidePopover();
     if(poll)clearInterval(poll);poll=undefined;
@@ -236,9 +240,16 @@ function boot(){
   }
   toggle.addEventListener('click',event=>{if(event.isTrusted)open(!opened);});
   async function action(mode:'speech'|'captions'){
-    if(busy||!state)return;busy=true;notice='';noticeTone='error';render();
-    try{state=await rpc<PlayerState>({type:'player:action',mode,action:active(state[mode].state)?'stop':'start'});if(state[mode].state==='error'&&!state.speech.needsActivation){noticeTone='error';notice=state[mode].message;}}
-    catch(error){noticeTone='error';notice=error instanceof Error?error.message:'无法切换翻译。';}
+    if(busy||!state)return;
+    const operation=active(state[mode].state)?'stop':'start';
+    speechStartRequested=mode==='speech'&&operation==='start';
+    busy=true;notice='';noticeTone='error';render();
+    try{
+      state=await rpc<PlayerState>({type:'player:action',mode,action:operation});
+      speechStartRequested&&=!!state.speech.needsActivation;
+      if(state[mode].state==='error'&&!(mode==='speech'&&state.speech.needsActivation))notice=state[mode].message;
+    }
+    catch(error){speechStartRequested=false;noticeTone='error';notice=error instanceof Error?error.message:'无法切换翻译。';}
     finally{busy=false;render();void refresh();}
   }
   function patchCaption(patch:Record<string,unknown>,errText:string){

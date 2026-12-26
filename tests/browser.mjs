@@ -562,15 +562,29 @@ try{
     await page.evaluate(()=>document.exitFullscreen());await until(async()=>await page.evaluate(()=>!document.fullscreenElement));
     await rpc('selection:save',{origins});
   });
-  await step('A fresh page audio request reports the real Chrome invocation restriction without a capture allowlist',async()=>{
+  await step('Only an explicit audio start shows the Chrome invocation hint, even after a previous denial',async()=>{
     const settings=await rpc('speech:settings-get');await rpc('speech:settings-save',{settings:{...settings,apiKey:'test-activation-key'}});
     const controls=page.locator('#si-player-controls'),toggle=controls.locator('#toggle');
     if(await toggle.getAttribute('aria-expanded')!=='true')await toggle.click();
+    const feedback=controls.locator('#feedback'),shortcuts=controls.locator('#shortcuts');
+    const assertQuiet=async()=>{
+      await until(async()=>await controls.locator('#speech').isEnabled());
+      assert.equal(await feedback.textContent(),'');
+      assert.equal(await shortcuts.isVisible(),false);
+    };
+    await assertQuiet();
     await controls.locator('#speech').click();await until(async()=> (await rpc('speech:status')).state==='error');
     assert.equal((await rpc('speech:status')).needsActivation,true);
     const commands=await worker.evaluate(()=>chrome.commands.getAll()),shortcut=commands.find(c=>c.name==='toggle-speech').shortcut;
     await until(async()=>{const text=await controls.locator('#feedback').textContent();return shortcut?text.includes(shortcut):text.includes('先设置');});
     assert.match(await controls.locator('#feedback').textContent(),/授权/);
+    assert.equal(await shortcuts.isVisible(),true);
+    await toggle.click();await toggle.click();await assertQuiet();
+    await page.reload();await toggle.click();await assertQuiet();
+    assert.equal((await rpc('speech:status')).needsActivation,true);
+    await controls.locator('#speech').click();
+    await until(async()=>await shortcuts.isVisible());
+    assert.match(await feedback.textContent(),/授权/);
     assert.equal((await worker.evaluate(()=>chrome.runtime.getContexts({contextTypes:['OFFSCREEN_DOCUMENT']}))).length,0);
     assert.equal(await controls.locator('#speech').isEnabled(),true);
     const manifest=await worker.evaluate(()=>chrome.runtime.getManifest());assert.equal(manifest.commands['translate-page'].suggested_key.default,'Alt+Shift+T');assert.equal(manifest.commands['toggle-speech'].suggested_key.default,'Alt+Shift+Y');
