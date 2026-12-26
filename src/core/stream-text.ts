@@ -36,24 +36,29 @@ function stripThinkBlocks(raw:string,allowUnclosed:boolean):string|undefined{
   return s;
 }
 
+/** Strip reasoning before choosing between plain text and structured fallback.
+ * A chunk ending halfway through an opening tag is never displayable text. */
+export function liveResponseBody(raw:string,partial=false){
+  const cleaned=stripThinkBlocks(raw,true)?.trimStart()??'';
+  return partial?cleaned.replace(/<t(?:h(?:i(?:n(?:k)?)?)?)?$|<$|(?<!`)`{1,2}$/i,''):cleaned;
+}
+
 /**
  * Stream a single live subtitle segment.
  * Supports both zero-scaffolding plain text (first token = first visible char) and JSON fallback
  * (when a model or fixture still returns {"segments":[{"id":"live","text":"..."}]}).
  */
 export function streamLiveText(raw:string,id:string,max=6000,allowPlain=false):string|undefined{
-  const trimmed=raw.trimStart();
+  const trimmed=liveResponseBody(raw,true);
   if(!trimmed)return;
   if(!allowPlain||trimmed.startsWith('{')||/^```(?:json)?\s*\{/i.test(trimmed)){
-    return streamSegment(raw,id,max);
+    return streamSegment(trimmed,id,max);
   }
   if(/^```/.test(trimmed)){
     const nl=trimmed.indexOf('\n');
     if(nl<0)return;
   }
-  const cleaned=stripThinkBlocks(trimmed,true);
-  if(cleaned===undefined)return;
-  const text=cleaned.replace(/^```(?:[a-z]+)?\s*/i,'').replace(/\s*```$/,'').replace(/^\s+/,'');
+  const text=trimmed.replace(/^```(?:[a-z]+)?\s*/i,'').replace(/\s*```$/,'').replace(/^\s+/,'');
   if(!text||text.length>max)return;
   return text.replace(/[\uD800-\uDBFF]$/,'');
 }

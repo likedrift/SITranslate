@@ -4,7 +4,7 @@ import {detectPlayerSite,playerVideoKey,readSiteCaptionLines,seekVideo,YOUTUBE_P
 import {nativeCueIndices,activeSubtitle,NativeCaptionText,YouTubeCaptionTracker,type SubtitleCue} from './core/subtitles';
 import {enrichYouTubeTracks,readTimedText,parseYouTubeTimedText,selectYouTubeTrack,timelineWindow,withJson3Format,withVttFormat,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
 import {DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPages,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
-import {LiveReader} from './core/live-reader';
+import {LiveReader,LIVE_IDLE_MS,livePageMs} from './core/live-reader';
 import {SmoothTextPacer} from './core/live-pacer';
 import {PAUSE_SCROLL_NOTE,liveInterruptHint} from './core/live-hints';
 import {LiveSeekGuard} from './core/live-seek';
@@ -22,7 +22,7 @@ function boot(){
   let entries=new Map<string,Entry>(),nearby:Entry[]=[],current:SubtitleCue[]=[],timelineCues:SubtitleCue[]=[],ytTimelineActive=false,ytHideStyle:HTMLStyleElement|undefined,working=false;
   let youtube=false,siteMode:PlayerSite|undefined,videoId='',mediaSource='',lastTime=0,lastError='',transcriptSessionId='';
   const ytTracker=new YouTubeCaptionTracker(),nativeText=new NativeCaptionText();
-  let liveSession='',liveShownAt=0,endedSession='',restartHint='',ending=false,restartTimer:ReturnType<typeof setTimeout>|undefined;
+  let liveSession='',livePreviewAt=0,endedSession='',restartHint='',ending=false,restartTimer:ReturnType<typeof setTimeout>|undefined;
   let recognitionId:string|undefined,resyncing=false,seekPaused=false,seekTimer:ReturnType<typeof setTimeout>|undefined;
   const reader=new LiveReader(),pacer=new SmoothTextPacer(),sourcePacer=new SmoothTextPacer(),settledPaced=new Set<string>();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
   const reducedMotion=()=>typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -37,7 +37,7 @@ function boot(){
       render();
     });
   }
-  const painted=new Set<string>();let paintScheduled=false;
+  const painted=new Set<string>();let paintScheduled='';
   let layout:CaptionLayout=structuredClone(DEFAULT_CAPTION),layoutEpoch=0,card:HTMLDivElement|undefined,pager:HTMLDivElement|undefined;
   let menu:HTMLDivElement|undefined,menuToggle:HTMLButtonElement|undefined,menuOpen=false,menuHideTimer:ReturnType<typeof setTimeout>|undefined,hoveringOverlay=false;
   let quickOriginalBtn:HTMLButtonElement|undefined,quickLockBtn:HTMLButtonElement|undefined;
@@ -77,7 +77,7 @@ function boot(){
     timelineRequest?.abort();timelineRequest=undefined;
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
-    reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';previousLine=undefined;liveTools=undefined;paintScheduled=false;
+    reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();clearPreview();previousLine=undefined;liveTools=undefined;paintScheduled='';
     cancel();if(timer)clearInterval(timer);if(loadingTimer)clearTimeout(loadingTimer);timer=undefined;loadingTimer=undefined;
     for(const dispose of disposers.splice(0))dispose();
     if(track&&originalMode&&track.mode==='hidden')track.mode=originalMode;
@@ -256,7 +256,8 @@ function boot(){
     if(!liveSession||ending)return;ending=true;endedSession=liveSession;const sessionId=liveSession;
     armRestartHint(liveInterruptHint(cause));void rpc({type:'speech:stop',sessionId,cause}).catch(()=>{});
   }
-  function resetLiveText(){reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';entries.clear();current=[];pageKey='';liveShownAt=0;render();}
+  function clearPreview(){livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';livePreviewAt=0;}
+  function resetLiveText(){reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();paintScheduled='';clearPreview();entries.clear();current=[];pageKey='';render();}
   function setText(node:Element,text:string){
     if(node.textContent!==text)node.textContent=text;
   }
@@ -282,18 +283,26 @@ function boot(){
     if(host.parentElement!==parent)parent.append(host);
     const readingMode=layout.readingMode??'sentence';
     const sentenceMode=readingMode==='sentence';
-    if(liveSession)reader.tick(Date.now(),readingMode);
-    const active=reader.current,rect=video?.getBoundingClientRect()??new DOMRect(0,0,innerWidth,innerHeight);
+    const now=Date.now();
+    if(liveSession)reader.tick(now,readingMode);
+    const active=reader.visible(now,!!drag||menuOpen,pageCount);
+    // Only live mode intentionally runs the ASR source ahead of the translation.
+    // Balanced mode can preview before the first caption, then keeps the pair together.
+    const useLiveSource=Boolean(liveSession&&!sentenceMode&&(readingMode==='live'||!active)&&
+      !reader.paused&&layout.showOriginal&&livePreview&&now-livePreviewAt<LIVE_IDLE_MS);
+    if(liveSession&&host.hidden&&!active&&!useLiveSource&&!reader.dropped.length&&!pacer.hasPending()&&!sourcePacer.hasPending())return;
+    const rect=video?.getBoundingClientRect()??new DOMRect(0,0,innerWidth,innerHeight);
     const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined,ytStreamText=ytTracker.streamText;
-    const useLiveSource=Boolean(liveSession&&!sentenceMode&&!reader.paused&&layout.showOriginal&&livePreview);
-    const source=liveSession?(useLiveSource?livePreview:(active?.source??(!sentenceMode&&layout.showOriginal?livePreview:''))):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
+    const source=liveSession?(useLiveSource?livePreview:active?.source??''):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
     let texts='';
     let liveSourceText='';
     const nowPerf=performance.now();
     if(liveSession){
       if(active){
         const pacerKey=`live:${active.id}:${active.version}`;
-        const snap=sentenceMode||reducedMotion()||reader.paused||(active.final&&(!active.streamed||settledPaced.has(pacerKey)));
+        // A final that was queued behind the previous sentence must appear in
+        // full. Only continue pacing a stream the viewer was already reading.
+        const snap=sentenceMode||reducedMotion()||reader.paused||(active.final&&(!active.streamed||settledPaced.has(pacerKey)||pacer.currentKey!==pacerKey));
         texts=pacer.setTarget(pacerKey,active.text,nowPerf,{snap,urgent:reader.pending>0});
         if(pacer.hasPending())texts=pacer.step(nowPerf).text;
         if(active.final&&!pacer.hasPending())markSettled(pacerKey);
@@ -331,9 +340,12 @@ function boot(){
     pageCount=useLiveSource?Math.max(1,targets.length):Math.max(targets.length,sources.length);
     const key=(liveSession?active?.id??'preview':source+'\0'+texts)+'\0'+limit;
     const changed=key!==pageKey;
-    if(changed){pageKey=key;pageIndex=0;pageAt=Date.now();}
-    if(liveSession&&active&&!active.final&&!reader.paused&&!drag){pageIndex=pageCount-1;pageAt=Date.now();}
-    else if(!drag&&(!liveSession||!reader.paused)&&pageCount>1&&Date.now()-pageAt>Math.max(2500,Math.min(6000,limit*90))){pageIndex=(pageIndex+1)%pageCount;pageAt=Date.now();}
+    if(changed){pageKey=key;pageIndex=0;pageAt=now;}
+    if(liveSession&&active&&!active.final&&!reader.paused&&!drag){pageIndex=pageCount-1;pageAt=now;}
+    else if(!drag&&(!liveSession||!reader.paused)&&pageCount>1){
+      const delay=liveSession&&active?livePageMs(active.text,pageCount,readingMode):Math.max(2500,Math.min(6000,limit*90));
+      if(now-pageAt>=delay){pageIndex=liveSession?Math.min(pageIndex+1,pageCount-1):(pageIndex+1)%pageCount;pageAt=now;}
+    }
     pageIndex=Math.min(pageIndex,pageCount-1);
     if(useLiveSource){
       const shownWindow=captionPages(liveSourceText,sourceLimit).at(-1)??'';
@@ -352,16 +364,25 @@ function boot(){
     }
     const chrome=captionChrome(menuOpen,!!liveSession,pageCount);menuOpen=chrome.menu;menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',chrome.menu?'true':'false');menu.hidden=!chrome.menu;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;setText(pager.children[1],`${pageIndex+1} / ${pageCount}`);
     if(liveSession){
-      const previous=reader.previous;previousLine!.hidden=!previous;setText(previousLine!,previous?captionPages(previous.text,limit).at(-1)??'':'');
+      const previous=active&&reader.visiblePrevious;previousLine!.hidden=!previous;setText(previousLine!,previous?captionPages(previous.text,limit).at(-1)??'':'');
       setText(holdButton!,reader.paused?'继续字幕':'暂停字幕滚动');setText(liveHint!,[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · '));
     }
     const unsupported=full?.tagName==='VIDEO'||document.pictureInPictureElement===video;
     host.hidden=(!source&&!texts)||(layout.mode==='video'&&(rect.bottom<0||rect.top>innerHeight||rect.width<40))||unsupported;
     if(unsupported)status.message='原生视频全屏和画中画暂不支持叠加字幕，请使用网页播放器全屏。';
     const positioned=captionBounds(rect,innerWidth,innerHeight,layout,host.getBoundingClientRect().height,!!full);host.style.left=`${positioned.left}px`;host.style.top=`${positioned.top}px`;card.classList.toggle('menu-below',positioned.top<120);
-    if(liveSession){for(const cue of reader.dropped.splice(0))if(cue.traceId)void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,skipped:true}).catch(()=>{});
-      if(active?.traceId&&!painted.has(active.traceId)&&!host.hidden&&!paintScheduled&&document.visibilityState==='visible'){
-        paintScheduled=true;const run=generation,cue=active;requestAnimationFrame(()=>requestAnimationFrame(()=>{paintScheduled=false;if(run!==generation||reader.current?.version!==cue.version||host?.hidden||document.visibilityState!=='visible')return;painted.add(cue.traceId!);if(painted.size>100)painted.delete(painted.values().next().value!);void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,at:Date.now(),arrivedAt:cue.arrivedAt,sourceEndAt:cue.sourceEndAt}).catch(()=>{});}));
+    if(liveSession){for(const cue of reader.dropped.splice(0))if(cue.traceId&&!painted.has(cue.traceId))void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,skipped:true}).catch(()=>{});
+      if(active?.traceId&&shownTarget&&!painted.has(active.traceId)&&!host.hidden&&paintScheduled!==active.traceId&&document.visibilityState==='visible'){
+        const run=generation,traceId=active.traceId,{version,arrivedAt,sourceEndAt}=active;
+        paintScheduled=traceId;
+        requestAnimationFrame(()=>requestAnimationFrame(()=>{
+          if(run!==generation||paintScheduled!==traceId)return;
+          paintScheduled='';
+          const displayed=reader.current;
+          if(!displayed||displayed.traceId!==traceId||displayed.version!==version||host?.hidden||document.visibilityState!=='visible')return;
+          painted.add(traceId);if(painted.size>100)painted.delete(painted.values().next().value!);
+          void rpc({type:'speech:paint',sessionId:liveSession,traceId,at:Date.now(),arrivedAt,sourceEndAt}).catch(()=>{});
+        }));
       }
     }
   }
@@ -535,7 +556,7 @@ function boot(){
     if(m.type==='video:get-status'){status.bilingual=layout.showOriginal;respond(status);return;}
     if(m.type==='video:player-status'){respond({state:liveSession?'stopped':status.state,message:liveSession?'':status.message});return;}
     if(m.type==='video:live-start'){
-      const sessionId=String(m.sessionId??'');stop();liveSession=sessionId;recognitionId=m.recognitionId;liveShownAt=0;video=findVideo();const run=generation;
+      const sessionId=String(m.sessionId??'');stop();liveSession=sessionId;recognitionId=m.recognitionId;video=findVideo();const run=generation;
       void (async()=>{
         await ensureLayout();if(run!==generation||liveSession!==sessionId){respond(true);return;}
         status={state:'active',source:'标签页音频',message:'实时语音字幕已开启。',completed:0,bilingual:layout.showOriginal};overlay();
@@ -575,22 +596,25 @@ function boot(){
       if(m.recognitionId!==recognitionId){respond(false);return;}
       if(m.resumed){if(!seekPaused)resyncing=false;respond(true);return;}
       if(resyncing){respond(true);return;}
-      if(m.resetProvisional){for(const cue of [...reader.items])if(!cue.final)reader.withdraw(cue.id,cue.version,Date.now());render();respond(true);return;}
+      if(m.resetProvisional){clearPreview();for(const cue of [...reader.items])if(!cue.final)reader.withdraw(cue.id,cue.version,Date.now());render();respond(true);return;}
       if(m.preview){
         const nextPreview=String(m.source??'').slice(0,2000);
         if(nextPreview){
           livePreview=nextPreview;
-          livePreviewFixed=typeof m.fixed==='string'?m.fixed.slice(0,1500):livePreview;
+          livePreviewFixed=typeof m.fixed==='string'?m.fixed.slice(0,2000):livePreview;
           livePreviewDraft=typeof m.draft==='string'?m.draft.slice(0,500):'';
           if(typeof m.itemId==='string'&&m.itemId)livePreviewItem=m.itemId;
-          render();
-        }
+          livePreviewAt=Date.now();
+        }else clearPreview();
+        if((layout.readingMode??'sentence')!=='sentence'&&layout.showOriginal&&!reader.paused)render();
         respond(true);return;
       }
       if(m.failed){reader.withdraw(String(m.pieceId??'live'),String(m.version??''),Date.now());render();respond(true);return;}
-      const cue:SubtitleCue={id:'live',text:String(m.source??'').slice(0,2000),start:0,end:Infinity,context:''};current=[cue];entries.set('live',{cue,state:'done',text:m.preview?'':String(m.translation??'').slice(0,6000)});
-      reader.receive({id:String(m.pieceId??'live'),version:String(m.version??''),source:cue.text,text:entries.get('live')?.text??'',final:!m.partial,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:Date.now()},Date.now(),layout.readingMode??'sentence');
-      if(!m.partial){liveShownAt=Date.now();status.completed++;}render();respond(true);return;
+      const now=Date.now(),mode=layout.readingMode??'sentence',before=reader.currentId;
+      reader.receive({id:String(m.pieceId??'live'),version:String(m.version??''),source:String(m.source??'').slice(0,2000),text:String(m.translation??'').slice(0,6000),final:!m.partial,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:now},now,mode);
+      if(!m.partial)status.completed++;
+      if(!m.partial||mode!=='sentence'||before!==reader.currentId||reader.dropped.length)render();
+      respond(true);return;
     }
     if(m.type==='video:stop'){stop();respond(status);return;}
     if(m.type==='video:display'){layoutEpoch++;const showOriginal=m.bilingual!==false;useLayout({...layout,showOriginal});if(pendingLayout)pendingLayout={...pendingLayout,showOriginal};render();respond(status);return;}

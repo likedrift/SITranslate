@@ -43,7 +43,7 @@ export async function cacheKey(profile:Profile,input:TranslationInput) {
   const sceneContext=typeof input.sceneContext==='string'&&input.sceneContext.trim()?input.sceneContext.trim():undefined;
   const value=JSON.stringify({version:3,profile:profile.id,type:profile.type,endpoint:profile.baseUrl,model:profile.model,
     json:profile.jsonMode,thinking:profile.disableThinking,target:input.target,kind:input.kind,
-    ...(isLiveSubtitle(input)?{live:true,stream:profile.stream}:{}),
+    ...(isLiveSubtitle(input)?{live:2,stream:profile.stream}:{}),
     ...(glossary?{glossary}:{}),
     ...(sceneContext?{sceneContext}:{}),
     blocks:input.blocks.map(b=>({context:b.context,texts:b.segments.map(s=>s.text)}))});

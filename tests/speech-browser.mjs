@@ -9,10 +9,22 @@ const results=[],requests=[],prompts=[],streamTimings=[];let translationDelay=0,
 const opening='新しいモデルについては',continuation='実は社内でも議論が続いていて、まず一部のユーザーに試してもらってから公開時期を調整する予定です。';
 const paragraph='关于新模型，公司内部一直在讨论。我们准备先邀请一部分用户试用，听听他们的意见，再根据反馈调整发布计划，确保大家都能顺利使用新功能。';
 const longSource='長い字幕を最後のページまで表示できるかどうか確認します。';
+// Handwritten references test transport, scheduling and display, not the model's fluency.
+const japaneseReplay=new Map([
+  ['音聞こえますか','能听到声音吗？'],
+  ['今週の配信は金曜日です。','这周五直播。'],
+  ['今週の配信は土曜日です。','这周六直播。'],
+  ['来られますか？','能来吗？'],
+  ['まだ決まっていません','还没定。']
+]);
+const replayMetrics={};
 const translatedText=text=>text===opening+continuation?paragraph:text===longSource?'这是一段正在生成的中文字幕。'.repeat(7)+'末页新字':text==='皆さん、こんにちは。'?'大家好。':text==='閲読一。'?'第一句字幕需要保留足够的时间才能看完。':text==='閲読二。'?'第二句字幕已经到达，前一句也应该可以回看。':text==='検証失敗。'?'需要撤回的临时译文':text.startsWith('検証')?'译：'+text:'这是直播中文字幕。';
 const server=http.createServer(async(req,res)=>{
   if(req.url==='/v1/chat/completions'){
-    let raw='';for await(const c of req)raw+=c;const input=JSON.parse(raw),blocks=JSON.parse(input.messages[1].content).blocks;requests.push(blocks);prompts.push(String(input.messages?.[0]?.content??''));if(translationDelay)await new Promise(r=>setTimeout(r,translationDelay));const segments=blocks.flatMap(b=>b.segments.map(s=>({id:s.id,text:translatedText(s.text)})));
+    let raw='';for await(const c of req)raw+=c;const input=JSON.parse(raw),blocks=JSON.parse(input.messages[1].content).blocks;requests.push(blocks);prompts.push(String(input.messages?.[0]?.content??''));
+    const delay=translationDelay;
+    if(delay)await new Promise(r=>setTimeout(r,delay));
+    const segments=blocks.flatMap(b=>b.segments.map(s=>({id:s.id,text:japaneseReplay.get(s.text)??translatedText(s.text)})));
     if(input.stream){const timing={startedAt:Date.now(),firstAt:0,doneAt:0,cancelled:false};streamTimings.push(timing);res.on('close',()=>{if(!timing.doneAt)timing.cancelled=true;});res.setHeader('Content-Type','text/event-stream');const emit=value=>{if(!res.destroyed)res.write('data: '+JSON.stringify(value)+'\n\n');};const send=content=>emit({choices:[{delta:{content},finish_reason:null}]});
       emit({choices:[{delta:{reasoning_content:'must-not-show-reasoning'},finish_reason:null}]});await new Promise(r=>setTimeout(r,150));timing.firstAt=Date.now();send('{"segments":[{"id":"live","text":"'+segments[0].text.slice(0,2));
       await new Promise(r=>setTimeout(r,180));send(segments[0].text.slice(2,3));await new Promise(r=>setTimeout(r,20));send(segments[0].text.slice(3)+'"}]}');await new Promise(r=>setTimeout(r,700));
@@ -29,7 +41,7 @@ const {publicKey}=generateKeyPairSync('rsa',{modulusLength:2048}),der=publicKey.
 const manifest=JSON.parse(await readFile(path.join(extension,'manifest.json'),'utf8'));manifest.key=der.toString('base64');if(!manifest.host_permissions.includes('ws://127.0.0.1/*'))manifest.host_permissions.push('ws://127.0.0.1/*');await writeFile(path.join(extension,'manifest.json'),JSON.stringify(manifest));
 // Chromium allowlist supplies the toolbar invocation grant in this isolated automated profile only.
 // Mute this isolated browser, including the offscreen playback monitor. Never unmute for a test.
-const context=await chromium.launchPersistentContext(path.resolve('artifacts',`speech-profile-${Date.now()}`),{channel:'chromium',headless:true,args:['--mute-audio',`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,`--allowlisted-extension-id=${id}`,'--autoplay-policy=no-user-gesture-required']});
+const context=await chromium.launchPersistentContext(path.resolve('artifacts',`speech-profile-${Date.now()}`),{channel:'chromium',headless:true,args:['--mute-audio','--disable-gpu','--disable-background-networking',`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,`--allowlisted-extension-id=${id}`,'--autoplay-policy=no-user-gesture-required']});
 const errors=[];context.on('page',p=>p.on('pageerror',e=>errors.push(e.message)));
 let worker=context.serviceWorkers()[0]??await context.waitForEvent('serviceworker');assert.equal(new URL(worker.url()).host,id);
 const ui=await context.newPage();await ui.goto(`chrome-extension://${id}/options.html`);const page=await context.newPage();await page.goto(origin);await page.locator('#silent-audio').click();const popup=await context.newPage();await popup.goto(`chrome-extension://${id}/popup.html`);
@@ -134,6 +146,54 @@ try{
     assert.deepEqual(requests.slice(next).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証の前半です。','検証の後半です。']);assert.ok(!requests[next][0].context.includes('前半'));assert.ok(requests[next+1][0].context.includes('前半'));
     await activate();await popup.reload();await until(async()=>await popup.locator('#speech-timing').isVisible());assert.match(await popup.locator('#speech-timing').textContent(),/识别文本确认后/);
     translationDelay=0;await rpc('speech:stop');
+  });
+  await step('Japanese replay preserves a corrected date, a concurrent question and confirmed text followed by an empty final',async()=>{
+    await activate();await rpc('speech:start');
+    try{
+      await until(async()=>(await captionCard())?.target==='大家好。');
+      const {sessionId}=await rpc('speech:status');
+      await rpc('speech:diagnostics-clear');
+      const before=requests.length;
+      const ranges={check:[600,1200],date:[1300,2400],question:[2600,3300],answer:[3500,4400]};
+      const times=id=>({audio_start_ms:ranges[id][0],audio_end_ms:ranges[id][1]});
+      const fixed=(item_id,text,stash)=>mock.emit({type:'conversation.item.input_audio_transcription.text',item_id,text,stash,...times(item_id)});
+      const final=(item_id,transcript)=>mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id,transcript,...times(item_id)});
+      const [audio,oldDay,day,question,answer]=japaneseReplay.keys();
+      fixed('check','音','聞こえないかも');
+      await until(async()=>(await rpc('speech:status')).lastSource==='音聞こえないかも');
+      assert.equal(requests.length,before);
+      final('check',audio);
+      await until(async()=>(await rpc('speech:status')).lastTranslation===japaneseReplay.get(audio));
+      const trace=(await rpc('speech:diagnostics')).rows[0];
+      assert.ok(trace.commitMs<1000,'A complete Japanese question must not wait for the 1100 ms clause timer');
+      replayMetrics.finalToQueueMs=trace.commitMs;
+      translationDelay=700;
+      fixed('date',oldDay,'えーと');
+      await until(()=>requests.length===before+2);
+      translationDelay=0;
+      final('question',question);
+      await until(()=>requests.length===before+3);
+      final('date',day);
+      await until(async()=>(await rpc('speech:status')).lastTranslation===japaneseReplay.get(question));
+      await until(async()=>(await captionCard())?.target===japaneseReplay.get(day));
+      await until(async()=>(await captionCard())?.target===japaneseReplay.get(question));
+      fixed('answer',answer,'来週かも');
+      final('answer','');
+      await until(async()=>(await captionCard())?.target===japaneseReplay.get(answer));
+      const received=requests.slice(before).map(blocks=>blocks[0].segments[0].text);
+      assert.deepEqual(received,[audio,oldDay,question,day,answer]);
+      const session=(await rpc('transcript:list')).sessions.find(s=>s.id==='speech-'+sessionId);
+      assert.deepEqual(session.entries.slice(-4).map(e=>[e.source,e.translation]),
+        [audio,day,question,answer].map(line=>[line,japaneseReplay.get(line)]));
+      await until(async()=>(await rpc('speech:diagnostics')).metrics.firstPaintMs?.samples>=4);
+      const diag=await rpc('speech:diagnostics');
+      assert.equal(diag.outcomes.completed,4);
+      assert.equal(diag.outcomes.stale,1);
+      assert.equal(diag.outcomes.skipped,0);
+      replayMetrics.finalToPaint=diag.metrics.firstPaintMs;
+      replayMetrics.outcomes=diag.outcomes;
+      console.log('Japanese replay (fixture):',JSON.stringify(replayMetrics));
+    }finally{translationDelay=0;await rpc('speech:stop');}
   });
   await step('Slow translation merges adjacent short pending sentences instead of dropping them',async()=>{
     await activate();await rpc('speech:start');await until(async()=> (await rpc('speech:status')).completed>0);translationDelay=1000;const before=requests.length;
@@ -357,6 +417,8 @@ try{
     // In balanced mode, the just-shown current sentence stays readable instead of being evicted within 200 ms.
     await new Promise(r=>setTimeout(r,500));
     assert.ok((await captionTexts()).includes(translatedText('閲読二。')));
+    assert.ok((await captionTexts()).includes('閲読二。'),'the original stays paired with the held translation');
+    assert.ok(!(await captionTexts()).includes(longSource),'balanced mode must not show the next source early');
     await until(async()=>(await captionTexts()).some(t=>t.includes('正在生成的中文字幕')));
     assert.equal((await captionCard()).previous,translatedText('閲読二。'));
     await until(async()=>(await rpc('speech:status')).completed>done);
@@ -420,6 +482,6 @@ try{
     await rpc('speech:start');await until(async()=>await toggle.getAttribute('data-active')==='true');await rpc('speech:stop');await until(async()=>await toggle.getAttribute('data-active')==='false');
     await context.unroute('https://www.youtube.com/watch*');
   });
-  assert.equal(mock.stats.nonzero,false);assert.deepEqual(errors,[]);await writeFile('artifacts/speech-tests.json',JSON.stringify({passed:results.length,tests:results,audioVerification:'muted real tabCapture with silent PCM; nonzero processing separately verified in OfflineAudioContext without an output device',metrics:{frames:mock.stats.frames,audioBytes:mock.stats.audioBytes,nonzero:mock.stats.nonzero}},null,2));
+  assert.equal(mock.stats.nonzero,false);assert.deepEqual(errors,[]);await writeFile('artifacts/speech-tests.json',JSON.stringify({passed:results.length,tests:results,replayMetrics,audioVerification:'muted real tabCapture with silent PCM; nonzero processing separately verified in OfflineAudioContext without an output device',metrics:{frames:mock.stats.frames,audioBytes:mock.stats.audioBytes,nonzero:mock.stats.nonzero}},null,2));
 }catch(error){await writeFile('artifacts/speech-tests.json',JSON.stringify({passed:results.length,tests:results,error:error.stack,state:await rpc('speech:status'),metrics:mock.stats,errors},null,2));throw error;}
 finally{await context.close();mock.close();await new Promise(resolve=>server.close(resolve));}

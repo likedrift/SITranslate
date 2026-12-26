@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DEFAULT_SETTINGS, type TranslationInput} from '../src/core/types.ts';
 import {estimateOutputTokens} from '../src/core/text.ts';
 import {parseSegments} from '../src/core/validation.ts';
-import {streamSegment} from '../src/core/stream-text.ts';
+import {streamLiveText,streamSegment} from '../src/core/stream-text.ts';
 import {CompatibleAdapter, systemPrompt} from '../src/core/provider.ts';
 import {Utterances} from '../src/core/utterances.ts';
 import {LIVE_CONTEXT_CHARS, LIVE_GLOSSARY_MAX_CHARS, LIVE_GLOSSARY_MAX_ITEMS, LIVE_MAX_TOKENS_CAP, LIVE_MAX_TOKENS_FLOOR, LIVE_TERMS_PREFIX, isLiveContextLeak, isLiveSubtitle, liveContext, liveGlossary, liveJsonInstruction, liveMaxTokens, liveRequestContext} from '../src/core/live-translate.ts';
@@ -40,7 +40,34 @@ test('live subtitle prompt is shorter, spoken, and still names the existing JSON
     assert.match(prompt,/omitted subjects/);
     assert.match(prompt,/fillers .*stutters/);
     assert.match(prompt,/homophone mishearings/);
+    assert.match(prompt,/scope of negation/);
+    assert.match(prompt,/short replies/);
+    assert.match(prompt,/あの \+ noun/);
+    assert.match(prompt,/corrections/);
   }
+});
+
+test('short Japanese reactions keep relevant context but reject a verbatim echo of a different turn',()=>{
+  const previous='明日の配信はお休みです。',translation='明天的直播先暂停一天。';
+  const context=previous+' => '+translation;
+  assert.equal(isLiveContextLeak('本当？',translation+'真的吗？',context,'zh-Hans'),true);
+  assert.equal(isLiveContextLeak('本当？','真的吗？',context,'zh-Hans'),false);
+  assert.equal(isLiveContextLeak(previous,translation,context,'zh-Hans'),false);
+  assert.equal(isLiveContextLeak('そうです。','是的。','はい。 => 是的。','zh-Hans'),false);
+  assert.equal(liveRequestContext(context,'まだ。','もう買った？'),'もう買った？');
+  assert.equal(liveRequestContext(context,'はい。','もう買った？'),'');
+  assert.ok(liveRequestContext(context,'それっていつからですか？','来週から再開します。').endsWith('来週から再開します。'));
+});
+
+test('split reasoning tags followed by a JSON fallback never surface as spoken subtitles',async t=>{
+  for(const raw of ['<','<THI','<think>private','<think>private</think>`','<think>private</think>```json\n{']){
+    assert.equal(streamLiveText(raw,'live',500,true),undefined);
+  }
+  const content='<think>private</think>```json\n{"segments":[{"id":"live","text":"还没定。"}]}\n```';
+  assert.equal(streamLiveText(content,'live',500,true),'还没定。');
+  t.mock.method(globalThis,'fetch',async()=>Response.json({choices:[{message:{content}}]}));
+  const result=await new CompatibleAdapter().translate(DEFAULT_SETTINGS.profiles[0],liveInput('まだ決まっていません'),new AbortController().signal);
+  assert.deepEqual(result.segments,[{id:'live',text:'还没定。'}]);
 });
 
 test('only non-reasoning subtitle requests with thinking disabled opt into low temperature',async()=>{

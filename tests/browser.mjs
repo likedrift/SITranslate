@@ -51,7 +51,7 @@ await mkdir('artifacts',{recursive:true});
 // Load a copy of the production extension in an isolated profile; all fixtures and API calls stay on loopback.
 const testExtension=path.join(root,'artifacts','test-extension');await cp('dist',testExtension,{recursive:true});
 const context=await chromium.launchPersistentContext(path.join(root,'artifacts',`browser-profile-${Date.now()}`),{
-  channel:'chromium',headless:true,viewport:{width:1280,height:900},args:['--mute-audio',`--disable-extensions-except=${testExtension}`,`--load-extension=${testExtension}`]
+  channel:'chromium',headless:true,viewport:{width:1280,height:900},args:['--mute-audio','--disable-gpu','--disable-background-networking',`--disable-extensions-except=${testExtension}`,`--load-extension=${testExtension}`]
 });
 const browserErrors=[];context.on('page',page=>page.on('pageerror',error=>browserErrors.push(error.message)));
 let worker=context.serviceWorkers()[0]??await context.waitForEvent('serviceworker');const extensionId=new URL(worker.url()).host;

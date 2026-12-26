@@ -2,7 +2,7 @@ import { LANGUAGES, type Profile, type TranslationInput, type TranslationResult 
 import { endpointFor, parseSegments } from './validation';
 import {estimateOutputTokens} from './text';
 import {isLiveSubtitle, isPlainLiveRequest, liveGlossary, liveJsonInstruction, liveMaxTokens, livePlainInstruction, LIVE_TERMS_PREFIX} from './live-translate';
-import {parseLivePlainText} from './stream-text';
+import {liveResponseBody,parseLivePlainText} from './stream-text';
 import {isRateLimitPayload, rateLimitBackoffMs, RETRYABLE_BACKOFF_MS} from './rate-limit';
 export class ProviderError extends Error {
   constructor(message: string, readonly retryable = false) {super(message);}
@@ -210,13 +210,13 @@ export class CompatibleAdapter implements ProviderAdapter {
     if(finishReason==='content_filter')throw new ProviderError('模型服务未返回这部分内容，原文已保留。');
     let segments;
     try{
-      const trimmed=content.trim();
+      const trimmed=isLiveSubtitle(input)?liveResponseBody(content).trim():content.trim();
       if(plainLive&&!trimmed.startsWith('{')&&!/^```(?:json)?\s*\{/i.test(trimmed)){
         const seg=input.blocks[0].segments[0];
         const limit=Math.max(500,seg.text.length*12);
-        segments=[{id:seg.id,text:parseLivePlainText(content,limit)}];
+        segments=[{id:seg.id,text:parseLivePlainText(trimmed,limit)}];
       }else{
-        segments=parseSegments(content,input.blocks);
+        segments=parseSegments(trimmed,input.blocks);
       }
     }catch(error){if(error instanceof Error&&/格式不完整|缺少片段/.test(error.message))throw new IncompleteOutputError('模型输出不完整，缩小批次后仍未完成。可重试失败部分。');if(error instanceof Error&&/校验失败|没有返回有效译文/.test(error.message))throw new SegmentValidationError(error.message);throw error;}
     return {segments,cached:false,usage:used};

@@ -19,18 +19,20 @@ export interface PacerOptions {
 
 export class SmoothTextPacer {
   private key = '';
+  private targetText = '';
   private targetChars: string[] = [];
   private shownChars: string[] = [];
   private budget = 0;
-  private lastTick = 0;
+  private lastTick: number | undefined;
   private urgent = false;
 
   reset() {
     this.key = '';
+    this.targetText = '';
     this.targetChars = [];
     this.shownChars = [];
     this.budget = 0;
-    this.lastTick = 0;
+    this.lastTick = undefined;
     this.urgent = false;
   }
 
@@ -39,11 +41,11 @@ export class SmoothTextPacer {
   }
 
   get displayed(): string {
-    return this.shownChars.join('');
+    return this.hasPending() ? this.shownChars.join('') : this.targetText;
   }
 
   get target(): string {
-    return this.targetChars.join('');
+    return this.targetText;
   }
 
   get backlog(): number {
@@ -61,8 +63,14 @@ export class SmoothTextPacer {
    * - New key: starts fresh from 0 (unless `snap` is true).
    */
   setTarget(key: string, text: string, now: number, options: PacerOptions = {}): string {
-    const nextChars = Array.from(text);
     this.urgent = Boolean(options.urgent);
+    // Animation frames often repeat the same snapshot. Retain the reveal
+    // budget and avoid splitting/comparing the whole caption on every frame.
+    if (key === this.key && text === this.targetText && (!options.snap || !this.hasPending())) {
+      return this.displayed;
+    }
+    this.targetText = text;
+    const nextChars = Array.from(text);
     if (options.snap || !text) {
       this.key = key;
       this.targetChars = nextChars;
@@ -109,7 +117,7 @@ export class SmoothTextPacer {
       this.lastTick = now;
       return { text: this.displayed, delta: '', done: true };
     }
-    const dt = this.lastTick ? Math.max(0, Math.min(120, now - this.lastTick)) : 16;
+    const dt = this.lastTick === undefined ? 0 : Math.max(0, Math.min(120, now - this.lastTick));
     this.lastTick = now;
     const remaining = this.backlog;
     const cps = this.velocityCps(remaining, this.urgent);

@@ -23,6 +23,93 @@ function activeSession(){
 }
 
 describe('live translation session',{concurrency:1},()=>{
+  test('a Japanese self-correction keeps its place ahead of an already translated reply',async()=>{
+    const captions:Record<string,unknown>[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[],entries:any[]=[];
+    installChrome(activeSession(),speechLocal(),captions);
+    const clock=installClock(1_700_000_000_000),slow=deferred();
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
+      onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async i=>{if(i===1)await slow.promise;})});
+    try{
+      const first='明日は九時からです。',corrected='明日は十時からです。',second='来られますか？';
+      await speech.route({...transcript('a',first),final:false,preview:'未確定の続き'},offscreen);
+      await speech.route(transcript('b',second),offscreen);
+      assert.deepEqual(seen,[first,second],'an older preview cannot block the next complete question');
+      await speech.route(transcript('a',corrected),offscreen);
+      clock.advance(250);await drain([]);
+      slow.resolve();await drain(jobs);
+      assert.deepEqual(entries.map(e=>e.source),[corrected,second]);
+      assert.deepEqual(captions.filter(m=>m.translation&&!m.partial).map(m=>m.source),[corrected,second]);
+      assert.equal(captions.filter(m=>m.preview).at(-1)?.source,second);
+      assert.deepEqual(seen,[first,second,corrected]);
+      const report=await speech.route({type:'speech:diagnostics'},ui) as any;
+      assert.equal(report.outcomes.stale,1);assert.equal(report.outcomes.completed,2);
+    }finally{slow.resolve();clock.restore();}
+  });
+  test('a short reply can see the preceding confirmed question even when its translation is still in flight',async()=>{
+    const inputs:TranslationInput[]=[],slow=deferred();
+    installChrome(activeSession(),{},[]);
+    const question='追加公演のチケットはもう買った？';
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+      translate:async input=>{
+        inputs.push(input);
+        if(input.blocks[0].segments[0].text===question)await slow.promise;
+        return {segments:[{id:'live',text:'译文'}],cached:false,usage:{input:0,output:0,estimatedCost:0}};
+      }});
+    try{
+      await speech.route(transcript('other','次のお知らせです。'),offscreen);await drain([]);
+      await speech.route({...transcript('question',question),final:false,preview:'まだ未確定'},offscreen);
+      await speech.route(transcript('answer','まだ。'),offscreen);
+      assert.equal(inputs.length,3);
+      assert.equal(inputs[2].blocks[0].context,question);
+      assert.ok(!JSON.stringify(inputs).includes('まだ未確定'));
+    }finally{slow.resolve();await drain([]);}
+  });
+  test('revising one part of an in-flight merged Japanese request never drops its siblings',async()=>{
+    const seen:string[]=[],jobs:Promise<unknown>[]=[],entries:any[]=[];
+    installChrome(activeSession(),speechLocal(),[]);
+    const clock=installClock(1_700_000_000_000),slow=deferred();
+    try{
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
+        onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async i=>{if(i===1)await slow.promise;})});
+      await speech.route({...transcript('a','九時です。始めます。三人です。'),beginMs:100,endMs:3200},offscreen);
+      await speech.route({...transcript('a','十時です。始めます。四人です。'),beginMs:100,endMs:3200},offscreen);
+      clock.advance(250);await drain([]);
+      slow.resolve();await drain(jobs);
+      assert.deepEqual(entries.map(e=>e.source),['十時です。始めます。四人です。']);
+      assert.deepEqual(entries.map(e=>[e.startMs,e.endMs]),[[100,3200]]);
+      const report=await speech.route({type:'speech:diagnostics'},ui) as any;
+      assert.equal(report.outcomes.completed,3);assert.equal(report.outcomes.pending,0);
+    }finally{slow.resolve();clock.restore();}
+  });
+  test('one long Japanese final can use both free slots plus the three pending slots, with distinct media times',async()=>{
+    const entries:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
+    const lines=Array.from({length:5},(_,i)=>String(i+1)+'番の話題です'+'ね'.repeat(32)+'。');
+    installChrome(activeSession(),{},[]);
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
+      onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async()=>{})});
+    const ends=[2300,3910,4880,7400,9100];
+    await speech.route({...transcript('story',lines.join('')),beginMs:800,endMs:9100,
+      wordEnds:ends.map((end,i)=>[lines[0].length*(i+1),end])},offscreen);
+    await drain(jobs);
+    assert.deepEqual(entries.map(e=>e.source),lines);
+    assert.deepEqual(entries.map(e=>e.startMs),[800,...ends.slice(0,-1)]);
+    assert.deepEqual(entries.map(e=>e.endMs),ends);
+  });
+  test('a later suffix uses the end of its confirmed prefix and an untimed split shares the available duration',async()=>{
+    const entries:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
+    installChrome(activeSession(),speechLocal(),[]);
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
+      onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async()=>{})});
+    await speech.route({...transcript('p','残り一分です。'),final:false,beginMs:150,endMs:1220},offscreen);
+    await drain(jobs);
+    await speech.route({...transcript('p','残り一分です。間に合いました。'),beginMs:150,endMs:2710},offscreen);
+    await drain(jobs);
+    assert.deepEqual(entries.map(e=>[e.startMs,e.endMs]),[[150,1220],[1220,2710]]);
+    const line='あ'.repeat(35)+'。';
+    await speech.route({...transcript('q',line.repeat(4)),beginMs:3000,endMs:11000},offscreen);
+    await drain(jobs);
+    assert.deepEqual(entries.slice(2).map(e=>[e.startMs,e.endMs]),[[3000,7000],[7000,11000]]);
+  });
   test('default sentence mode joins preview activity, respects silence and drains or clears buffers on mode and session changes',async()=>{
     const session=activeSession(),captions:Record<string,unknown>[]=[],entries:any[]=[],seen:TranslationInput[]=[];
     installChrome(session,{},captions);

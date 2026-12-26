@@ -61,3 +61,83 @@ test('missing or shorter intermediate stable prefixes cannot replay already tran
 test('identical words spoken in a new utterance remain translatable; reset clears consumed boundaries',()=>{
   const {u}=translatedTail();assert.deepEqual(texts(u.update('other',prefix,true,900)),[prefix]);u.reset();assert.deepEqual(texts(u.update('same',prefix,true,1000)),[prefix]);
 });
+
+test('empty completions recover only the unconsumed stable words of their own ASR item',()=>{
+  for(const mode of ['streaming','paragraph'] as const){
+    const u=new Utterances(mode);
+    const opening='こんばんは。',tail='今日はゲームをします';
+    const [first]=u.update('one',opening+tail,false,0);
+    assert.equal(first.text,opening);
+    u.confirm(first.id,first.text);
+    assert.deepEqual(u.update('draft','',false,200),[]);
+    assert.deepEqual(u.update('draft','',true,350),[]);
+    const [remaining]=u.update('one','  ',true,400);
+    assert.equal(remaining.text,tail);assert.equal(remaining.final,true);
+    assert.equal(remaining.context,opening);assert.equal(remaining.sourceEnd,(opening+tail).length);
+    assert.deepEqual(u.update('one','',true,500),[]);
+    assert.deepEqual(u.update('one',opening+tail,true,600),[]);
+    assert.deepEqual(u.flush(5000),[]);
+  }
+});
+
+test('source end offsets follow UTF-16, inter-sentence spaces, quotes and corrected text',()=>{
+  const u=new Utterances('paragraph');
+  const quoted='「楽しい😀！」',second='音聞こえますか？',tail='次はゲームです。';
+  const snapshot=quoted+'  '+second;
+  const parts=u.update('jp',snapshot,false,0);
+  assert.deepEqual(texts(parts),[quoted,second]);
+  assert.deepEqual(parts.map(p=>p.sourceEnd),[quoted.length,snapshot.length]);
+  const revised=quoted+'  '+'今の音聞こえますか？';
+  const next=u.update('jp',revised+' '+tail,true,100);
+  assert.deepEqual(next.map(p=>p.sourceEnd),[revised.length,revised.length+1+tail.length]);
+});
+
+test('a Japanese quote stays attached to its reporting verb, including fixed snapshots arriving before the verb',()=>{
+  for(const mode of ['streaming','paragraph'] as const){
+    const u=new Utterances(mode);
+    for(const [quote,rest] of [['「本当？」','って聞かれました。'],['『行かない。』','と言ってたよ。'],['「待って！','」と叫びました。']]){
+      assert.deepEqual(u.update(quote,quote,false,0),[]);
+      assert.deepEqual(texts(u.update(quote,quote+rest,true,100)),[quote+rest]);
+    }
+    assert.deepEqual(texts(u.update('standalone','「本当？」次の話です。',true,200)),['「本当？」','次の話です。']);
+  }
+});
+
+test('stable unpunctuated Japanese needs a clear following sentence before early release',()=>{
+  const u=new Utterances('paragraph'),opening='皆さんお待たせしました',tail='今日は一緒に遊びましょう';
+  assert.deepEqual(u.update('live',opening,false,0),[]);
+  assert.deepEqual(texts(u.update('live',opening+'今日は',false,300)),[opening]);
+  assert.deepEqual(texts(u.update('live',opening+tail,true,1600)),[tail]);
+  for(const text of ['本当は休みたいんですけど今日は続けます','「始めます次は」って言った','まだやってないと聞きました','分からないので調べています']){
+    assert.deepEqual(texts(u.update(text,text,true,2000)),[text]);
+  }
+});
+
+test('length limits keep Japanese negatives and continuations together',()=>{
+  for(const mode of ['streaming','paragraph'] as const){
+    const limit=mode==='streaming'?36:92,u=new Utterances(mode);
+    for(const phrase of ['ではありません','じゃない','ませんでした','ないでください','ないといけない','なければならない','かもしれない','ですけど','「本当？」って聞かれた']){
+      for(let cut=1;cut<phrase.length;cut++){
+        const text='話'.repeat(limit-cut)+phrase+'続きです。';
+        const parts=texts(u.update(phrase+cut,text,true,0));
+        assert.equal(parts.join(''),text);
+        assert.ok(parts.some(p=>p.includes(phrase)),JSON.stringify(parts));
+        assert.ok(parts.every(p=>Array.from(p).length<=limit));
+      }
+    }
+  }
+});
+
+test('timed streaming tails wait for missing negative auxiliaries and quote attribution without spinning',()=>{
+  for(const [opening,continuation] of [
+    ['今回の配信が最後というわけでは','ありません。'],
+    ['最後までクリアしなければ','いけません。'],
+    ['昨日の配信で「まだ帰らない？」','って聞かれました。']
+  ]){
+    const u=new Utterances();
+    assert.deepEqual(u.update('live',opening,false,0),[]);
+    assert.equal(u.nextTailFlushAt(),undefined);
+    assert.deepEqual(u.flush(1500),[]);
+    assert.deepEqual(texts(u.update('live',opening+continuation,true,1600)),[opening+continuation]);
+  }
+});

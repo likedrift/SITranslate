@@ -2,12 +2,14 @@ import {DEFAULT_SPEECH,IDLE_SPEECH,isSpeechStatus,clipSpeechContextForModel,norm
 import {normalizeGlossaries,type GlossaryStore} from './core/glossary';
 import {liveInterruptHint} from './core/live-hints';
 import type {PublicConfig,TranslationInput,TranslationResult,TranslationObserver} from './core/types';
-import {Utterances,SemanticThoughtBuffer,pieceItemId,enqueuePiece,LIVE_QUEUE_LIMIT,pieceParts,pieceTraceIds,type SpeechPiece} from './core/utterances';
+import {Utterances,SemanticThoughtBuffer,pieceItemId,enqueuePiece,replacePiecePart,LIVE_QUEUE_LIMIT,pieceParts,pieceTraceIds,type SpeechPiece} from './core/utterances';
+import {timedWords,timeSpeechPiece,type LiveTiming} from './core/live-timing';
 import {SpeechDiagnostics,diagnosticSettings,type SpeechTrace} from './core/speech-diagnostics';
 import {LiveDialogueMemory,liveGlossary,liveRequestContext,isLiveContextLeak} from './core/live-translate';
 import {RateLimitError} from './core/provider';
 import {rateLimitBackoffMs} from './core/rate-limit';
 const SKIP_AFTER_MS=12000,EXPIRE_AFTER_MS=15000,TRANSLATION_TIMEOUT_MS=12000;
+const REVISION_COALESCE_MS=120;
 const LATEST_LIMIT=128,SOURCE_META_LIMIT=32,FINAL_ITEM_LIMIT=64,MAX_LIVE_PIPELINE=2;
 const NO_SOUND='未检测到声音，请播放直播并检查播放器是否静音。';
 const LONG_SILENCE='持续静音中（暂停或静音仍在计费，不用时请停止）。';
@@ -22,11 +24,13 @@ interface InflightJob{
 }
 export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer:TranslationObserver|undefined,controller:AbortController)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number,url?:string,documentId?:string)=>void|Promise<void>;onTabDetach?:(tabId:number)=>Promise<void>;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;serializeGlossary?:<T>(operation:()=>Promise<T>)=>Promise<T>;onGlossarySync?:(store:GlossaryStore)=>void;speechTermsForTab?:(url?:string)=>string|undefined;pipelineConcurrency?:number}){
   const maxPipeline=Math.max(1,Math.min(MAX_LIVE_PIPELINE,deps.pipelineConcurrency??MAX_LIVE_PIPELINE));
-  let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],epoch=0,shownOrder=-1;
+  let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],epoch=0,shownOrder=-1,previewOrder=-1;
   let inflightJobs:InflightJob[]=[],pipelineLimit=maxPipeline,cleanStreak=0,rateLimitUntil=0,draining=false;
-  const utterances=new Utterances('paragraph'),thought=new SemanticThoughtBuffer(),dialogue=new LiveDialogueMemory();
+  const utterances=new Utterances('paragraph',id=>inflightJobs.some(job=>job.parts.some(part=>part.id===id))||
+    queue.some(item=>pieceParts(item).some(part=>part.id===id)));
+  const thought=new SemanticThoughtBuffer(),dialogue=new LiveDialogueMemory();
   const latest=new Map<string,string>(),translatedPieces=new Map<string,string>(),finalItems=new Set<string>();
-  const diagnostics=new SpeechDiagnostics(),sourceMeta=new Map<string,{firstAt:number;receivedAt:number;sourceEndAt?:number;startMs?:number;endMs?:number}>();
+  const diagnostics=new SpeechDiagnostics(),sourceMeta=new Map<string,LiveTiming>();
   let counters={asrEvents:0,asrIntermediate:0,asrStableIntermediate:0};
   let tailTimer:ReturnType<typeof setTimeout>|undefined,rateLimitTimer:ReturnType<typeof setTimeout>|undefined;
   function clearTailTimer(){if(tailTimer!==undefined){clearTimeout(tailTimer);tailTimer=undefined;}}
@@ -44,28 +48,40 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     },Math.max(0,due-now));
   }
   function accept(pieces:SpeechPiece[],event?:{itemId:string;final:boolean;active:boolean}){
-    const fresh=pieces.filter(piece=>translatedPieces.get(piece.id)!==piece.text);
-    for(const piece of fresh){
+    const fresh:SpeechPiece[]=[];
+    for(const piece of pieces){
+      if(translatedPieces.get(piece.id)===piece.text)continue;
       const meta=sourceMeta.get(pieceItemId(piece));
-      const capturedMs=meta?.endMs??Math.floor(state.seconds*1000);
-      piece.startMs=meta?.startMs??Math.max(state.timeOffsetMs??0,capturedMs-2000);
-      piece.endMs=meta?.endMs??(capturedMs>piece.startMs&&meta?.startMs===undefined?capturedMs:undefined);
-      piece.sourceEndAt=meta?.sourceEndAt;
+      const revision=latest.has(piece.id);
+      const job=revision?inflightJobs.find(j=>j.parts.some(part=>part.id===piece.id)):undefined;
+      const previous=revision?(job?.parts??queue.flatMap(pieceParts)).find(part=>part.id===piece.id):undefined;
+      if(previous&&piece.order< (meta?.cursor?.order??-1)){
+        piece.startMs=previous.startMs;piece.endMs=previous.endMs;piece.sourceEndAt=previous.sourceEndAt;
+      }else timeSpeechPiece(piece,meta,Math.floor(state.seconds*1000),state.timeOffsetMs??0,revision);
       piece.traceId=crypto.randomUUID();
       latest.delete(piece.id);latest.set(piece.id,piece.text);
+      if(job){reviseJob(job,piece);continue;}
+      if(previous){enqueue([piece]);continue;}
+      fresh.push(piece);
     }
-    enqueue(utterances.mode==='paragraph'?thought.update(fresh,Date.now(),event):fresh);
+    const activity=event?{...event,order:utterances.itemOrder(event.itemId)}:undefined;
+    enqueue(utterances.mode==='paragraph'?thought.update(fresh,Date.now(),activity):fresh);
+  }
+  function tracePiece(part:SpeechPiece){
+    const meta=sourceMeta.get(pieceItemId(part));
+    part.queuedAt=Date.now();
+    diagnostics.add({id:part.traceId!,createdAt:part.at,sourceChars:part.text.length,
+      ...(meta?{commitMs:Math.max(0,part.queuedAt-meta.receivedAt)}:{}),
+      ...(meta&&part.sourceEndAt!==undefined?{asrMs:Math.max(0,meta.receivedAt-part.sourceEndAt)}:{})});
   }
   function enqueue(pieces:SpeechPiece[]){
+    // Do not discard the first sentences of a single large final before pump()
+    // has had the chance to fill its two immediately available network slots.
+    const free=Date.now()<rateLimitUntil?0:Math.max(0,pipelineLimit-inflightJobs.length);
     for(const piece of pieces){
-      for(const part of pieceParts(piece)){
-        const meta=sourceMeta.get(pieceItemId(part));
-        diagnostics.add({id:part.traceId!,createdAt:part.at,sourceChars:part.text.length,
-          ...(meta?{commitMs:Math.max(0,part.at-meta.receivedAt)}:{}),
-          ...(meta?.sourceEndAt!==undefined?{asrMs:Math.max(0,meta.receivedAt-meta.sourceEndAt)}:{})});
-      }
+      for(const part of pieceParts(piece))tracePiece(part);
       const prior=queue;
-      queue=enqueuePiece(queue,piece);
+      queue=enqueuePiece(queue,piece,LIVE_QUEUE_LIMIT+free);
       if(prior.length){
         const retained=new Set(queue.flatMap(pieceTraceIds));
         for(const old of prior)for(const part of pieceParts(old)){
@@ -151,7 +167,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   }
   function resetRecognition(){
     resetPipeline();utterances.reset();sourceMeta.clear();latest.clear();translatedPieces.clear();
-    finalItems.clear();dialogue.reset();shownOrder=-1;
+    finalItems.clear();dialogue.reset();shownOrder=-1;previewOrder=-1;
   }
   // Streaming timestamps restart at zero on each socket, while the capture clock continues.
   function advanceTimeBase(){
@@ -271,12 +287,48 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       }
     }
   }
+  function reviseJob(job:InflightJob,revision:SpeechPiece){
+    // Reserve the original position while the ASR settles. Re-enqueuing at the
+    // tail lets a fast second reply overtake the correction and loses siblings.
+    const old=job.parts.find(part=>part.id===revision.id)!;
+    diagnostics.update(old.traceId!,{outcome:'stale'});
+    tracePiece(revision);
+    const replacement=replacePiecePart(job.item,revision);
+    job.controller.abort();
+    if(job.latestPartial)void caption({failed:true,pieceId:job.item.id,version:job.version});
+    const next=makeJob(replacement);
+    inflightJobs[inflightJobs.indexOf(job)]=next;
+    const run=epoch;
+    const timer=setTimeout(()=>{
+      if(run!==epoch||next.controller.signal.aborted||state.state!=='active')return;
+      if(Date.now()-replacement.at>=SKIP_AFTER_MS){
+        next.settled={ok:true,expired:true,doneAt:Date.now()};
+        void drainCompleted(run);
+      }else startJob(next);
+    },REVISION_COALESCE_MS);
+    next.controller.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
+  }
+  function makeJob(item:SpeechPiece):InflightJob{
+    return {controller:new AbortController(),item,parts:pieceParts(item),traceId:item.traceId!,traceIds:pieceTraceIds(item),
+      version:crypto.randomUUID(),started:0,queueMs:0,networkAt:0,firstTextAt:0};
+  }
+  function startJob(job:InflightJob){
+    job.started=job.networkAt=Date.now();
+    job.queueMs=job.started-job.item.at;
+    for(const part of job.parts)if(part.traceId)diagnostics.update(part.traceId,{queueMs:Math.max(0,job.started-(part.queuedAt??part.at))});
+    void runJob(job,epoch,state.sessionId,state.tabId);
+  }
   async function runJob(job:InflightJob,run:number,sessionId:string,tabId:number){
     const note=(patch:Partial<SpeechTrace>)=>{for(const id of job.traceIds)diagnostics.update(id,patch);};
     const isHead=()=>inflightJobs[0]===job;
     const {controller}=job;
     const valid=()=>run===epoch&&!controller.signal.aborted&&state.state==='active'&&jobUnchanged(job)&&job.item.order>=shownOrder;
-    const reqContext=liveRequestContext(dialogue.context(job.item.context),job.item.text);
+    const i=inflightJobs.indexOf(job);
+    const preceding=i>0?inflightJobs[i-1]:undefined;
+    const priorSource=preceding&&preceding.item.final&&jobUnchanged(preceding)&&
+      !job.item.context&&!preceding.settled?.stale&&!preceding.settled?.expired&&preceding.settled?.ok!==false
+      ?preceding.item.text:'';
+    const reqContext=liveRequestContext(dialogue.context(job.item.context),job.item.text,priorSource);
     const timeout=setTimeout(()=>{
       if(run===epoch&&!job.settled){
         // One slow sentence must not discard a completed sibling or newer queued speech.
@@ -303,7 +355,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
           if(isHead())void caption({source:job.item.text,translation:text,pieceId:job.item.id,version:job.version,traceId:job.traceId,sourceEndAt:job.item.sourceEndAt,partial:true});
         }
       },controller);
-      if(run!==epoch||job.settled||state.state!=='active')return;
+      if(run!==epoch||controller.signal.aborted||job.settled||state.state!=='active')return;
       if(valid()&&isLiveContextLeak(job.item.text,result.segments[0].text,reqContext,config.target)){
         // Model echoed prior block.context into segments[].text; withdraw provisional text and retry cleanly without context.
         if(isHead())void caption({failed:true,pieceId:job.item.id,version:job.version});
@@ -311,16 +363,16 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         const retryRequestId=crypto.randomUUID();
         job.version=retryRequestId;
         result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:retryRequestId,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:'',segments:[{id:'live',text:job.item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId,undefined,controller);
-        if(run!==epoch||job.settled||state.state!=='active')return;
+        if(run!==epoch||controller.signal.aborted||job.settled||state.state!=='active')return;
       }
       const doneAt=Date.now();
       job.settled={ok:true,translation:result.segments[0].text,doneAt,cached:result.cached,expired:doneAt-job.item.at>EXPIRE_AFTER_MS,stale:!valid()};
     }catch(error){
-      if(run!==epoch||job.settled)return;
+      if(run!==epoch||controller.signal.aborted||job.settled)return;
       job.settled={ok:false,doneAt:Date.now(),rateLimited:error instanceof RateLimitError};
     }finally{
       clearTimeout(timeout);
-      if(run===epoch&&!job.settled?.timedOut)void drainCompleted(run);
+      if(run===epoch&&!controller.signal.aborted)void drainCompleted(run);
     }
   }
   async function pump(){
@@ -341,12 +393,10 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       const traces=pieceTraceIds(next);
       if(Date.now()-next.at>=SKIP_AFTER_MS){for(const id of traces)diagnostics.update(id,{outcome:'skipped'});state.message='翻译跟不上语速，已跳过过期片段。';void persist();continue;}
       if(parts.every(part=>translatedPieces.get(part.id)===part.text))continue;
-      const run=epoch,sessionId=state.sessionId,tabId=state.tabId,started=Date.now(),queueMs=started-next.at,version=crypto.randomUUID(),traceId=next.traceId!;
-      for(const part of parts)if(part.traceId)diagnostics.update(part.traceId,{queueMs:Math.max(0,started-part.at)});
-      const job:InflightJob={controller:new AbortController(),item:next,parts,traceId,traceIds:traces,version,started,queueMs,networkAt:started,firstTextAt:0};
+      const job=makeJob(next);
       inflightJobs.push(job);
       inflightJobs.sort((a,b)=>a.item.order-b.item.order);
-      void runJob(job,run,sessionId,tabId);
+      startJob(job);
     }
   }
   async function start(test=false,targetTabId?:number){
@@ -407,20 +457,35 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         await persist();return;
       }
       if(state.resumePending||state.state!=='active')return;
-      const text=typeof m.text==='string'?m.text.trim().slice(-1500):'',preview=typeof m.preview==='string'?m.preview.slice(0,500):'';
+      const raw=typeof m.text==='string'?m.text:'';
+      const text=raw.trim().slice(0,2000).replace(/[\uD800-\uDBFF]$/,'');
+      const preview=typeof m.preview==='string'&&!m.final?m.preview.slice(0,Math.min(500,2000-text.length)).replace(/[\uD800-\uDBFF]$/,''):'';
       const itemId=String(m.itemId??'unknown').slice(0,100);
-      const transcriptEpoch=epoch;state.lastSource=(text+preview).slice(0,2000);void caption({source:state.lastSource,fixed:text,draft:preview,itemId,preview:true});
-      if(transcriptEpoch!==epoch||m.sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;
+      if(!m.final&&finalItems.has(itemId))return;
+      const pieces=utterances.update(itemId,text,!!m.final);
+      const order=utterances.itemOrder(itemId)!;
+      // A late correction still belongs in the translation pipeline. It must
+      // not pull the live Japanese preview back to an earlier utterance.
+      if(order>=previewOrder){
+        const fixed=m.final&&!text?utterances.stableText(itemId):text;
+        state.lastSource=fixed+preview;
+        previewOrder=order;
+        void caption({source:state.lastSource,fixed,draft:preview,itemId,preview:true});
+      }
       const receivedAt=Number.isFinite(m.receivedAt)&&Math.abs(Date.now()-m.receivedAt)<10000?m.receivedAt:Date.now(),previous=sourceMeta.get(itemId);counters.asrEvents++;if(!m.final){counters.asrIntermediate++;if(text)counters.asrStableIntermediate++;}
       const incomingEnd=Number.isFinite(m.sourceEndAt)&&m.sourceEndAt<=receivedAt&&m.sourceEndAt>receivedAt-60000?m.sourceEndAt:undefined,carriedEnd=previous?.sourceEndAt!==undefined&&previous.sourceEndAt<=receivedAt&&previous.sourceEndAt>receivedAt-60000?previous.sourceEndAt:undefined,sourceEndAt=incomingEnd??carriedEnd;
       const offset=state.timeOffsetMs??0;
       const startMs=Number.isSafeInteger(m.beginMs)&&m.beginMs>=0?offset+m.beginMs:previous?.startMs;
-      const endMs=Number.isSafeInteger(m.endMs)&&offset+m.endMs>=(startMs??offset)?offset+m.endMs:previous?.endMs;
+      const endMs=Number.isSafeInteger(m.endMs)&&offset+m.endMs>=(startMs??offset)?offset+m.endMs:
+        previous?.cursor&&text.length>previous.cursor.chars?undefined:previous?.endMs;
       if(startMs!==undefined&&(endMs??startMs)>=(state.sourceTime?.endMs??state.sourceTime?.beginMs??0)){
         state.sourceTime={beginMs:startMs,endMs};
       }
-      sourceMeta.set(itemId,{startMs,endMs,firstAt:previous?.firstAt??receivedAt,receivedAt,...(sourceEndAt!==undefined?{sourceEndAt}:{})});while(sourceMeta.size>SOURCE_META_LIMIT)sourceMeta.delete(sourceMeta.keys().next().value!);
-      accept(utterances.update(itemId,text,!!m.final),{itemId,final:!!m.final,active:!finalItems.has(itemId)&&!!(text||preview.trim())});
+      const wordEnds=timedWords(m.wordEnds,raw.length-raw.trimStart().length,text.length,offset);
+      sourceMeta.set(itemId,{startMs,endMs,receivedAt,sourceEndAt,cursor:previous?.cursor,
+        length:text.length||previous?.length||0,wordEnds:wordEnds??(!text?previous?.wordEnds:undefined)});
+      while(sourceMeta.size>SOURCE_META_LIMIT)sourceMeta.delete(sourceMeta.keys().next().value!);
+      accept(pieces,{itemId,final:!!m.final,active:!!(text||preview.trim())&&order>=previewOrder});
       if(m.final&&!finalItems.has(itemId)){finalItems.add(itemId);if(finalItems.size>FINAL_ITEM_LIMIT)finalItems.delete(finalItems.values().next().value!);}
       scheduleTailFlush();
       if(m.final)await persist();return;

@@ -1,9 +1,14 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {DEFAULT_SPEECH,STREAMING_MODEL,normalizeSpeech,validateSpeech,speechAuthRule,speechUrl,type SpeechSettings} from '../src/core/speech.ts';
 import {speechProtocol} from '../src/core/speech-protocol.ts';
+import type {SpeechEvent} from '../src/core/speech-protocol.ts';
 import {AudioClock} from '../src/core/audio-clock.ts';
 const streaming={...DEFAULT_SPEECH,model:STREAMING_MODEL,endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference',context:'番組のゲストは山田太郎です。'};
 const result=(sentence:any,usage?:any)=>({header:{task_id:'task',event:'result-generated'},payload:{output:{sentence},usage}});
+const transcript=(event:SpeechEvent)=>{
+  assert.equal(event.kind,'transcript');
+  return event;
+};
 test('Both ASR families normalize paths without changing region, workspace, key or model selection',()=>{
   const old=normalizeSpeech({...streaming,model:DEFAULT_SPEECH.model});assert.ok(old.endpoint.endsWith('/realtime'));assert.equal(old.context,streaming.context);assert.equal(old.model,DEFAULT_SPEECH.model);
   assert.equal(normalizeSpeech({...old,model:STREAMING_MODEL}).endpoint,streaming.endpoint);assert.equal(normalizeSpeech(DEFAULT_SPEECH).endpoint,DEFAULT_SPEECH.endpoint);
@@ -92,5 +97,93 @@ test('legacy VAD boundaries remain item-specific through partials, revisions and
   for(const id of ['first','failed']){
     const next=read(id);
     assert.equal(next.kind==='transcript'&&next.beginMs,undefined);
+  }
+});
+test('Japanese fixed prefix survives differing punctuation and later tokenization without adopting draft timing',()=>{
+  const p=speechProtocol(streaming,'task');
+  const full='皆さん、こんにちは。聞こえますか？';
+  const read=(words:object[])=>transcript(p.parse(result({sentence_id:1,text:full,begin_time:100,end_time:2600,sentence_end:false,words}))[0]);
+  const opening={text:'皆さん、',punctuation:'、',fixed:true,end_time:470};
+  const greeting={text:'こんにちは',punctuation:'。',fixed:true,end_time:1300};
+  for(const next of [{text:'聞こえますか？',fixed:false},{text:'聞こえていますか？',fixed:true}]){
+    const draft=read([opening,greeting,next,{text:'聞こえますか？',fixed:true}]);
+    assert.equal(draft.itemId,'task:1');
+    assert.equal(draft.text,'皆さん、こんにちは。');
+    assert.equal(draft.preview,'聞こえますか？');
+    assert.equal(draft.beginMs,100);assert.equal(draft.endMs,1300);assert.equal(draft.audioEndMs,1300);
+    assert.deepEqual(draft.wordEnds,[['皆さん、'.length,470],['皆さん、こんにちは。'.length,1300]]);
+  }
+  const untimed=read([opening,{...greeting,end_time:null}]);
+  assert.equal(untimed.endMs,undefined);assert.equal(untimed.audioEndMs,undefined);
+  const partial=read([{text:'皆さん',punctuation:'。',fixed:true}]);
+  assert.equal(partial.text,'皆さん');assert.equal(partial.preview,'、こんにちは。聞こえますか？');
+  const mixed=transcript(p.parse(result({sentence_id:2,text:'今日は SI 翻訳について',words:[
+    {text:'今日は',fixed:true},{text:'SI',fixed:true},{text:'翻訳',fixed:true},{text:'について',fixed:false}
+  ]}))[0]);
+  assert.equal(mixed.text,'今日は SI 翻訳');assert.equal(mixed.preview,'について');
+});
+test('empty finals stay distinct from malformed messages, drafts, heartbeats and reversed times',()=>{
+  const legacy=speechProtocol(DEFAULT_SPEECH);
+  const completed={type:'conversation.item.input_audio_transcription.completed',item_id:'a',stash:'草稿'};
+  assert.deepEqual(legacy.parse(completed),[]);
+  assert.deepEqual(legacy.parse({...completed,item_id:'',transcript:'無効'}),[]);
+  const empty=transcript(legacy.parse({...completed,transcript:''})[0]);
+  assert.equal(empty.final,true);assert.equal(empty.text,'');assert.equal(empty.preview,'');
+  const p=speechProtocol(streaming,'task');
+  const sentence={sentence_id:1,text:'はい。',sentence_end:true,end_time:400};
+  assert.deepEqual(p.parse(result({...sentence,sentence_id:0})),[]);
+  assert.deepEqual(p.parse(result({...sentence,text:null})),[]);
+  const invalid=transcript(p.parse(result({...sentence,begin_time:500}))[0]);
+  assert.equal(invalid.endMs,undefined);assert.equal(invalid.audioEndMs,undefined);
+  assert.equal(transcript(p.parse(result(sentence))[0]).endMs,400);
+  const end=transcript(p.parse(result({...sentence,text:'',words:[{text:'未確認',fixed:false}]}))[0]);
+  assert.equal(end.text,'');assert.equal(end.final,true);
+});
+test('final word ends follow UTF-16 offsets and valid per-sentence timing without crossing a mismatch',()=>{
+  const p=speechProtocol(streaming,'task');
+  const full=' 🎤はい。次です。終わり。';
+  const words=[
+    {text:'🎤',end_time:10},
+    {text:'はい',punctuation:'。',fixed:false,end_time:480},
+    {text:'次',end_time:450},
+    {text:'です。',end_time:1220},
+    {text:'終わり',end_time:4200},
+    {text:'。',end_time:1970}
+  ];
+  const read=(words:object[])=>transcript(p.parse(result({sentence_id:1,text:full,sentence_end:true,begin_time:100,end_time:2000,words}))[0]);
+  const final=read(words);
+  assert.equal(final.text,full);
+  assert.deepEqual(final.wordEnds,[[' 🎤はい。'.length,480],[' 🎤はい。次です。'.length,1220],[full.length,1970]]);
+  assert.deepEqual(read([...words.slice(0,2),{text:'次回',end_time:600},...words.slice(3)]).wordEnds,[[' 🎤はい。'.length,480]]);
+});
+test('long word timings keep punctuation and the latest boundary within the message cap',()=>{
+  const p=speechProtocol(streaming,'task');
+  const words=Array.from({length:200},(_,index)=>({text:'字',punctuation:index===2?'。':'',end_time:100*(index+1)}));
+  const text=words.map(w=>w.text+w.punctuation).join('');
+  const final=transcript(p.parse(result({sentence_id:1,text,sentence_end:true,begin_time:0,words}))[0]);
+  assert.equal(final.wordEnds?.length,128);
+  assert.deepEqual(final.wordEnds?.[0],[4,300]);
+  assert.deepEqual(final.wordEnds?.at(-1),[text.length,20000]);
+  assert.equal(final.endMs,20000);
+});
+test('both protocols keep long cumulative Japanese speech aligned across Unicode-safe boundaries',()=>{
+  const first='あ'.repeat(1999),tail='🎤続きます。',text=first+tail;
+  for(const settings of [DEFAULT_SPEECH,streaming]){
+    const p=speechProtocol(settings,'task');
+    const read=(text:string,final=false)=>p.parse(settings===DEFAULT_SPEECH
+      ?{type:'conversation.item.input_audio_transcription.'+(final?'completed':'text'),item_id:'item',text,transcript:text,audio_start_ms:20,audio_end_ms:9050}
+      :result({sentence_id:1,text,sentence_end:final,begin_time:20,end_time:9050,words:[{text,fixed:true,end_time:9050}]})).map(transcript);
+    const original=read(first)[0];
+    const split=read(text);
+    assert.equal(split.length,2);
+    assert.equal(split[0].text,first);assert.equal(split[0].itemId,original.itemId);
+    assert.equal(split[0].final,true);assert.equal(split[0].beginMs,20);assert.equal(split[0].endMs,undefined);
+    assert.notEqual(split[1].itemId,original.itemId);assert.equal(split[1].text,tail);
+    assert.equal(split[1].beginMs,undefined);assert.equal(split[1].endMs,9050);
+    assert.ok(split.every(item=>item.wordEnds===undefined));
+    const extended=read(text+'最後です。',true);
+    assert.equal(extended.length,1);assert.equal(extended[0].itemId,split[1].itemId);
+    assert.equal(extended[0].text,tail+'最後です。');assert.equal(extended[0].final,true);
+    assert.deepEqual(read(text+'最後です。',true),extended);
   }
 });

@@ -9,7 +9,7 @@ import {createSpeechController} from './speech-background';
 import {detectPlayerSite,isSupportedPlayerPage,playerVideoKey,type PlayerState} from './core/player';
 import {DEFAULT_CAPTION,captionGeometryPatch,migrateCaption,normalizeCaption,validateCaption,type CaptionLayout} from './core/caption-layout';
 import {streamLiveText,streamSegment} from './core/stream-text';
-import {isLiveSubtitle,isPlainLiveRequest,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
+import {isLiveContextLeak,isLiveSubtitle,isPlainLiveRequest,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
 import {DEFAULT_SPEECH,clipSpeechContextForModel,normalizeSpeech,type SpeechSettings} from './core/speech';
 import {FREE_LICENSE_STATUS,effectiveLicenseStatus,hasProFeature,verifyLicenseToken,type LicenseStatus} from './core/license';
 import {DEFAULT_GLOSSARIES,MAX_GLOSSARY_PROFILES,activeGlossary,buildContextDraftPrompt,buildTranslationContext,clearGlossaryContent,deleteGlossary,hasSceneContent,normalizeGlossaries,normalizePageContextKey,normalizeStyle,parseContextDraft,resolveEffectiveContext,upsertGlossary,type ContextBriefSource,type ContextDraft,type GlossaryStore,type PageContextEntry} from './core/glossary';
@@ -480,7 +480,9 @@ async function translate(input:TranslationInput,sender:chrome.runtime.MessageSen
       try{result=await withProviderRetry(networkSignal,()=>adapterFor(profile).translate(profile,networkInput,networkSignal,progress));}
       finally{clearProgress();networkSignal.removeEventListener('abort',clearProgress);}
       if(networkSignal.aborted)throw new DOMException('已取消','AbortError');
-      if(settings.cacheEnabled&&epoch===cacheEpoch&&lookup){cache.putBlocks(lookup.keys,input,result);persistCacheSoon();}
+      const echoed=isLiveSubtitle(input)&&isLiveContextLeak(networkInput.blocks[0].segments[0].text,
+        result.segments[0].text,networkInput.blocks[0].context,input.target);
+      if(!echoed&&settings.cacheEnabled&&epoch===cacheEpoch&&lookup){cache.putBlocks(lookup.keys,input,result);persistCacheSoon();}
       // The scheduler serializes this short update separately from long network calls.
       await updateUsage(result.usage);
       return result;

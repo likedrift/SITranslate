@@ -10,12 +10,13 @@ let connectedAt=0,recognitionId='',suspended=false;
 let protocol:SpeechProtocol|undefined,asrUsage:SpeechUsage|undefined;
 const audioClock=new AudioClock(),preroll=new AudioPreroll();
 const notify=(type:string,data:Record<string,unknown>={})=>chrome.runtime.sendMessage({type,sessionId,recognitionId,...data}).catch(()=>{});
-function send(value:unknown){if(socket?.readyState===WebSocket.OPEN)socket.send(JSON.stringify(value));}
 function sendSamples(samples:Float32Array,at=Date.now()){
   if(!socket||socket.readyState!==WebSocket.OPEN||!protocol)return false;
   if(socket.bufferedAmount>256000){void fail('网络发送积压超过上限，已停止音频上传。请检查网络后重启。');return false;}
-  const data=pcm16(samples),frame=protocol.audio(data);audioClock.upload(samples.length,at);
-  if(frame instanceof Uint8Array)socket.send(frame as Uint8Array<ArrayBuffer>);else send(frame);bytes+=data.length;return true;
+  const data=pcm16(samples),frame=protocol.audio(data);
+  try{socket.send(frame instanceof Uint8Array?frame as Uint8Array<ArrayBuffer>:JSON.stringify(frame));}
+  catch{void fail('语音上传中断，请检查网络后重新开启。');return false;}
+  audioClock.upload(samples.length,at);bytes+=data.length;return true;
 }
 function flushPreroll(){
   // The ASR clock starts at the first uploaded sample, after any discarded or suspended audio.
@@ -47,10 +48,18 @@ async function cleanup(){generation++;suspended=true;disconnectRecognition();if(
 }
 async function fail(message:string){void notify('speech:failed',{message});await cleanup();}
 function connect(run:number){
-  if(run!==generation||suspended)return;const adapter=speechProtocol(settings),usageBase={inputTokens:asrUsage?.inputTokens??0,outputTokens:asrUsage?.outputTokens??0};protocol=adapter;audioClock.reset();
-  const ws=new WebSocket(adapter.url);socket=ws;ready=false;
-  connectTimer=setTimeout(()=>{if(run===generation)void fail('语音服务连接超时，请检查网络、地域、Key 和模型权限。');},12000);
-  ws.onopen=()=>{if(run===generation&&socket===ws)ws.send(JSON.stringify(adapter.start));};
+  if(run!==generation||suspended)return false;
+  let adapter:SpeechProtocol,ws:WebSocket;
+  try{adapter=speechProtocol(settings);ws=new WebSocket(adapter.url);}
+  catch{void fail('无法建立语音连接，请检查接口地址和网络后重新开启。');return false;}
+  const usageBase={inputTokens:asrUsage?.inputTokens??0,outputTokens:asrUsage?.outputTokens??0};
+  protocol=adapter;audioClock.reset();socket=ws;ready=false;
+  connectTimer=setTimeout(()=>{if(run===generation&&socket===ws)void fail('语音服务连接超时，请检查网络、地域、Key 和模型权限。');},12000);
+  ws.onopen=()=>{
+    if(run!==generation||socket!==ws)return;
+    try{ws.send(JSON.stringify(adapter.start));}
+    catch{void fail('语音连接初始化失败，请检查网络后重新开启。');}
+  };
   ws.onmessage=event=>{
     if(run!==generation||socket!==ws||typeof event.data!=='string')return;
     if(event.data.length>64000){void fail('语音服务返回数据过大，已停止。');return;}
@@ -83,6 +92,7 @@ function connect(run:number){
       retryTimer=setTimeout(()=>{retryTimer=undefined;if(socket===ws)connect(run);},delayMs);
     }else void fail('语音连接失败或已断开。请检查百炼地域、Key、余额或网络，再点击开始。');
   };
+  return true;
 }
 async function start(m:any){
   const run=generation+1;
@@ -107,9 +117,9 @@ async function start(m:any){
         if(!ready)preroll.push(samples);
       };
       for(const track of stream.getTracks())track.onended=()=>{if(run===generation)void fail('标签页音频采集已结束，请重新开启。');};
-    }catch{if(run===generation)await fail('无法采集标签页声音。请重新加载扩展、刷新直播页，播放视频后从工具栏点击开始。');return;}
+    }catch{if(run===generation)await fail('无法采集标签页声音。请重新加载扩展、刷新直播页，播放视频后从工具栏点击开始。');return false;}
   }
-  if(run!==generation)return;connect(run);
+  if(!connect(run))return false;
   timer=setInterval(()=>{
     if(run!==generation)return;
     const seconds=Math.floor(capturedSamples/PREROLL_SAMPLE_RATE);
@@ -117,6 +127,7 @@ async function start(m:any){
     const hasAudio=elapsed<5&&lastSound>0;
     void notify('speech:health',{seconds,sentBytes:bytes,hasAudio,silentSeconds:hasAudio?0:elapsed,asrUsage});
   },1000);
+  return true;
 }
 chrome.runtime.onMessage.addListener((m,sender,respond)=>{
   if(m?.target!=='speech-offscreen'||sender.id!==chrome.runtime.id)return;
@@ -125,7 +136,11 @@ chrome.runtime.onMessage.addListener((m,sender,respond)=>{
     respond({ok:true});return;
   }
   if(m.action==='suspend'&&m.sessionId===sessionId){suspended=true;recognitionId=m.recognitionId;disconnectRecognition();respond({ok:true});return;}
-  if(m.action==='resume'&&m.sessionId===sessionId&&m.recognitionId===recognitionId){if(suspended){processor?.port.postMessage({reset:true});suspended=false;retries=0;connect(generation);}respond({ok:true});return;}
+  if(m.action==='resume'&&m.sessionId===sessionId&&m.recognitionId===recognitionId){
+    if(!suspended){respond({ok:true});return;}
+    processor?.port.postMessage({reset:true});suspended=false;retries=0;
+    respond({ok:connect(generation)});return;
+  }
   if(m.action==='stop'){void cleanup().then(()=>respond({ok:true}));return true;}
-  if(m.action==='start'){void start(m).then(()=>respond({ok:true}),()=>fail('无法启动音频服务。').then(()=>respond({ok:false})));return true;}
+  if(m.action==='start'){void start(m).then(ok=>respond({ok:ok===true}),()=>fail('无法启动音频服务。').then(()=>respond({ok:false})));return true;}
 });

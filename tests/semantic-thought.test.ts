@@ -37,6 +37,51 @@ test('finished sentences pass immediately, including closing quotes, while open 
   }
 });
 
+test('Japanese final answers, polite endings and questions need no extra 1100 ms pause',()=>{
+  const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+  for(const phrase of [
+    '皆さんこんばんは','音聞こえますか','最初からやり直します','面白かったですね','準備できました',
+    'まだ始まっていません','そんなことはありませんでした','よろしくお願いしますね','ちょっと待って',
+    '今日はここまでかな','そうだよね','ありがとう！','お疲れさま','さよなら。','よし。','はい',
+    '「なんで？」','どうして？','どうして','なんで','次は？','今どこに？','誰と？','いつから？','え、どうやって！？'
+  ]){
+    const pieces=u.update(phrase,phrase,true,100);
+    assert.equal(isThoughtIncomplete(phrase),false,phrase);
+    assert.deepEqual(buffer.update(pieces,100),pieces,phrase);
+    assert.equal(buffer.nextFlushAt(),undefined);
+  }
+  for(const phrase of ['今から','次の曲は。','やりたいんですけど','お知らせがありますが。','準備して','やらないと','そういうわけでは','「大丈夫？」って','静かな','質問なんですが']){
+    assert.equal(isThoughtIncomplete(phrase),true,phrase);
+  }
+});
+
+test('an adjacent Japanese clause completes a negative or reported question without waiting for punctuation',()=>{
+  for(const [opening,closing] of [
+    ['行きたくないわけでは','ありません'],
+    ['今のうちに準備しないと','いけません'],
+    ['「なんで？」って','聞かれました']
+  ]){
+    const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+    const a=u.update('a',opening,true,100);
+    assert.deepEqual(buffer.update(a,100),[]);
+    assert.equal(buffer.nextFlushAt(),100+CLAUSE_STITCH_HOLD_MS);
+    assert.deepEqual(buffer.update(u.update('b',closing,true,500),500).map(p=>p.text),[opening+closing]);
+    assert.equal(buffer.nextFlushAt(),undefined);
+  }
+});
+
+test('a second complete sentence after an active continuation does not get glued to the previous thought',()=>{
+  const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+  const speech={itemId:'reply',active:true,final:false};
+  buffer.update(u.update('start','今日の予定は',true,0),0);
+  buffer.update([],200,speech);
+  const text='雑談です。次は何をしますか？';
+  const first=buffer.update(u.update('reply',text,false,300),300,speech);
+  const rest=buffer.update(u.update('reply',text,true,500),500,{...speech,final:true});
+  assert.deepEqual([...first,...rest].map(p=>p.text),['今日の予定は雑談です。','次は何をしますか？']);
+  assert.equal(first[0].at,0);
+});
+
 test('a breath inside a Japanese or English thought produces one atomic request with both timestamps',()=>{
   for(const [first,last,expected] of [
     ['新しいモデルについては','実は社内でも議論が続いています。','新しいモデルについては実は社内でも議論が続いています。'],
