@@ -141,3 +141,25 @@ test('timed streaming tails wait for missing negative auxiliaries and quote attr
     assert.deepEqual(texts(u.update('live',opening+continuation,true,1600)),[opening+continuation]);
   }
 });
+
+test('long cumulative snapshot corrections use banded alignment without replaying confirmed clauses',()=>{
+  const body=Array.from({length:24},(_,i)=>`第${i+1}の話題を順番に読んでいきます。`).join('');
+  const before='最初は金曜日の予定です。'+body;
+  const u=new Utterances('paragraph');
+  const first=u.update('long',before,false,0);
+  assert.ok(first.length>=20);
+  first.forEach(p=>u.confirm(p.id,p.text));
+  // Revise near the start of a >400-char utterance (n * m > 120,000) and append a new sentence.
+  const corrected='最初はとても大事な土曜日の予定です。'+body;
+  const fresh='最後に次回の予定をお伝えします。';
+  const next=u.update('long',corrected+fresh,true,500);
+  assert.deepEqual(texts(next),[fresh]);
+  // Also verify large deletion near the start (n > m + 64, n * m > 120,000) keeps alignment exact.
+  const shrink=new Utterances('paragraph');
+  const removed='これは後で削られる長い前置きです。'.repeat(5);
+  const longBefore='前半：'+removed+body;
+  const shrunk=shrink.update('shrink',longBefore,false,0);
+  shrunk.forEach(p=>shrink.confirm(p.id,p.text));
+  const afterDelete='前半：'+body+'新しい結論です。';
+  assert.deepEqual(texts(shrink.update('shrink',afterDelete,true,800)),['新しい結論です。']);
+});

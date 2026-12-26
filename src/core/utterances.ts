@@ -237,7 +237,9 @@ function afterPunctuation(chars:string[],offset:number){
 function alignBoundaries(before:string,after:string):number[]{
   const a=Array.from(before),b=Array.from(after),positions=new Array<number>(a.length+1);let head=0;
   while(head<a.length&&head<b.length&&a[head]===b[head]){positions[head]=head;head++;}positions[head]=head;
-  const n=a.length-head,m=b.length-head,width=m+1,edit=n+1,d=new Int32Array((n+1)*width);
+  const n=a.length-head,m=b.length-head,edit=n+1;
+  if(n*m>120_000)return alignBoundariesBanded(a,b,head,n,m,edit,positions);
+  const width=m+1,d=new Int32Array((n+1)*width);
   // Minimize edits first, then prefer exact matches (e.g. 甲。 -> 甲乙。 keeps 。).
   for(let i=0;i<=n;i++)d[i*width]=i*edit;for(let j=0;j<=m;j++)d[j]=j*edit;
   for(let i=1;i<=n;i++)for(let j=1;j<=m;j++)d[i*width+j]=Math.min(d[(i-1)*width+j]+edit,d[i*width+j-1]+edit,d[(i-1)*width+j-1]+(a[head+i-1]===b[head+j-1]?-1:edit));
@@ -248,6 +250,37 @@ function alignBoundaries(before:string,after:string):number[]{
     if(j&&value===d[i*width+j-1]+edit){j--;continue;}
     positions[head+i]=head+j;
     if(i&&j&&value===d[(i-1)*width+j-1]+(a[head+i-1]===b[head+j-1]?-1:edit)){i--;j--;}
+    else i--;
+  }
+  return positions;
+}
+// Bound memory and CPU on long cumulative snapshots (up to 2,000 chars) revised near the start.
+function alignBoundariesBanded(a:string[],b:string[],head:number,n:number,m:number,edit:number,positions:number[]){
+  const band=Math.min(Math.max(n,m),Math.max(64,n>m?n-m+32:64));
+  const stride=band*2+1,inf=(n+m+2)*edit,d=new Int32Array((n+1)*stride).fill(inf);
+  for(let j=0;j<=Math.min(m,band);j++)d[j+band]=j*edit;
+  for(let i=1;i<=n;i++){
+    const lo=Math.max(0,i-band),hi=Math.min(m,i+band),row=i*stride,prev=(i-1)*stride;
+    if(lo===0)d[row-i+band]=i*edit;
+    for(let j=Math.max(1,lo);j<=hi;j++){
+      const offset=j-i+band;
+      const diag=d[prev+offset]+(a[head+i-1]===b[head+j-1]?-1:edit);
+      const up=j<=i-1+band?d[prev+offset+1]+edit:inf;
+      const left=j-1>=i-band?d[row+offset-1]+edit:inf;
+      d[row+offset]=Math.min(up,left,diag);
+    }
+  }
+  const endLo=Math.max(0,n-band),endHi=Math.min(m,n+band);
+  let i=n,j=endLo,best=d[n*stride+(endLo-n+band)];
+  for(let k=endLo+1;k<=endHi;k++){
+    const cost=d[n*stride+(k-n+band)];
+    if(cost<best||cost===best&&Math.abs(k-n)<Math.abs(j-n)){best=cost;j=k;}
+  }
+  while(i||j){
+    const offset=j-i+band,value=d[i*stride+offset];
+    if(j&&j-1>=i-band&&value===d[i*stride+offset-1]+edit){j--;continue;}
+    positions[head+i]=head+j;
+    if(i&&j&&value===d[(i-1)*stride+offset]+(a[head+i-1]===b[head+j-1]?-1:edit)){i--;j--;}
     else i--;
   }
   return positions;
@@ -287,7 +320,7 @@ export class SemanticThoughtBuffer {
   }
   private closedContinuation(last:SpeechPiece){
     if(!this.speaking?.active||!this.continuing()||this.speaking.itemId!==pieceItemId(last)||!last.final||
-       !/[。！？!?]$/.test(last.text)||!/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(last.text)||
+       !/[。！？!?]$/.test(last.text)||!this.parts.some(p=>/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(p.text))||
        isThoughtIncomplete(last.text))return false;
     // The ASR may retract fixed words without moving the consumed boundary.
     // Require the latest fixed text, never a draft, to still contain this exact ending.

@@ -1,5 +1,13 @@
 # 版本验证记录
 
+## 0.12.6 纯汉字短答、带状对齐与 CI 冒烟（2026-12-27）
+
+在 Windows 独立静音无头 Chromium（保留 `--mute-audio`）中串行验证，识别、翻译和站点页面均由本机模拟，未使用真实云端接口或用户浏览器配置。
+
+- TypeScript 检查与 `node --import tsx --test tests/*.test.ts` 通过：265 项单测通过，0 失败、0 跳过；新增覆盖纯汉字日语短答双行共显与 5 条突发队列、「假名前半句 + 纯汉字句尾」250 ms 续句释放，以及超长累计快照（含大段删除与靠前修订）的带状前缀对齐。
+- `node tests/browser.mjs` 58 项通过；`node tests/speech-browser.mjs` 39 项通过；`node scripts/smoke-sites.mjs` 离线三站契约（YouTube、B 站、Twitch）全部通过。
+- Pro 与 OSS 生产构建及 `node scripts/verify-release.mjs --check-dist` 均通过（各 29 个文件，OSS 包 161,050 字节，Pro 包 161,053 字节，最终 `dist/` 为 OSS 生产构建）。
+
 ## 0.12.5 日语短句上屏与改口（2026-12-26）
 
 在 Windows 上以低优先级串行运行。独立 Chromium 无头运行，保留 `--mute-audio` 和 `--disable-gpu`。真实标签页采集仅用数字静音，非零信号只进入无输出设备的 OfflineAudioContext。识别和翻译由本地 WebSocket、HTTP 服务模拟，译文为手写对照，未使用用户的直播、浏览器配置或接口凭据。

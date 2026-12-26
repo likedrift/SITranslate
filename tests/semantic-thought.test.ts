@@ -120,7 +120,7 @@ test('preview extends silence until the adjacent item final, without consuming d
 });
 
 test('a stable Japanese continuation with a clear stop can finish before the next ASR final',()=>{
-  for(const reply of ['土曜日です。','土曜日なんですか？','もう決まりました！']){
+  for(const reply of ['土曜日です。','土曜日なんですか？','もう決まりました！','土曜日！','大丈夫。']){
     const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
     const speaking={itemId:'next',final:false,active:true};
     buffer.update(u.update('first','次回の配信は',true,0),0);

@@ -78,6 +78,25 @@ test('a long follow-up arriving just as a short turn advances does not evict ano
   }
 });
 
+test('pure-Kanji Japanese short replies keep burst capacity and dual-row overlap',()=>{
+  const turns=[
+    ['大丈夫？','没事吧？'],['了解。','收到。'],['本当？','真的吗？'],
+    ['土曜日！','周六！'],['10時！','10点！'],['最高！','太棒了！']
+  ] as const;
+  const r=new LiveReader();
+  turns.forEach(([source,text],i)=>r.receive({...cue(String(i),0,true,text),source},0,'sentence'));
+  assert.equal(r.pending,5);
+  const shown=[r.currentId];
+  while(r.nextSwitchAt!==undefined&&shown.length<turns.length){
+    const at=r.nextSwitchAt;
+    r.tick(at,'sentence');
+    assert.ok(r.sharingPrevious);
+    shown.push(r.currentId);
+  }
+  assert.deepEqual(shown,turns.map((_,i)=>String(i)));
+  assert.deepEqual(r.dropped,[]);
+});
+
 test('overlap excludes drafts, long or multiline captions, other languages and manual review',()=>{
   const short=cue('one',0,true,'好了。');
   for(const other of [

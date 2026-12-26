@@ -6,11 +6,12 @@ export function sentenceHoldMs(text:string):number{
 export const LIVE_IDLE_MS=10_000;
 const STALE_QUEUE_MS=4500;
 // Both lines must fit even the smallest single page (16 target / 20 source).
-// Only the translation remains visible in the previous line after a switch.
+// Include pure-Kanji Japanese replies (e.g. 大丈夫？ / 了解。) while keeping
+// non-CJK captions on the standard single-row hold.
 function shortJapanese(cue:LiveCaption|undefined){
-  return cue?.final&&cue.source.length<=18&&cue.text.length<=10&&
+  return cue?.final&&Array.from(cue.source).length<=18&&Array.from(cue.text).length<=10&&
     !/[\r\n]/.test(cue.source)&&!/[\r\n]/.test(cue.text)&&
-    /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(cue.source)&&
+    /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(cue.source)&&
     /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(cue.text);
 }
 export function livePageMs(text:string,pages:number,mode:string){
