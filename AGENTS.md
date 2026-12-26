@@ -2,6 +2,8 @@
 
 - Repository: https://github.com/likedrift/SITranslate (origin).
 - The user authorizes committing and pushing each completed update. Run checks appropriate to the change, commit the intended source and documentation, then push to origin. Report the commit and any actual push blocker.
+- After every push, including documentation-only updates and follow-up fixes, wait for GitHub Actions CI on the exact pushed commit SHA to finish. Verify that all required jobs and test steps passed before reporting completion. Include the CI run link in the final report.
+- If CI fails, inspect the failed steps, logs, and relevant artifacts. Diagnose and fix the cause autonomously, run targeted checks, commit and push the fix, then repeat until all checks pass. Never skip or weaken checks to get a passing result. If an external blocker prevents verification, report the blocker and the outstanding checks.
 - Preserve unrelated work and remote history. Do not force push.
 - Never commit API keys, credentials, browser profiles, dependencies, generated builds, or local test artifacts. Keep these covered by .gitignore.
 - Keep translation requests user-triggered. Selection alone must not send text to a model.
