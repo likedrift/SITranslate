@@ -28,6 +28,18 @@ function boot(){
   const reducedMotion=()=>typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
   function markSettled(key:string){settledPaced.add(key);if(settledPaced.size>32)settledPaced.delete(settledPaced.values().next().value!);}
   function stopSmoothLoop(){if(smoothFrame){cancelAnimationFrame(smoothFrame);smoothFrame=0;}}
+  // Keep the slow player/idle poll. Only wake separately for a queued final.
+  let switchTimer:ReturnType<typeof setTimeout>|undefined,switchAt:number|undefined;
+  function scheduleSwitch(at?:number){
+    if(at===switchAt)return;
+    clearTimeout(switchTimer);
+    switchAt=at;
+    if(at===undefined)return;
+    switchTimer=setTimeout(()=>{
+      switchAt=undefined;switchTimer=undefined;
+      if(liveSession&&!ending)render();
+    },Math.max(0,at-Date.now()));
+  }
   function ensureSmoothLoop(){
     if(smoothFrame||(!pacer.hasPending()&&!sourcePacer.hasPending()))return;
     smoothFrame=requestAnimationFrame(()=>{
@@ -74,6 +86,7 @@ function boot(){
     }else{ytHideStyle?.remove();ytHideStyle=undefined;}
   }
   function stop(message='字幕翻译已停止。'){
+    scheduleSwitch();
     timelineRequest?.abort();timelineRequest=undefined;
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
@@ -148,6 +161,7 @@ function boot(){
     const shadow=host.attachShadow({mode:'closed'}),style=document.createElement('style');
     for(const type of ['click','keydown','pointerdown'])shadow.addEventListener(type,e=>e.stopPropagation());
     style.textContent=':host{all:initial;pointer-events:none;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}:host([hidden]){display:none!important}[hidden]{display:none!important}.caption{position:relative;display:flex;align-items:center;justify-content:center;box-sizing:border-box;font:600 22px/1.48 "Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;text-align:center;color:#f5f5f7;overflow-wrap:anywhere;white-space:pre-line;text-shadow:0 1px 2px rgba(0,0,0,.9),0 2px 8px rgba(0,0,0,.6);padding:10px 16px;border-radius:12px;border:1px solid transparent;transition:border-color .18s ease,background-color .18s ease,box-shadow .18s ease}.caption[data-style=minimal]{text-shadow:0 0 4px rgba(0,0,0,.98),0 1px 3px rgba(0,0,0,.96),0 2px 10px rgba(0,0,0,.82)}.caption[data-style=minimal]:hover,.caption[data-style=minimal].moving,.caption[data-style=minimal]:has(:focus-visible){background:rgba(16,17,20,.52)!important;backdrop-filter:blur(8px)!important;-webkit-backdrop-filter:blur(8px)!important}.caption:hover,.caption.moving,.caption:has(:focus-visible){border-color:rgba(255,255,255,.22)!important}.caption:focus-visible{outline:2px solid #6b94f2;outline-offset:2px}.content{width:100%;min-width:0}.caption{text-wrap:balance}.caption[data-paragraph=true]{text-align:left;text-wrap:pretty;overflow-wrap:break-word}.prev-line{font-size:.78em;font-weight:400;opacity:.60;border-bottom:1px solid rgba(255,255,255,.07);padding-bottom:4px;margin-bottom:5px;line-height:1.4}.source{font-size:.78em;font-weight:400;opacity:.90;line-height:1.42}.source .draft{opacity:.62}.source:empty{display:none}.target{margin-top:4px;line-height:1.46}.target:empty{display:none}.target[data-streaming=true]::after{content:"";display:inline-block;width:5px;height:5px;margin-left:5px;border-radius:50%;background:#6b94f2;vertical-align:middle;opacity:.85;animation:si-live-dot 1s ease-in-out infinite}@keyframes si-live-dot{0%,100%{opacity:.25;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}button{pointer-events:auto;font:500 12px/1 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#d4d7de;background:transparent;border:1px solid transparent;border-radius:6px;height:26px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color .15s ease,border-color .15s ease,opacity .18s ease,color .15s ease}button:hover{background:rgba(255,255,255,.10);color:#ffffff}button:focus-visible{outline:2px solid #6b94f2;outline-offset:1px}button[aria-pressed=true]{background:rgba(91,135,232,.22);color:#b9cffa}.menu-toggle{position:absolute;right:0;bottom:calc(100% + 4px);z-index:2;opacity:0;height:22px;padding:0 8px;background:rgba(20,21,24,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:7px;color:#d4d7de}.menu-toggle:hover{background:rgba(32,34,40,.94);border-color:rgba(255,255,255,.18);color:#fff}.caption:hover .menu-toggle,.caption:has(:focus-visible) .menu-toggle,.menu-toggle:hover,.menu-toggle:focus-visible,.menu-toggle[aria-expanded=true]{opacity:1}.menu{position:absolute;left:0;right:0;bottom:calc(100% + 30px);z-index:2;display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:10px;background:rgba(20,21,24,.92);backdrop-filter:blur(18px) saturate(1.1);-webkit-backdrop-filter:blur(18px) saturate(1.1);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.06);pointer-events:auto;text-shadow:none}.caption.menu-below .menu-toggle{bottom:auto;top:calc(100% + 4px)}.caption.menu-below .menu{bottom:auto;top:calc(100% + 30px)}.pages{font:12px/1.3 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin-top:0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 6px;color:#9a9fa8}.pages + .pages{padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}.note{font-weight:400;color:#8b909a;font-size:11px;padding:0 4px}.caption:not(.locked){pointer-events:auto;cursor:grab;touch-action:none;user-select:none}.caption.moving{cursor:grabbing}.resize{position:absolute;width:18px;height:18px;padding:0;border:0;background:transparent;touch-action:none;opacity:0;transition:opacity .18s ease,background-color .15s ease}.resize:after{content:"";position:absolute;inset:4px;border:solid rgba(237,237,239,.82);border-width:0 2px 2px 0;border-radius:1px}.caption:hover .resize,.caption:has(:focus-visible) .resize,.caption.moving .resize{opacity:.78}.resize:hover,.resize:focus-visible{opacity:1!important;background:rgba(255,255,255,.12)}.nw{top:0;left:0;cursor:nwse-resize}.ne{top:0;right:0;cursor:nesw-resize}.sw{bottom:0;left:0;cursor:nesw-resize}.se{bottom:0;right:0;cursor:nwse-resize}.nw:after{transform:rotate(180deg)}.ne:after{transform:rotate(270deg)}.sw:after{transform:rotate(90deg)}.locked .resize{display:none}@media(prefers-reduced-motion:reduce){*{transition:none!important}}';
+    style.textContent+='.prev-line.shared{opacity:.9;font-size:.88em;font-weight:500}';
     card=document.createElement('div');card.className='caption';original=document.createElement('div');original.className='source';translated=document.createElement('div');translated.className='target';
     previousLine=document.createElement('div');previousLine.className='prev-line';previousLine.hidden=true;
     liveTools=document.createElement('div');liveTools.className='pages';liveTools.hidden=true;
@@ -244,6 +258,7 @@ function boot(){
     if(previousLine)previousLine.hidden=true;if(pager)pager.hidden=true;if(liveTools)liveTools.hidden=true;if(menu)menu.hidden=true;if(menuToggle)menuToggle.hidden=true;placeHost();
   }
   function armRestartHint(text:string){
+    scheduleSwitch();
     restartHint=text.slice(0,200);ending=true;status={...status,state:'stopped',message:restartHint};paintRestartHint();
     if(restartTimer)clearTimeout(restartTimer);
     restartTimer=setTimeout(()=>{restartHint='';stop('实时语音字幕已停止。');},7000);
@@ -284,7 +299,10 @@ function boot(){
     const readingMode=layout.readingMode??'sentence';
     const sentenceMode=readingMode==='sentence';
     const now=Date.now();
-    if(liveSession)reader.tick(now,readingMode);
+    if(liveSession){
+      reader.tick(now,readingMode);
+      scheduleSwitch(reader.nextSwitchAt);
+    }
     const active=reader.visible(now,!!drag||menuOpen,pageCount);
     // Only live mode intentionally runs the ASR source ahead of the translation.
     // Balanced mode can preview before the first caption, then keeps the pair together.
@@ -365,6 +383,7 @@ function boot(){
     const chrome=captionChrome(menuOpen,!!liveSession,pageCount);menuOpen=chrome.menu;menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',chrome.menu?'true':'false');menu.hidden=!chrome.menu;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;setText(pager.children[1],`${pageIndex+1} / ${pageCount}`);
     if(liveSession){
       const previous=active&&reader.visiblePrevious;previousLine!.hidden=!previous;setText(previousLine!,previous?captionPages(previous.text,limit).at(-1)??'':'');
+      previousLine!.classList.toggle('shared',reader.sharingPrevious);
       setText(holdButton!,reader.paused?'继续字幕':'暂停字幕滚动');setText(liveHint!,[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · '));
     }
     const unsupported=full?.tagName==='VIDEO'||document.pictureInPictureElement===video;

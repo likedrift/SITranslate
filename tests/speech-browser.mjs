@@ -15,7 +15,9 @@ const japaneseReplay=new Map([
   ['今週の配信は金曜日です。','这周五直播。'],
   ['今週の配信は土曜日です。','这周六直播。'],
   ['来られますか？','能来吗？'],
-  ['まだ決まっていません','还没定。']
+  ['まだ決まっていません','还没定。'],
+  ['次回の配信は土曜日です。','下次直播在周六。'],
+  ['来週の土曜日は。東京から。生配信します。','下周六我会在东京直播。']
 ]);
 const replayMetrics={};
 const translatedText=text=>text===opening+continuation?paragraph:text===longSource?'这是一段正在生成的中文字幕。'.repeat(7)+'末页新字':text==='皆さん、こんにちは。'?'大家好。':text==='閲読一。'?'第一句字幕需要保留足够的时间才能看完。':text==='閲読二。'?'第二句字幕已经到达，前一句也应该可以回看。':text==='検証失敗。'?'需要撤回的临时译文':text.startsWith('検証')?'译：'+text:'这是直播中文字幕。';
@@ -58,7 +60,7 @@ async function captionCard(){
     const card=root?.querySelector('.caption'),target=root?.querySelector('.target'),prev=root?.querySelector('.prev-line');
     if(!card||!target||!prev)return null;
     const style=getComputedStyle(target);
-    return {paragraph:card.dataset.paragraph,align:style.textAlign,wrap:style.textWrap,target:target.textContent,
+    return {paragraph:card.dataset.paragraph,align:style.textAlign,wrap:style.textWrap,target:target.textContent,source:root.querySelector('.source')?.textContent,
       previous:prev.hidden?'':prev.textContent,lines:Math.round(target.getBoundingClientRect().height/parseFloat(style.lineHeight))};
   }}))[0].result,tabId);
 }
@@ -175,11 +177,17 @@ try{
       await until(()=>requests.length===before+3);
       final('date',day);
       await until(async()=>(await rpc('speech:status')).lastTranslation===japaneseReplay.get(question));
-      await until(async()=>(await captionCard())?.target===japaneseReplay.get(day));
-      await until(async()=>(await captionCard())?.target===japaneseReplay.get(question));
+      async function expectPair(line,previous){
+        let card;
+        await until(async()=>(card=await captionCard())?.target===japaneseReplay.get(line));
+        assert.equal(card.source,line);
+        assert.equal(card.previous,japaneseReplay.get(previous));
+      }
+      await expectPair(day,audio);
+      await expectPair(question,day);
       fixed('answer',answer,'来週かも');
       final('answer','');
-      await until(async()=>(await captionCard())?.target===japaneseReplay.get(answer));
+      await expectPair(answer,question);
       const received=requests.slice(before).map(blocks=>blocks[0].segments[0].text);
       assert.deepEqual(received,[audio,oldDay,question,day,answer]);
       const session=(await rpc('transcript:list')).sessions.find(s=>s.id==='speech-'+sessionId);
@@ -190,10 +198,35 @@ try{
       assert.equal(diag.outcomes.completed,4);
       assert.equal(diag.outcomes.stale,1);
       assert.equal(diag.outcomes.skipped,0);
+      assert.equal(diag.metrics.displayWaitMs.samples,4);
       replayMetrics.finalToPaint=diag.metrics.firstPaintMs;
+      // Keep per-cue costs in ASR arrival order (the corrected date follows the question).
+      replayMetrics.timings=diag.rows.filter(row=>row.outcome==='completed').map(
+        ({commitMs,queueMs,schedulerMs,translationMs,displayWaitMs,firstPaintMs})=>
+          ({commitMs,queueMs,schedulerMs,translationMs,displayWaitMs,firstPaintMs}));
       replayMetrics.outcomes=diag.outcomes;
       console.log('Japanese replay (fixture):',JSON.stringify(replayMetrics));
     }finally{translationDelay=0;await rpc('speech:stop');}
+  });
+  await step('A stable Japanese continuation and an earlier clause correction each send one complete request',async()=>{
+    await activate();await rpc('speech:start');
+    try{
+      await until(async()=>(await captionCard())?.target==='大家好。');
+      const before=requests.length;
+      const fixed=(item_id,text,stash='')=>mock.emit({type:'conversation.item.input_audio_transcription.text',item_id,text,stash});
+      const final=(item_id,transcript)=>mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id,transcript});
+      const first='次回の配信は土曜日です。',second='来週の土曜日は。東京から。生配信します。';
+      final('topic','次回の配信は');
+      fixed('reply','','金曜日です。');
+      fixed('reply','土曜日です。','未確認の続き');
+      await until(async()=>(await captionCard())?.target===japaneseReplay.get(first));
+      final('reply','土曜日です。');
+      fixed('correction','来週の金曜日は。東京から。');
+      fixed('correction','来週の土曜日は。東京から。');
+      final('correction',second);
+      await until(async()=>(await captionCard())?.target===japaneseReplay.get(second));
+      assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),[first,second]);
+    }finally{await rpc('speech:stop');}
   });
   await step('Slow translation merges adjacent short pending sentences instead of dropping them',async()=>{
     await activate();await rpc('speech:start');await until(async()=> (await rpc('speech:status')).completed>0);translationDelay=1000;const before=requests.length;

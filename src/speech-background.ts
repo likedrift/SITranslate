@@ -26,9 +26,9 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   const maxPipeline=Math.max(1,Math.min(MAX_LIVE_PIPELINE,deps.pipelineConcurrency??MAX_LIVE_PIPELINE));
   let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],epoch=0,shownOrder=-1,previewOrder=-1;
   let inflightJobs:InflightJob[]=[],pipelineLimit=maxPipeline,cleanStreak=0,rateLimitUntil=0,draining=false;
-  const utterances=new Utterances('paragraph',id=>inflightJobs.some(job=>job.parts.some(part=>part.id===id))||
-    queue.some(item=>pieceParts(item).some(part=>part.id===id)));
   const thought=new SemanticThoughtBuffer(),dialogue=new LiveDialogueMemory();
+  const utterances=new Utterances('paragraph',id=>!!thought.pending(id)||inflightJobs.some(job=>job.parts.some(part=>part.id===id))||
+    queue.some(item=>pieceParts(item).some(part=>part.id===id)));
   const latest=new Map<string,string>(),translatedPieces=new Map<string,string>(),finalItems=new Set<string>();
   const diagnostics=new SpeechDiagnostics(),sourceMeta=new Map<string,LiveTiming>();
   let counters={asrEvents:0,asrIntermediate:0,asrStableIntermediate:0};
@@ -47,21 +47,22 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       accept(utterances.flush());scheduleTailFlush();
     },Math.max(0,due-now));
   }
-  function accept(pieces:SpeechPiece[],event?:{itemId:string;final:boolean;active:boolean}){
+  function accept(pieces:SpeechPiece[],event?:{itemId:string;final:boolean;active:boolean;stableText:string}){
     const fresh:SpeechPiece[]=[];
     for(const piece of pieces){
       if(translatedPieces.get(piece.id)===piece.text)continue;
       const meta=sourceMeta.get(pieceItemId(piece));
       const revision=latest.has(piece.id);
       const job=revision?inflightJobs.find(j=>j.parts.some(part=>part.id===piece.id)):undefined;
-      const previous=revision?(job?.parts??queue.flatMap(pieceParts)).find(part=>part.id===piece.id):undefined;
+      const scheduled=revision?(job?.parts??queue.flatMap(pieceParts)).find(part=>part.id===piece.id):undefined;
+      const previous=scheduled??(revision?thought.pending(piece.id):undefined);
       if(previous&&piece.order< (meta?.cursor?.order??-1)){
         piece.startMs=previous.startMs;piece.endMs=previous.endMs;piece.sourceEndAt=previous.sourceEndAt;
       }else timeSpeechPiece(piece,meta,Math.floor(state.seconds*1000),state.timeOffsetMs??0,revision);
       piece.traceId=crypto.randomUUID();
       latest.delete(piece.id);latest.set(piece.id,piece.text);
       if(job){reviseJob(job,piece);continue;}
-      if(previous){enqueue([piece]);continue;}
+      if(scheduled){enqueue([piece]);continue;}
       fresh.push(piece);
     }
     const activity=event?{...event,order:utterances.itemOrder(event.itemId)}:undefined;
@@ -485,7 +486,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       sourceMeta.set(itemId,{startMs,endMs,receivedAt,sourceEndAt,cursor:previous?.cursor,
         length:text.length||previous?.length||0,wordEnds:wordEnds??(!text?previous?.wordEnds:undefined)});
       while(sourceMeta.size>SOURCE_META_LIMIT)sourceMeta.delete(sourceMeta.keys().next().value!);
-      accept(pieces,{itemId,final:!!m.final,active:!!(text||preview.trim())&&order>=previewOrder});
+      accept(pieces,{itemId,final:!!m.final,active:!!(text||preview.trim())&&order>=previewOrder,stableText:text});
       if(m.final&&!finalItems.has(itemId)){finalItems.add(itemId);if(finalItems.size>FINAL_ITEM_LIMIT)finalItems.delete(finalItems.values().next().value!);}
       scheduleTailFlush();
       if(m.final)await persist();return;

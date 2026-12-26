@@ -119,6 +119,73 @@ test('preview extends silence until the adjacent item final, without consuming d
   assert.deepEqual(buffer.update([],4200),a);assert.equal(buffer.nextFlushAt(),undefined);
 });
 
+test('a stable Japanese continuation with a clear stop can finish before the next ASR final',()=>{
+  for(const reply of ['土曜日です。','土曜日なんですか？','もう決まりました！']){
+    const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+    const speaking={itemId:'next',final:false,active:true};
+    buffer.update(u.update('first','次回の配信は',true,0),0);
+    assert.deepEqual(buffer.update(u.update('next',reply,false,400),400,speaking),[]);
+    assert.equal(buffer.nextFlushAt(),650);
+    assert.deepEqual(buffer.update([],649,speaking),[]);
+    assert.deepEqual(buffer.update([],650).map(p=>p.text),['次回の配信は'+reply]);
+    assert.equal(buffer.nextFlushAt(),undefined);
+    assert.deepEqual(buffer.update(u.update('next',reply,true,950),950,{...speaking,final:true}),[]);
+  }
+});
+
+test('the shorter continuation timer cannot release a draft, an open clause, another speaking item or an English sentence',()=>{
+  for(const [first,reply] of [
+    ['次回の配信は',''],['次回の配信は','まだ決まったわけでは。'],['次回の配信は','今週ですけど。'],
+    ['次回の配信は','たぶん…'],['次回の配信は','「土曜日？」'],['次回の配信は','「土曜日です。'],
+    ['司会が「次回の配信は','土曜日です。'],['The next stream','is on Saturday.']
+  ]){
+    const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+    buffer.update(u.update('first',first,true,0),0);
+    const speaking={itemId:'next',final:false,active:true};
+    assert.deepEqual(buffer.update(u.update('next',reply,false,400),400,speaking),[],reply);
+    assert.equal(buffer.nextFlushAt(),MAX_THOUGHT_SPAN_MS,reply);
+    assert.deepEqual(buffer.update([],1100),[],reply);
+  }
+  const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+  const speaking={itemId:'next',final:false,active:true};
+  buffer.update(u.update('first','次回の配信は',true,0),0);
+  buffer.update(u.update('next','土曜日です。',false,400),400,speaking);
+  buffer.update([],500,{...speaking,itemId:'another'});
+  assert.equal(buffer.nextFlushAt(),MAX_THOUGHT_SPAN_MS);
+  assert.deepEqual(buffer.update([],650),[]);
+});
+
+test('retracting a fixed stop cancels the early deadline, including a quote correction',()=>{
+  for(const correction of ['土曜日です','土曜日ですが。','「土曜日です。','']){
+    const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+    const send=(stableText:string,at:number)=>buffer.update(u.update('b',stableText,false,at),at,
+      {itemId:'b',final:false,active:true,stableText});
+    buffer.update(u.update('a','次回の配信は',true,0),0);
+    send('土曜日です。',400);
+    assert.equal(buffer.nextFlushAt(),650);
+    assert.deepEqual(send(correction,500),[],correction);
+    assert.equal(buffer.nextFlushAt(),MAX_THOUGHT_SPAN_MS,correction);
+    assert.deepEqual(buffer.update([],650),[],correction);
+  }
+});
+
+test('reconfirmed words get a new grace period but cannot extend the absolute deadline',()=>{
+  const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
+  const send=(stableText:string,at:number)=>buffer.update(u.update('b',stableText,false,at),at,
+    {itemId:'b',final:false,active:true,stableText});
+  buffer.update(u.update('a','次回の配信は',true,0),0);
+  send('土曜日です。',400);
+  send('土曜日',500);
+  assert.deepEqual(send('土曜日です。',1000),[]);
+  assert.equal(buffer.nextFlushAt(),1250);
+  send('土曜日です。',1100);
+  assert.equal(buffer.nextFlushAt(),1250);
+  send('',1200);
+  send('土曜日です。',4100);
+  assert.equal(buffer.nextFlushAt(),MAX_THOUGHT_SPAN_MS);
+  assert.deepEqual(buffer.update([],4200).map(p=>p.text),['次回の配信は土曜日です。']);
+});
+
 test('silent, late and oversized continuations flush independently at the time and weight limits',()=>{
   const u=new Utterances('paragraph'),buffer=new SemanticThoughtBuffer();
   const a=u.update('a','前'.repeat(80),true,0);

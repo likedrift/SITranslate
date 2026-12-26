@@ -23,6 +23,48 @@ function activeSession(){
 }
 
 describe('live translation session',{concurrency:1},()=>{
+  test('a confirmed Japanese reply dispatches once after 250 ms, regardless of drafts or a late final',async()=>{
+    const seen:string[]=[],jobs:Promise<unknown>[]=[];
+    installChrome(activeSession(),{},[]);
+    const clock=installClock(1_700_000_000_000);
+    try{
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
+        cancel(){},translate:translating(seen,jobs,async()=>{})});
+      await speech.route(transcript('a','次回の配信は'),offscreen);
+      clock.advance(100);
+      await speech.route({...transcript('b',''),final:false,preview:'金曜日です。'},offscreen);
+      clock.advance(300);
+      assert.deepEqual(seen,[]);
+      await speech.route({...transcript('b','土曜日です。'),final:false,preview:'未確認の続き'},offscreen);
+      clock.advance(249);
+      assert.deepEqual(seen,[]);
+      clock.advance(1);await drain(jobs);
+      assert.deepEqual(seen,['次回の配信は土曜日です。']);
+      clock.advance(1400);
+      await speech.route(transcript('b','土曜日です。'),offscreen);
+      await drain(jobs);
+      assert.deepEqual(seen,['次回の配信は土曜日です。']);
+    }finally{clock.restore();}
+  });
+  test('a correction of the first clause still in the semantic buffer retains its siblings and capture times',async()=>{
+    const seen:string[]=[],jobs:Promise<unknown>[]=[],entries:any[]=[];
+    installChrome(activeSession(),{},[]);
+    const clock=installClock(1_700_000_000_000);
+    try{
+      const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
+        onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async()=>{})});
+      const send=(text:string,final=false)=>speech.route({...transcript('date',text),final,beginMs:100,endMs:final?2400:1500},offscreen);
+      await send('来週の金曜日は。東京から。');
+      clock.advance(200);
+      await send('来週の土曜日は。東京から。');
+      assert.deepEqual(seen,[],'a correction alone must not send the still-incomplete sentence');
+      clock.advance(200);
+      const final='来週の土曜日は。東京から。生配信します。';
+      await send(final,true);await drain(jobs);
+      assert.deepEqual(seen,[final]);
+      assert.deepEqual(entries.map(e=>[e.startMs,e.endMs]),[[100,2400]]);
+    }finally{clock.restore();}
+  });
   test('a Japanese self-correction keeps its place ahead of an already translated reply',async()=>{
     const captions:Record<string,unknown>[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[],entries:any[]=[];
     installChrome(activeSession(),speechLocal(),captions);

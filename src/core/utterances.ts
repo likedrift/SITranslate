@@ -11,6 +11,7 @@ export const UTTERANCE_ITEM_LIMIT=32;
 export const PARAGRAPH_CHUNK_CHARS=92;
 const PARAGRAPH_TAIL_CHARS=72,PARAGRAPH_TAIL_HOLD_MS=2800;
 export const CLAUSE_STITCH_HOLD_MS=1100;
+const CLOSED_CONTINUATION_MS=250;
 export const MAX_THOUGHT_CHARS=96;
 export const MAX_THOUGHT_SPAN_MS=4200;
 
@@ -271,26 +272,46 @@ export function joinSpokenClauses(left:string,right:string){
 }
 export const pieceItemId=(piece:SpeechPiece)=>piece.id.replace(/:\d+$/,'');
 
+interface ThoughtActivity {itemId:string;final:boolean;active:boolean;order?:number;stableText?:string}
+
 /** Owns no timers. The controller schedules the earlier of this deadline and the ASR tail. */
 export class SemanticThoughtBuffer {
   private parts:SpeechPiece[]=[];
-  private speaking?:{itemId:string;order?:number};
-  reset(){this.parts=[];this.speaking=undefined;}
+  private speaking?:ThoughtActivity;
+  private closedSince?:number;
+  reset(){this.parts=[];this.speaking=undefined;this.closedSince=undefined;}
+  pending(id:string){return this.parts.find(part=>part.id===id);}
   private continuing(){
     return this.speaking!==undefined&&this.speaking.itemId!==pieceItemId(this.parts[0])&&
       (this.speaking.order===undefined||this.speaking.order>this.parts[0].order);
   }
+  private closedContinuation(last:SpeechPiece){
+    if(!this.speaking?.active||!this.continuing()||this.speaking.itemId!==pieceItemId(last)||!last.final||
+       !/[。！？!?]$/.test(last.text)||!/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(last.text)||
+       isThoughtIncomplete(last.text))return false;
+    // The ASR may retract fixed words without moving the consumed boundary.
+    // Require the latest fixed text, never a draft, to still contain this exact ending.
+    const fixed=this.speaking.stableText;
+    if(fixed!==undefined&&(!last.sourceEnd||fixed.slice(last.sourceEnd-last.text.length,last.sourceEnd)!==last.text))return false;
+    let depth=0;
+    for(const part of this.parts)for(const c of part.text){
+      if(/[「『“]/.test(c))depth++;
+      else if(depth&&/[」』”]/.test(c))depth--;
+    }
+    return depth===0;
+  }
   nextFlushAt(){
     if(!this.parts.length)return;
     const limit=this.parts[0].at+MAX_THOUGHT_SPAN_MS;
+    if(this.closedSince!==undefined)return Math.min(limit,this.closedSince+CLOSED_CONTINUATION_MS);
     return this.continuing()?limit:Math.min(limit,this.parts.at(-1)!.at+CLAUSE_STITCH_HOLD_MS);
   }
   flush(){
     const parts=this.parts;
-    this.parts=[];
+    this.parts=[];this.closedSince=undefined;
     return parts.length>1?[mergeParts(parts,true)]:parts;
   }
-  update(pieces:SpeechPiece[],now=Date.now(),event?:{itemId:string;final:boolean;active:boolean;order?:number}){
+  update(pieces:SpeechPiece[],now=Date.now(),event?:ThoughtActivity){
     // Observe expiry before a delayed preview can extend an already silent pause.
     const ready:SpeechPiece[]=[];
     if(now>=(this.nextFlushAt()??Infinity)){
@@ -302,7 +323,7 @@ export class SemanticThoughtBuffer {
       // must not hold the following question until the 4.2 s absolute limit.
       if(this.speaking?.itemId===event.itemId||
         (event.order!==undefined&&this.speaking?.order!==undefined&&event.order>this.speaking.order))this.speaking=undefined;
-    }else if(event?.active)this.speaking=event;
+    }else if(event&&(event.active||this.speaking?.itemId===event.itemId))this.speaking=event;
     for(const piece of pieces){
       const prior=this.parts.findIndex(p=>p.id===piece.id);
       const previous=this.parts.at(-1);
@@ -310,7 +331,12 @@ export class SemanticThoughtBuffer {
       // complete sentence in the same snapshot must not be glued to it.
       if(prior<0&&previous&&(piece.order<=previous.order||!isThoughtIncomplete(previous.text)))ready.push(...this.flush());
       // Re-check the cap on revisions without restarting the absolute span.
-      if(prior>=0)this.parts[prior]={...piece,at:this.parts[prior].at};
+      if(prior>=0){
+        const held=this.parts[prior];
+        // A new stable spelling revises the same boundary, not a timed partial flush.
+        if(held===previous)this.closedSince=undefined;
+        this.parts[prior]={...piece,at:held.at,final:held.final||piece.final};
+      }
       else this.parts.push(piece);
       let weight=weightedLength(Array.from(joinPieceText(this.parts)));
       while(weight>MAX_THOUGHT_CHARS&&this.parts.length>1){
@@ -321,11 +347,13 @@ export class SemanticThoughtBuffer {
         this.parts=tail;
         weight=weightedLength(Array.from(joinPieceText(this.parts)));
       }
-      if(!piece.final||weight>=MAX_THOUGHT_CHARS||!this.continuing()&&!isThoughtIncomplete(this.parts.at(-1)!.text)){
+      if((prior<0&&!piece.final)||weight>=MAX_THOUGHT_CHARS||!this.continuing()&&!isThoughtIncomplete(this.parts.at(-1)!.text)){
         ready.push(...this.flush());
       }
     }
     const last=this.parts.at(-1);
+    if(last&&this.closedContinuation(last))this.closedSince??=now;
+    else this.closedSince=undefined;
     if(last&&((event?.final&&!this.continuing()&&!isThoughtIncomplete(last.text))||now>=this.nextFlushAt()!))ready.push(...this.flush());
     return ready;
   }

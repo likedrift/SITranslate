@@ -5,16 +5,25 @@ export function sentenceHoldMs(text:string):number{
 }
 export const LIVE_IDLE_MS=10_000;
 const STALE_QUEUE_MS=4500;
+// Both lines must fit even the smallest single page (16 target / 20 source).
+// Only the translation remains visible in the previous line after a switch.
+function shortJapanese(cue:LiveCaption|undefined){
+  return cue?.final&&cue.source.length<=18&&cue.text.length<=10&&
+    !/[\r\n]/.test(cue.source)&&!/[\r\n]/.test(cue.text)&&
+    /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(cue.source)&&
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(cue.text);
+}
 export function livePageMs(text:string,pages:number,mode:string){
   const hold=mode==='sentence'?sentenceHoldMs(text):readingMs(text);
   return Math.max(1400,Math.min(3000,Math.floor(hold/Math.max(1,pages))));
 }
 
-// Bounded reading buffer; no audio, DOM or timers. The page owns its existing refresh timer.
+// Bounded reading buffer; the page owns the clock and timers.
 export class LiveReader {
   private confirmed=new Map<string,LiveCaption>();
   private receivedAt=new Map<string,number>();
   private mode='balanced';
+  private previousUntil=0;
   items:LiveCaption[]=[];currentId='';paused=false;shownAt=0;finalAt=0;dropped:LiveCaption[]=[];
   private eligible(cue:LiveCaption){return this.mode==='sentence'?this.confirmed.get(cue.id):cue;}
   private get index(){return this.items.findIndex(c=>c.id===this.currentId);}
@@ -40,8 +49,9 @@ export class LiveReader {
   }
   get visiblePrevious(){
     const previous=this.previous;
-    if(previous&&(this.paused||this.shownAt-previous.arrivedAt<LIVE_IDLE_MS))return previous;
+    if(previous&&(this.paused||this.sharingPrevious||this.shownAt-previous.arrivedAt<LIVE_IDLE_MS))return previous;
   }
+  get sharingPrevious(){return this.previousUntil>this.shownAt;}
   // Hide idle captions without losing the history needed for manual review.
   visible(now:number,interacting=false,pages=1){
     const cue=this.current;
@@ -50,7 +60,7 @@ export class LiveReader {
     const hold=Math.min(30000,Math.max(LIVE_IDLE_MS,pages*3000));
     return now-Math.max(this.shownAt,refreshed)<hold?cue:undefined;
   }
-  reset(){this.items=[];this.confirmed.clear();this.receivedAt.clear();this.currentId='';this.paused=false;this.shownAt=0;this.finalAt=0;this.dropped=[];}
+  reset(){this.items=[];this.confirmed.clear();this.receivedAt.clear();this.currentId='';this.paused=false;this.shownAt=0;this.finalAt=0;this.previousUntil=0;this.dropped=[];}
   receive(cue:LiveCaption,now:number,mode='balanced'){
     const old=this.items.find(c=>c.id===cue.id);
     if(old?.version===cue.version&&old.final&&!cue.final)return;
@@ -64,20 +74,47 @@ export class LiveReader {
       const arrivedAt=old.version===cue.version?old.arrivedAt:cue.arrivedAt;
       Object.assign(old,cue,{arrivedAt});
     }else this.items.push(cue);
+    const newFinal=cue.final&&!this.confirmed.has(cue.id);
     if(cue.final)this.confirmed.set(cue.id,{...cue});
     // Advance a due caption before enforcing the queue cap. A new provisional
-    // delta must never evict one of the three waiting completed translations.
+    // delta or a revision must never evict a waiting completed translation.
     this.tick(now,mode);
-    const completed=this.waiting().filter(c=>this.confirmed.has(c.id));
-    while(completed.length>3)this.remove(completed.shift()!.id,true);
+    if(newFinal){
+      const completed=this.waiting().filter(c=>this.confirmed.has(c.id));
+      // The newest cue's own reading time is not part of the wait to show it.
+      // A long follow-up must not evict a short turn just as another advances.
+      if(completed.length>3){
+        const burst=mode==='sentence'&&!this.paused&&shortJapanese(this.current)&&completed.slice(0,-1).every(shortJapanese);
+        if(!burst||completed.length>5)this.remove(completed[0].id,true);
+      }
+    }
     while(this.items.length>8){
-      const history=this.index>0;
-      const oldest=history?this.items[0]:this.items.find(c=>c.id!==this.currentId&&!this.confirmed.has(c.id));
+      const history=this.index>0?this.items[0]:undefined;
+      const oldest=history&&history.id!==this.previous?.id?history:
+        this.items.find(c=>c.id!==this.currentId&&!this.confirmed.has(c.id))??history;
       if(!oldest)break;
-      this.remove(oldest.id,!history);
+      this.remove(oldest.id,oldest!==history);
     }
   }
+  private sentenceDeadline(current:LiveCaption,next:LiveCaption,backlog:boolean){
+    const hold=sentenceHoldMs(current.text);
+    if(shortJapanese(current)&&shortJapanese(next)){
+      // Share reading time across two visible rows. A third cue may only
+      // displace the first once it has had its full reading interval.
+      return Math.max(this.previousUntil,this.shownAt+Math.max(650,Math.ceil(hold/2)));
+    }
+    // An old arrival time must not erase the reading floor after a backlog or pause.
+    return backlog
+      ?Math.max(this.shownAt+1150,Math.min(this.shownAt+Math.round(hold*.52),next.arrivedAt+1300))
+      :Math.max(this.shownAt+Math.min(hold,2500),Math.min(this.shownAt+hold,next.arrivedAt+2200));
+  }
+  get nextSwitchAt(){
+    if(this.mode!=='sentence'||this.paused||!this.current)return;
+    const pending=this.waiting();
+    if(pending.length)return this.sentenceDeadline(this.current,pending[0],pending.length>1);
+  }
   tick(now:number,mode='balanced'){
+    if(mode!==this.mode)this.previousUntil=0;
     this.mode=mode;
     const current=this.current;
     if(!current){
@@ -108,14 +145,9 @@ export class LiveReader {
     if(mode==='sentence'){
       // Hold steady on the complete current sentence until the next complete sentence is ready.
       if(!next.final)return;
-      const hold=sentenceHoldMs(current.text);
-      // An old arrival time must not erase the reading floor after a backlog or pause.
-      const backlog=pending.length>1;
-      const deadline=backlog
-        ?Math.max(this.shownAt+1150,Math.min(this.shownAt+Math.round(hold*.52),next.arrivedAt+1300))
-        :Math.max(this.shownAt+Math.min(hold,2500),Math.min(this.shownAt+hold,next.arrivedAt+2200));
-      if(now<deadline)return;
-      this.show(next,now);return;
+      if(now<this.sentenceDeadline(current,next,pending.length>1))return;
+      const keepUntil=shortJapanese(current)&&shortJapanese(next)?this.shownAt+sentenceHoldMs(current.text):0;
+      this.show(next,now,keepUntil);return;
     }
     // Preserve comfortable reading time in balanced mode instead of cutting off after 200 ms on streamed arrival.
     // Accelerate moderately only when multiple sentences queue up behind the current caption.
@@ -131,7 +163,9 @@ export class LiveReader {
     if(skipped)this.dropped.push(removed);
     this.confirmed.delete(id);this.receivedAt.delete(id);
   }
-  private show(cue:LiveCaption,now:number){this.currentId=cue.id;this.shownAt=now;this.finalAt=cue.final?now:0;}
+  private show(cue:LiveCaption,now:number,previousUntil=0){
+    this.currentId=cue.id;this.shownAt=now;this.finalAt=cue.final?now:0;this.previousUntil=previousUntil;
+  }
   back(now:number){const cue=this.previous;if(cue){this.paused=true;this.show(cue,now);}}
   forward(now:number){const cue=this.waiting()[0];if(cue){this.paused=true;this.show(cue,now);}}
   latest(now:number){
