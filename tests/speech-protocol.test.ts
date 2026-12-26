@@ -72,3 +72,25 @@ test('Legacy speech_stopped item timestamps stay capped at 32',()=>{
   const read=(id:string)=>{const event=p.parse({type:'conversation.item.input_audio_transcription.completed',item_id:id,transcript:'句。'})[0];assert.equal(event.kind,'transcript');return event.kind==='transcript'?event.audioEndMs:undefined;};
   assert.equal(read('item-0'),undefined);assert.equal(read('item-7'),undefined);assert.equal(read('item-8'),1008);assert.equal(read('item-39'),1039);
 });
+test('legacy VAD boundaries remain item-specific through partials, revisions and failures',()=>{
+  const p=speechProtocol(DEFAULT_SPEECH);
+  const send=(type:string,item_id:string,extra={})=>p.parse({type,item_id,...extra})[0];
+  const start='input_audio_buffer.speech_started',stop='input_audio_buffer.speech_stopped';
+  const read=(id:string)=>send('conversation.item.input_audio_transcription.completed',id,{transcript:'句。'});
+  send(start,'first',{audio_start_ms:150});
+  send(start,'second',{audio_start_ms:1250});
+  send(stop,'first',{audio_end_ms:950});
+  send(stop,'second',{audio_end_ms:500});
+  const partial=send('conversation.item.input_audio_transcription.text','first',{text:'句'});
+  assert.equal(partial.kind==='transcript'&&partial.beginMs,150);
+  const final=read('first');
+  assert.equal(final.kind==='transcript'&&final.endMs,950);
+  const reversed=read('second');
+  assert.equal(reversed.kind==='transcript'&&reversed.endMs,undefined);
+  send(start,'failed',{audio_start_ms:50});
+  send('conversation.item.input_audio_transcription.failed','failed');
+  for(const id of ['first','failed']){
+    const next=read(id);
+    assert.equal(next.kind==='transcript'&&next.beginMs,undefined);
+  }
+});

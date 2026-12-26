@@ -75,7 +75,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach(btn => {
       el<HTMLInputElement>('w-api-key').value = '';
     }
     setActivePresetChip(key);
-    setStatus('w-step1-status', `已载入 ${preset.name} 预设，请粘贴 API Key 后保存。`, 'dirty');
+    setStatus('w-step1-status', key === 'ollama' ? '已载入本地 Ollama 预设，可留空 API Key。' : `已载入 ${preset.name} 预设，请粘贴 API Key 后保存。`, 'dirty');
   });
 });
 
@@ -134,7 +134,7 @@ async function saveStep1(runTest: boolean) {
       type: selectedType,
       baseUrl,
       model,
-      apiKey: apiKey || 'ollama',
+      apiKey,
       disableThinking: selectedDisableThinking
     });
     candidate.target = target;

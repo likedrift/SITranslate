@@ -76,8 +76,14 @@ type TranscriptInput = { id?: string; startMs: number; endMs?: number; source: s
 interface EntryIndex {
   byId: Map<string, TranscriptEntry>;
   bytes: number;
+  /** Exact JSON size of the entries array, only needed after its cheap bound is exceeded. */
+  measured?: number;
 }
 type EntryIndexes = WeakMap<TranscriptEntry[], EntryIndex>;
+const encoder = new TextEncoder();
+function jsonBytes(value: unknown) {
+  return encoder.encode(JSON.stringify(value)).byteLength;
+}
 
 // JSON escapes a UTF-16 unit to at most six bytes (\u0000, lone surrogates).
 // 256 per object covers keys, punctuation, separators and up to four 25-byte numbers.
@@ -130,6 +136,7 @@ export function recordTranscriptEntry(
   const byId = tracked ? tracked.byId.get(id) : entries.find(e => e.id === id);
   if (byId) {
     const oldBytes = entryBound(byId);
+    const measured = tracked?.measured !== undefined ? jsonBytes(byId) : 0;
     const offset = byId.seq - entries[0].seq;
     const i = entries[offset] === byId ? offset : entries.indexOf(byId);
     byId.source = source || byId.source;
@@ -138,6 +145,7 @@ export function recordTranscriptEntry(
     clampEnd(byId, entries[i + 1]);
     byId.updatedAt = session.updatedAt = now;
     if (tracked) tracked.bytes += entryBound(byId) - oldBytes;
+    if (tracked?.measured !== undefined) tracked.measured += jsonBytes(byId) - measured;
     return byId;
   }
 
@@ -149,12 +157,14 @@ export function recordTranscriptEntry(
       (translation && translation === last.translation))
   ) {
     const oldBytes = entryBound(last);
+    const measured = tracked?.measured !== undefined ? jsonBytes(last) : 0;
     if (source.length >= last.source.length) last.source = source;
     if (translation) last.translation = translation;
     last.endMs = Math.max(last.endMs, endMs);
     last.updatedAt = now;
     session.updatedAt = now;
     if (tracked) tracked.bytes += entryBound(last) - oldBytes;
+    if (tracked?.measured !== undefined) tracked.measured += jsonBytes(last) - measured;
     return last;
   }
 
@@ -171,6 +181,7 @@ export function recordTranscriptEntry(
   }
   const seq = (entries[0]?.seq ?? 1) + index;
   const entry: TranscriptEntry = {id, seq, startMs, endMs, source, translation, updatedAt: now};
+  const previousEnd = last?.endMs;
   entries.splice(index, 0, entry);
   for (let i = index; i < entries.length; i++) {
     const cue = entries[i], prev = entries[i - 1];
@@ -184,12 +195,22 @@ export function recordTranscriptEntry(
   if (tracked) {
     tracked.byId.set(id, entry);
     tracked.bytes += entryBound(entry);
+    if (tracked.measured !== undefined) {
+      // Out-of-order inserts can renumber the entire tail. Append only changes
+      // the preceding end timestamp, a comma and the new entry.
+      if (index !== entries.length - 1) tracked.measured = undefined;
+      else {
+        tracked.measured += jsonBytes(entry) + (index ? 1 : 0);
+        if (last && previousEnd !== last.endMs) tracked.measured += String(last.endMs).length - String(previousEnd).length;
+      }
+    }
   }
   if (entries.length > MAX_TRANSCRIPT_ENTRIES) {
     const removed = entries.splice(0, entries.length - MAX_TRANSCRIPT_ENTRIES);
     if (tracked) for (const old of removed) {
       tracked.byId.delete(old.id);
       tracked.bytes -= entryBound(old);
+      if (tracked.measured !== undefined) tracked.measured -= jsonBytes(old) + 1;
     }
   }
   session.updatedAt = now;
@@ -216,9 +237,18 @@ function withinBudget(sessions: TranscriptSession[], maxBytes: number, indexes?:
 export function enforceTranscriptBudget(sessions: TranscriptSession[], maxBytes = MAX_TRANSCRIPT_BYTES, indexes?: EntryIndexes): TranscriptSession[] {
   const list = sessions.length > MAX_TRANSCRIPT_SESSIONS ? sessions.slice(0, MAX_TRANSCRIPT_SESSIONS) : sessions;
   if (withinBudget(list, maxBytes, indexes)) return list;
-  const encoder = new TextEncoder();
   const exact = list === sessions ? list.slice() : list;
-  while (encoder.encode(JSON.stringify(exact)).length > maxBytes) {
+  function exactBytes(){
+    if (!indexes) return jsonBytes(exact);
+    let bytes = 2 + Math.max(0, exact.length - 1);
+    for (const session of exact) {
+      const index = indexFor(indexes, session.entries);
+      index.measured ??= jsonBytes(session.entries);
+      bytes += jsonBytes({...session, entries: []}) - 2 + index.measured;
+    }
+    return bytes;
+  }
+  while (exactBytes() > maxBytes) {
     if (exact.length > 1) exact.pop();
     else if (exact[0]?.entries.length > 1) {
       const entries = exact[0].entries;

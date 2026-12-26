@@ -1,7 +1,7 @@
 import type { Settings } from './types';
 import { validateSettings } from './validation';
 import { normalizeSpeech, type SpeechSettings } from './speech';
-import { normalizeCaption, type CaptionLayout } from './caption-layout';
+import { migrateCaption, validateCaption, type CaptionLayout } from './caption-layout';
 import { normalizeGlossaries, type GlossaryStore } from './glossary';
 import { normalizeVocab, type VocabItem } from './vocab';
 import { toBase64Url, fromBase64Url } from './license';
@@ -55,9 +55,25 @@ function validateBundle(raw: unknown): BackupBundle {
   const b = raw as Partial<BackupBundle>;
   validateSettings(b.settings);
   const speechSettings = normalizeSpeech(b.speechSettings as SpeechSettings);
-  const captionLayout = normalizeCaption(b.captionLayout);
+  if (speechSettings.profileId && !b.settings.profiles.some(p => p.id === speechSettings.profileId)) {
+    delete speechSettings.profileId;
+  }
+  const captionLayout = migrateCaption(b.captionLayout) ?? b.captionLayout;
+  if (!captionLayout) throw new Error('备份缺少字幕设置。');
+  validateCaption(captionLayout);
+  // A malformed optional collection must not silently replace saved data with an empty list.
+  if (b.glossaries !== undefined && (!Array.isArray(b.glossaries?.profiles) || !b.glossaries.profiles.length)) {
+    throw new Error('备份中的场景包无效。');
+  }
+  if (b.vocab !== undefined && !Array.isArray(b.vocab)) throw new Error('备份中的生词本无效。');
   const glossaries = b.glossaries ? normalizeGlossaries(b.glossaries, speechSettings.context) : undefined;
   const vocab = b.vocab ? normalizeVocab(b.vocab) : undefined;
+  if (glossaries && b.glossaries && (glossaries.profiles.length !== b.glossaries.profiles.length ||
+      glossaries.activeId !== b.glossaries.activeId ||
+      b.glossaries.profiles.some((p,i) => typeof p?.name !== 'string' || !p.name.trim() || p.id !== glossaries.profiles[i].id))) {
+    throw new Error('备份中的场景包无效。');
+  }
+  if (vocab && vocab.length !== b.vocab?.length) throw new Error('备份中的生词本无效。');
   return {
     settings: structuredClone(b.settings),
     speechSettings,
@@ -118,7 +134,7 @@ export async function importBackup(
     throw new Error('不支持的备份文件格式或版本。');
   }
   if (parsed.mode === 'redacted') {
-    return { mode: 'redacted', bundle: validateBundle(parsed.bundle) };
+    return { mode: 'redacted', bundle: redactBundle(validateBundle(parsed.bundle)) };
   }
   if (parsed.mode !== 'encrypted' || !parsed.kdf || !parsed.cipher) {
     throw new Error('加密备份文件字段不完整。');

@@ -1,12 +1,12 @@
 import {extractPageMetadata} from './core/page-metadata';
-import {DEFAULT_SETTINGS, LANGUAGES, configFor, isPageStatus, isVideoStatus, migrateDefaultProfile, pageStatusOrIdle, videoStatusOrEmpty, type Settings, type TranslationInput, type TranslationResult,type TranslationObserver} from './core/types';
+import {DEFAULT_SETTINGS, LANGUAGES, configFor, profileReady, isPageStatus, isVideoStatus, migrateDefaultProfile, pageStatusOrIdle, videoStatusOrEmpty, type Settings, type TranslationInput, type TranslationResult,type TranslationObserver} from './core/types';
 import {endpointFor,validateSettings,validateInput} from './core/validation';
 import {Scheduler} from './core/scheduler';
 import {adapterFor,generateNotes,withProviderRetry} from './core/provider';
 import {TranslationCache,cacheKey} from './core/cache';
 import {SharedWork,pruneTabState} from './core/shared';
 import {createSpeechController} from './speech-background';
-import {detectPlayerSite,isSupportedPlayerPage,type PlayerState} from './core/player';
+import {detectPlayerSite,isSupportedPlayerPage,playerVideoKey,type PlayerState} from './core/player';
 import {DEFAULT_CAPTION,captionGeometryPatch,migrateCaption,normalizeCaption,validateCaption,type CaptionLayout} from './core/caption-layout';
 import {streamLiveText,streamSegment} from './core/stream-text';
 import {isLiveSubtitle,isPlainLiveRequest,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
@@ -21,7 +21,19 @@ import {buildSummaryChunks,buildSummaryPrompt,createSession,createTranscriptReco
 const scheduler=new Scheduler(2,2),cache=new TranslationCache();
 const sharedRequests=new SharedWork<TranslationResult>();
 const jobs=new Map<string,{controller:AbortController;tabId:number;frameId:number;taskId:string}>();
-const taskBudget=new Map<string,{chars:number;limit:number}>();
+// Pin page and site-caption jobs to the user's choice, even across MV3 worker restarts.
+// Credentials stay in settings and are never copied to the session records.
+type TaskBinding={profileId:string;target:string;provider:string;documentId?:string};
+function providerIdentity(s:Settings,id:string){
+  const p=s.profiles.find(p=>p.id===id);
+  return p?JSON.stringify([p.type,endpointFor(p.baseUrl).url,p.model]):'';
+}
+function bindTask({profileId,target}:{profileId:string;target:string}):TaskBinding{
+  return {profileId,target,provider:providerIdentity(settings,profileId)};
+}
+type PageBudget=TaskBinding&{chars:number;limit:number};
+const taskBudget=new Map<string,PageBudget>();
+const videoBindings=new Map<number,TaskBinding>();
 const cancelledTasks=new Set<string>();
 let settings:Settings=structuredClone(DEFAULT_SETTINGS);
 let jobHistory:Record<string,{state:string;time:number}>={};
@@ -31,6 +43,7 @@ let transcriptWrites=Promise.resolve();
 let vocabWrites=Promise.resolve();
 let cachePersistTimer:ReturnType<typeof setTimeout>|undefined;
 let transcriptPersistTimer:ReturnType<typeof setTimeout>|undefined;
+let transcriptNotifyTimer:ReturnType<typeof setTimeout>|undefined;
 let transcriptSessions:TranscriptSession[]=[];
 const recordTranscript=createTranscriptRecorder();
 const activeTabTranscript=new Map<number,string>();
@@ -45,19 +58,25 @@ const tabPages=new Map<number,{base:string;documentId?:string}>();
 function rememberPage(tabId:number,url:string,documentId?:string){
   tabPages.set(tabId,{base:url.split('#')[0],documentId});
 }
-function setVideoTab(tabId:number,enabled:boolean,url?:string,documentId?:string){
+function videoSessionState(){
+  return {videoTabs:[...videoTabs],videoBindings:Object.fromEntries(videoBindings)};
+}
+function setVideoTab(tabId:number,enabled:boolean,url?:string,documentId?:string,config?:TaskBinding){
+  if(enabled&&config)videoBindings.set(tabId,{...config,documentId});
+  else videoBindings.delete(tabId);
   if(enabled){
     videoTabs.add(tabId);
     if(url)rememberPage(tabId,url,documentId);
   }else videoTabs.delete(tabId);
-  return write({videoTabs:[...videoTabs]});
+  return write(videoSessionState());
 }
 const write=(values:Record<string,unknown>)=> {storageWrites=storageWrites.catch(()=>{}).then(()=>chrome.storage.session.set(values));return storageWrites;};
 function persistTranscriptSoon(){
   if(transcriptPersistTimer!==undefined)return;
-  transcriptPersistTimer=setTimeout(()=>{transcriptPersistTimer=undefined;void flushTranscriptNow();},1200);
+  transcriptPersistTimer=setTimeout(()=>{void flushTranscriptNow();},1200);
 }
-function flushTranscriptNow(){
+function flushTranscriptNow(force=false){
+  if(!force&&transcriptPersistTimer===undefined)return transcriptWrites;
   if(transcriptPersistTimer!==undefined){clearTimeout(transcriptPersistTimer);transcriptPersistTimer=undefined;}
   const snapshot=structuredClone(transcriptSessions);
   transcriptWrites=transcriptWrites.catch(()=>{}).then(async()=>{
@@ -71,7 +90,11 @@ function flushTranscriptNow(){
   return transcriptWrites;
 }
 function notifyTranscriptUpdated(){
-  void chrome.runtime.sendMessage({type:'transcript:updated'}).catch(()=>{});
+  // A single subtitle batch may append several rows. Request only one panel snapshot.
+  transcriptNotifyTimer??=setTimeout(()=>{
+    transcriptNotifyTimer=undefined;
+    void chrome.runtime.sendMessage({type:'transcript:updated'}).catch(()=>{});
+  },60);
 }
 function currentLicense():LicenseStatus{
   cachedLicense=effectiveLicenseStatus(cachedLicense);
@@ -115,10 +138,13 @@ const initialized=(async()=>{
   await chrome.storage.session.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'});
   const local=await chrome.storage.local.get('settings');
   if(local.settings){try{validateSettings(local.settings);settings=local.settings;if(migrateDefaultProfile(settings))await chrome.storage.local.set({settings});}catch{ /* Keep recoverable defaults if an old configuration is malformed. */ }}
-  const session=await chrome.storage.session.get(['translationCache','jobHistory','taskBudgets','pageContexts','videoTabs']);
-  if(Array.isArray(session.videoTabs))for(const id of session.videoTabs)if(Number.isSafeInteger(id)&&id>=0)videoTabs.add(id);
+  const session=await chrome.storage.session.get(['translationCache','jobHistory','taskBudgets','pageContexts','videoTabs','videoBindings']);
+  if(Array.isArray(session.videoTabs))for(const id of session.videoTabs)if(Number.isSafeInteger(id)&&id>=0){
+    videoTabs.add(id);
+    if(session.videoBindings?.[id])videoBindings.set(id,session.videoBindings[id]);
+  }
   cache.load(session.translationCache??[]);
-  for(const [key,value] of Object.entries(session.taskBudgets??{}))taskBudget.set(key,value as {chars:number;limit:number});
+  for(const [key,value] of Object.entries(session.taskBudgets??{}))taskBudget.set(key,value as PageBudget);
   if(session.pageContexts&&typeof session.pageContexts==='object'){
     for(const [k,v] of Object.entries(session.pageContexts as Record<string,PageContextEntry>)){
       if(k&&v&&typeof v==='object'&&typeof v.name==='string')pageContexts.set(k,v);
@@ -127,8 +153,11 @@ const initialized=(async()=>{
   const history=session.jobHistory??{};jobHistory=history;
   for(const key of Object.keys(history))if(['queued','running'].includes(history[key].state))history[key].state='interrupted';
   await write({jobHistory:history});
-  const selectionDefaults=await chrome.storage.local.get('selectionDefaultsVersion');
-  if(selectionDefaults.selectionDefaultsVersion!==1)await chrome.storage.local.set({selectionDefaultsVersion:1,selectionOrigins:['https://*/*','http://*/*']});
+  const selectionDefaults=await chrome.storage.local.get(['selectionDefaultsVersion','selectionOrigins']);
+  if(selectionDefaults.selectionDefaultsVersion!==1)await chrome.storage.local.set({
+    selectionDefaultsVersion:1,
+    ...(!Array.isArray(selectionDefaults.selectionOrigins)?{selectionOrigins:['https://*/*','http://*/*']}:{})
+  });
   const storedCaption=(await chrome.storage.local.get('captionLayout')).captionLayout;
   const migratedCaption=migrateCaption(storedCaption);
   if(migratedCaption)await chrome.storage.local.set({captionLayout:migratedCaption});
@@ -144,6 +173,7 @@ function getPageContextForUrl(url?:string):PageContextEntry|undefined{
 }
 async function persistPageContexts(){
   await write({pageContexts:Object.fromEntries(pageContexts)});
+  await speech.refreshGlossary();
 }
 async function setPageContext(entry:PageContextEntry){
   pageContexts.delete(entry.pageKey);
@@ -198,7 +228,7 @@ async function generateContextBrief(
   options:{useWiki?:boolean}={}
 ):Promise<{draft:ContextDraft;wiki?:WikiReference;wikiStatus:WikiLookupResult['status']|'disabled'}>{
   const profile=settings.profiles.find(p=>p.id===settings.activeProfileId);
-  if(!profile?.apiKey)throw new Error('请先在设置中配置文字模型 API Key。');
+  if(!profile||!profileReady(profile))throw new Error('请先在设置中配置文字模型 API Key。');
   if(!await chrome.permissions.contains({origins:[endpointFor(profile.baseUrl).permission]}))throw new Error('API 服务尚未获得访问授权，请先在设置中保存配置。');
   let wiki:WikiReference|undefined;
   let wikiStatus:WikiLookupResult['status']|'disabled'='disabled';
@@ -266,11 +296,29 @@ function promoteDraftToPersistent(draft:ContextDraft):Promise<GlossaryStore>{
 const trusted=(sender:chrome.runtime.MessageSender)=> sender.id===chrome.runtime.id && !!sender.url?.startsWith(chrome.runtime.getURL(''));
 let captionWrites=Promise.resolve<unknown>(undefined);
 async function captionLayout():Promise<CaptionLayout>{return normalizeCaption((await chrome.storage.local.get('captionLayout')).captionLayout);}
-function saveCaption(patch:Partial<CaptionLayout>,reset=false){const next=captionWrites.catch(()=>{}).then(async()=>{const s=reset?structuredClone(DEFAULT_CAPTION):{...await captionLayout(),...patch};validateCaption(s);await chrome.storage.local.set({captionLayout:s});const targets=videoTabs.size?[...videoTabs]:(await chrome.tabs.query({active:true})).filter(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??'')).map(t=>t.id!);await Promise.all(targets.map(id=>chrome.tabs.sendMessage(id,{type:'video:layout',layout:s},{frameId:0}).catch(()=>{})));return s;});captionWrites=next;return next;}
+async function broadcastLayout(layout:CaptionLayout){
+  const targets=videoTabs.size?[...videoTabs]:(await chrome.tabs.query({active:true})).filter(t=>t.id!==undefined&&/^https?:\/\//.test(t.url??'')).map(t=>t.id!);
+  await Promise.all(targets.map(id=>chrome.tabs.sendMessage(id,{type:'video:layout',layout},{frameId:0}).catch(()=>{})));
+}
+function saveCaption(patch:Partial<CaptionLayout>,reset=false){
+  const next=captionWrites.catch(()=>{}).then(async()=>{
+    const layout=reset?structuredClone(DEFAULT_CAPTION):{...await captionLayout(),...patch};
+    validateCaption(layout);
+    await chrome.storage.local.set({captionLayout:layout});
+    await broadcastLayout(layout);
+    return layout;
+  });
+  captionWrites=next;
+  return next;
+}
 const speech=createSpeechController({
   ready:initialized,config:safeConfig,serializeGlossary,
   onGlossarySync:store=>{glossaryStore=store;notifyPlayersRefresh();},
-  speechTermsForTab:url=>{const entry=getPageContextForUrl(url);return entry?.enabled?entry.terms:undefined;},
+  speechTermsForTab:url=>{
+    const entry=getPageContextForUrl(url);
+    if(entry)return entry.enabled?entry.terms:'';
+    return glossaryStore.enabled?undefined:'';
+  },
   onTabAttach:(id,url,doc)=>setVideoTab(id,true,url,doc),onTabDetach:id=>setVideoTab(id,false),
   onTranscript:entry=>{
     const record=(tab?:chrome.tabs.Tab)=>appendTranscript({
@@ -280,7 +328,11 @@ const speech=createSpeechController({
     });
     void chrome.tabs.get(entry.tabId).then(record,()=>record());
   },
-  translate:async(input,tabId,observer)=>{const tab=await chrome.tabs.get(tabId);return translate(input,{id:chrome.runtime.id,tab,frameId:0,url:tab.url},observer,true);},
+  translate:async(input,tabId,observer,controller)=>{
+    const tab=await chrome.tabs.get(tabId);
+    controller.signal.throwIfAborted();
+    return translate(input,{id:chrome.runtime.id,tab,frameId:0,url:tab.url},observer,controller);
+  },
   cancel:taskId=>{for(const job of jobs.values())if(job.taskId===taskId)job.controller.abort();}
 });
 const pageSender=(sender:chrome.runtime.MessageSender)=> sender.id===chrome.runtime.id && sender.tab?.id!==undefined && /^https?:\/\//.test(sender.url??'');
@@ -308,45 +360,88 @@ async function safeConfig(profileId?:string){
 async function activeTab(){const [tab]=await chrome.tabs.query({active:true,currentWindow:true});if(tab?.id===undefined||!/^https?:\/\//.test(tab.url??''))throw new Error('此页面无法翻译。请打开普通 HTTP 或 HTTPS 网页。');return tab;}
 async function pageStatus(tabId:number,live:unknown){if(isPageStatus(live))return live;const stored=await chrome.storage.session.get(`page:${tabId}`);return pageStatusOrIdle(undefined,stored[`page:${tabId}`]);}
 async function inject(tabId:number){return chrome.scripting.executeScript({target:{tabId},files:['content.js']});}
+function samePlayerVideo(url:string,current?:string){
+  const site=detectPlayerSite(url);
+  if(!site||!current||detectPlayerSite(current)!==site)return false;
+  const original=new URL(url);
+  if(original.origin!==new URL(current).origin)return false;
+  // Only recognized video paths may ignore a changed time offset or chapter link.
+  if(site==='youtube'&&!((original.pathname==='/watch'&&original.searchParams.get('v'))||/^\/(shorts|live|embed)\/[^/]+/.test(original.pathname)))return false;
+  if(site==='bilibili'&&!/^\/(video\/(?:BV\w+|av\d+)|bangumi\/play\/ep\d+|\d+)(?:\/|$)/i.test(original.pathname))return false;
+  if(site==='twitch'&&!/^\/videos\/\d+/.test(original.pathname))return false;
+  return playerVideoKey(site,url)===playerVideoKey(site,current);
+}
 async function tabAction(action:string,tabId?:number){
   if(!['start','stop','restore','retry','display'].includes(action))throw new Error('不支持的页面操作。');
   const tab=tabId===undefined?await activeTab():await chrome.tabs.get(tabId);
   if(tab.id===undefined||!/^https?:\/\//.test(tab.url??''))throw new Error('此页面无法翻译。');
   const injected=await inject(tab.id);
-  rememberPage(tab.id,tab.url!,injected[0]?.documentId);
-  const config=await safeConfig();
+  const documentId=injected[0]?.documentId;
+  rememberPage(tab.id,tab.url!,documentId);
+  const target=documentId?{documentId}:{frameId:0};
+  const config=configFor(settings);
   if(action==='start'&&!config.ready)throw new Error('请先在设置中填写 API Key 和模型。');
-  if(action==='start'||action==='retry'){
-    for(const [key,job] of jobs)if(job.tabId===tab.id && job.frameId===0 && !job.taskId.startsWith('selection-')&&!job.taskId.startsWith('subtitle-'))job.controller.abort();
-    const taskId=crypto.randomUUID();
-    for(const key of taskBudget.keys())if(key.startsWith(`${tab.id}:0:`))taskBudget.delete(key);
-    taskBudget.set(`${tab.id}:0:${taskId}`,{chars:0,limit:settings.maxPageChars});
+  const prefix=`${tab.id}:0:`;
+  if(action==='retry'){
+    const previous=[...taskBudget].find(([key])=>key.startsWith(prefix));
+    if(!previous||previous[1].documentId!==documentId)throw new Error('翻译任务已失效，请重新开始。');
+    const [key,budget]=previous;
+    if(budget.provider!==providerIdentity(settings,budget.profileId))throw new Error('原模型配置已更改，请重新开始翻译。');
+    // Explicit retries can resend a full failed page, even after repeated provider failures.
+    budget.chars=Math.min(budget.chars,budget.limit);
+    let taskId=key.slice(prefix.length);
+    if(cancelledTasks.has(key)){
+      taskBudget.delete(key);
+      taskId=crypto.randomUUID();
+      taskBudget.set(prefix+taskId,budget);
+    }
     await write({taskBudgets:Object.fromEntries(taskBudget)});
-    return chrome.tabs.sendMessage(tab.id,{type:`page:${action}`,config,taskId},{frameId:0});
+    return chrome.tabs.sendMessage(tab.id,{type:'page:retry',taskId},target);
   }
-  return chrome.tabs.sendMessage(tab.id,{type:`page:${action}`,display:settings.display},{frameId:0});
+  if(action==='start'){
+    for(const job of jobs.values())if(job.tabId===tab.id && job.frameId===0 && taskBudget.has(prefix+job.taskId))job.controller.abort();
+    const taskId=crypto.randomUUID();
+    for(const key of taskBudget.keys())if(key.startsWith(prefix))taskBudget.delete(key);
+    taskBudget.set(prefix+taskId,{...bindTask(config),chars:0,limit:config.maxPageChars,documentId});
+    await write({taskBudgets:Object.fromEntries(taskBudget)});
+    return chrome.tabs.sendMessage(tab.id,{type:'page:start',config,taskId},target);
+  }
+  return chrome.tabs.sendMessage(tab.id,{type:`page:${action}`,display:settings.display},target);
 }
-async function translate(input:TranslationInput,sender:chrome.runtime.MessageSender,observer?:TranslationObserver,internalLive=false){
+async function translate(input:TranslationInput,sender:chrome.runtime.MessageSender,observer?:TranslationObserver,internalLive?:AbortController){
   validateInput(input);const internal=trusted(sender);
   if(internal && !internalLive && input.kind!=='test')throw new Error('无效测试请求。');
   if(!internal && !internalLive){
     if(!pageSender(sender) || input.kind==='test')throw new Error('无效页面请求。');
     if(isLiveSubtitle(input) || input.glossary!==undefined || input.sceneContext!==undefined)throw new Error('页面脚本无权访问实时语音专属通道。');
-    if(input.profileId!==settings.activeProfileId)input={...input,profileId:settings.activeProfileId};
+    if(input.kind==='selection'){
+      if(input.profileId!==settings.activeProfileId)throw new Error('默认模型已更改，请重新点击翻译。');
+    }else{
+      const tabId=sender.tab!.id!;
+      const binding=input.kind==='page'?taskBudget.get(`${tabId}:0:${input.taskId}`):videoBindings.get(tabId);
+      if(sender.frameId!==0||!binding||binding.profileId!==input.profileId||binding.target!==input.target||
+        (binding.documentId&&binding.documentId!==sender.documentId))throw new Error('翻译任务已失效，请重新开始。');
+      if(binding.provider!==providerIdentity(settings,input.profileId))throw new Error('原模型配置已更改，请重新开始翻译。');
+    }
   }
   if(input.kind!=='test'){
     const sc=currentSceneContext(isLiveSubtitle(input)?'live':'general',sender.url??sender.tab?.url);
     if(sc)input={...input,sceneContext:sc};
   }
   const profile=settings.profiles.find(p=>p.id===input.profileId);
-  if(!profile?.apiKey)throw new Error('请先配置 API Key。');
+  if(!profile)throw new Error('原模型配置已删除，请重新开始翻译。');
+  if(!profileReady(profile))throw new Error('请先配置 API Key。');
+  const epoch=cacheEpoch;
   if(!await chrome.permissions.contains({origins:[endpointFor(profile.baseUrl).permission]}))throw new Error('API 服务尚未获得访问授权，请打开设置保存配置。');
+  if(epoch!==cacheEpoch&&!settings.profiles.includes(profile))throw new Error('模型配置已更改，请重试。');
   const tabId=sender.tab?.id??-1,frameId=sender.frameId??0,key=`${tabId}:${frameId}:${input.requestId}`;
   if(cancelledTasks.has(`${tabId}:${frameId}:${input.taskId}`))throw new Error('翻译已取消。');
   if(jobs.has(key))throw new Error('此请求已在处理中。');
   if(jobs.size>=32 || [...jobs.values()].filter(j=>j.tabId===tabId).length>=6)throw new Error('翻译队列已满，请稍后重试。');
   if(!internal&&!internalLive&&frameId===0&&sender.url&&!tabPages.has(tabId))rememberPage(tabId,sender.url,sender.documentId);
-  const controller=new AbortController();jobs.set(key,{controller,tabId,frameId,taskId:input.taskId});
+  const controller=internalLive??new AbortController();
+  controller.signal.throwIfAborted();
+  jobs.set(key,{controller,tabId,frameId,taskId:input.taskId});
   try{
   if(input.kind==='page'){
     const budget=taskBudget.get(`${tabId}:${frameId}:${input.taskId}`);if(!budget)throw new Error('翻译任务已失效，请重新开始。');
@@ -354,11 +449,11 @@ async function translate(input:TranslationInput,sender:chrome.runtime.MessageSen
     if(budget.chars+chars>budget.limit*2)throw new Error('已达到本页请求上限。请调整上限或重新开始。');
     budget.chars+=chars;await write({taskBudgets:Object.fromEntries(taskBudget)});
   }
-  const epoch=cacheEpoch;
-  const lookup=settings.cacheEnabled?await cache.lookupBlocks(profile,input):undefined;
+  const lookup=settings.cacheEnabled&&input.kind!=='test'?await cache.lookupBlocks(profile,input):undefined;
+  controller.signal.throwIfAborted();
   const networkInput=lookup?{...input,blocks:lookup.missing}:input;
     if(!networkInput.blocks.length)return {segments:lookup!.segments,cached:true,usage:{input:0,output:0,estimatedCost:0}};
-  const cachedKey=await cacheKey(profile,networkInput);
+  const cachedKey=lookup&&input.blocks.length===1?lookup.keys[0]:await cacheKey(profile,networkInput);
     recordJob(key,'queued');
     const shared=await sharedRequests.run(`${isLiveSubtitle(input)?'live':'std'}:${epoch}:${cachedKey}${observer?':'+input.requestId:''}`,controller.signal,networkSignal=>scheduler.enqueue(input.kind==='page'?0:input.kind==='subtitle'?10:20,networkSignal,async()=>{
       recordJob(key,'running');
@@ -488,10 +583,11 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     else{
       const current=await speech.statusForTab(tabId);
       if(message.action==='start'){
-        const config=await safeConfig();if(!config.ready)throw new Error('请先在翻译设置中配置 API Key 和模型。');
+        const config=configFor(settings),binding=bindTask(config);
+        if(!config.ready)throw new Error('请先在翻译设置中配置 API Key 和模型。');
         if(['active','connecting'].includes(current.state))await speech.controlTab(tabId,'stop');
         const injected=await chrome.scripting.executeScript({target:{tabId},files:['video.js']});
-        await setVideoTab(tabId,true,sender.url,injected[0]?.documentId);
+        await setVideoTab(tabId,true,sender.url,injected[0]?.documentId,binding);
         await chrome.tabs.sendMessage(tabId,{type:'video:start',config},{frameId:0});
       }else if(!['active','connecting'].includes(current.state)){
         await setVideoTab(tabId,false);
@@ -609,6 +705,11 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     case 'settings:save':return serializeGlossary(async()=>{
       validateSettings(message.settings);await permissionsForProfiles(message.settings);
       const next:Settings=structuredClone(message.settings);
+      await speech.ready;
+      const voiceProfile=speech.activeProfileId();
+      if(voiceProfile&&providerIdentity(settings,voiceProfile)!==providerIdentity(next,voiceProfile)){
+        await speech.stopIfRunning('文字模型配置已更改，请重新开始实时语音。');
+      }
       const {speechSettings}=await chrome.storage.local.get('speechSettings');
       if(speechSettings?.profileId&&!next.profiles.some(p=>p.id===speechSettings.profileId)){
         delete speechSettings.profileId;
@@ -616,20 +717,26 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       }else await chrome.storage.local.set({settings:next});
       settings=next;cacheEpoch++;cache.clear();await flushCacheClear();return true;
     });
-    case 'preferences:save':{
-      const candidate={...settings,target:message.target,display:message.display,activeProfileId:message.profileId};validateSettings(candidate);settings=candidate;await chrome.storage.local.set({settings});return true;
-    }
+    case 'preferences:save':return serializeGlossary(async()=>{
+      const candidate={...settings,target:message.target,display:message.display,activeProfileId:message.profileId};
+      validateSettings(candidate);
+      if(candidate.target===settings.target&&candidate.display===settings.display&&candidate.activeProfileId===settings.activeProfileId)return true;
+      await chrome.storage.local.set({settings:candidate});
+      settings=candidate;
+      return true;
+    });
     case 'tab:action':return tabAction(message.action);
     case 'video:action':{
       if(!['start','stop','display','retry'].includes(message.action))throw new Error('不支持的视频操作。');
       const tab=await activeTab();
-      const config=await safeConfig();if(message.action==='start'&&!config.ready)throw new Error('请先配置 API Key 和模型。');
+      const config=configFor(settings),binding=bindTask(config);
+      if(message.action==='start'&&!config.ready)throw new Error('请先配置 API Key 和模型。');
       await speech.ready;
       if((message.action==='start'||message.action==='stop')&&speech.activeTabId()===tab.id)await speech.controlTab(tab.id!,'stop');
       if(message.action==='display'||(message.action==='start'&&typeof message.bilingual==='boolean'))await saveCaption({showOriginal:message.bilingual!==false});
       const injected=await chrome.scripting.executeScript({target:{tabId:tab.id!},files:['video.js']});
       if(message.action==='stop'){await setVideoTab(tab.id!,false);void flushTranscriptNow();}
-      else if(message.action==='start')await setVideoTab(tab.id!,true,tab.url,injected[0]?.documentId);
+      else if(message.action==='start')await setVideoTab(tab.id!,true,tab.url,injected[0]?.documentId,binding);
       const replied=await chrome.tabs.sendMessage(tab.id!,{type:`video:${message.action}`,config,bilingual:message.bilingual!==false},{frameId:0});
       if(isVideoStatus(replied))return replied;
       try{return videoStatusOrEmpty(await chrome.tabs.sendMessage(tab.id!,{type:'video:get-status'},{frameId:0}));}catch{return videoStatusOrEmpty(undefined);}
@@ -669,28 +776,31 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       const id=String(message.id??'');
       summaryJobs.get(id)?.abort();summaryJobs.delete(id);
       transcriptSessions=transcriptSessions.filter(s=>s.id!==id);
-      await flushTranscriptNow();notifyTranscriptUpdated();
+      await flushTranscriptNow(true);notifyTranscriptUpdated();
       return transcriptSessions;
     }
     case 'transcript:clear':{
       for(const c of summaryJobs.values())c.abort();summaryJobs.clear();
       transcriptSessions=[];activeTabTranscript.clear();
-      await flushTranscriptNow();notifyTranscriptUpdated();
+      await flushTranscriptNow(true);notifyTranscriptUpdated();
       return true;
     }
     case 'transcript:seek':{
-      const timeSec=Math.max(0,Number(message.timeMs||0)/1000);
+      if(!Number.isFinite(message.timeMs)||message.timeMs<0)throw new Error('跳转时间无效。');
+      const timeSec=message.timeMs/1000;
       const url=String(message.url??'').split('#')[0];
       const tabs=await chrome.tabs.query({currentWindow:true});
-      const match=(url?tabs.find(t=>t.id!==undefined&&t.url?.split('#')[0]===url):undefined)??tabs.find(t=>t.active&&t.id!==undefined);
-      if(!match?.id)throw new Error('未找到对应的视频标签页。');
-      try{
-        await chrome.tabs.sendMessage(match.id,{type:'video:seek',timeSec},{frameId:0});
-      }catch{
-        const res=await chrome.scripting.executeScript({target:{tabId:match.id},func:(sec:number)=>{
+      const matches=tabs.filter(t=>t.id!==undefined&&(url?t.url?.split('#')[0]===url:t.active));
+      const match=matches.find(t=>t.active)??matches[0]??tabs.find(t=>t.id!==undefined&&samePlayerVideo(url,t.url));
+      if(match?.id===undefined)throw new Error('未找到对应的视频标签页，请先打开原视频。');
+      const expectedUrl=match.url?.split('#')[0]??url;
+      const handled=await chrome.tabs.sendMessage(match.id,{type:'video:seek',timeSec,expectedUrl},{frameId:0}).catch(()=>false);
+      if(handled!==true){
+        const res=await chrome.scripting.executeScript({target:{tabId:match.id},func:(sec:number,expected:string)=>{
+          if(expected&&location.href.split('#')[0]!==expected)return false;
           const videos=[...document.querySelectorAll('video')].filter(v=>{const r=v.getBoundingClientRect();return r.width>40&&r.height>30;}).sort((a,b)=>{const x=a.getBoundingClientRect(),y=b.getBoundingClientRect();return y.width*y.height-x.width*x.height;});
           if(!videos[0])return false;videos[0].currentTime=sec;return true;
-        },args:[timeSec]}).catch(()=>[]);
+        },args:[timeSec,expectedUrl]}).catch(()=>[]);
         if(!res?.[0]?.result)throw new Error('未在对应页面找到可跳转的视频播放器。');
       }
       return true;
@@ -710,7 +820,7 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
         const session=transcriptSessions.find(s=>s.id===sessionId);
         if(!session||!session.entries.length)throw new Error('当前会话暂无字幕记录，无法生成纪要。');
         const profile=settings.profiles.find(p=>p.id===settings.activeProfileId);
-        if(!profile?.apiKey)throw new Error('请先在设置中配置文字模型 API Key。');
+        if(!profile||!profileReady(profile))throw new Error('请先在设置中配置文字模型 API Key。');
         if(!await chrome.permissions.contains({origins:[endpointFor(profile.baseUrl).permission]}))throw new Error('API 服务尚未获得访问授权，请先在设置中保存配置。');
         const allChunks=buildSummaryChunks(session);
         const truncated=allChunks.length>12;
@@ -821,7 +931,7 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     });
     case 'glossary:delete':return mutateGlossaryAndSpeech(current=>deleteGlossary(current,String(message.id??'')));
     case 'backup:export':{
-      await glossaryWrites.catch(()=>{});
+      await Promise.allSettled([glossaryWrites,captionWrites,vocabWrites]);
       const data=await chrome.storage.local.get(['speechSettings','glossaryStore','vocabItems']);
       const speechSaved=normalizeSpeech((data.speechSettings as SpeechSettings|undefined)??DEFAULT_SPEECH);
       const mode=message.mode==='encrypted'?'encrypted':'redacted';
@@ -849,16 +959,22 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
         const perm=endpointFor(p.baseUrl).permission;
         if(!await chrome.permissions.contains({origins:[perm]}))missingOrigins.push(perm);
       }
-      await chrome.storage.local.set({
-        settings:res.bundle.settings,
-        speechSettings:speechNext,
-        captionLayout:res.bundle.captionLayout,
-        ...(importedGlossaries?{glossaryStore:importedGlossaries}:{}),
-        ...(res.bundle.vocab?{vocabItems:res.bundle.vocab}:{})
+      const imported=Promise.allSettled([captionWrites,vocabWrites]).then(async()=>{
+        await chrome.storage.local.set({
+          settings:res.bundle.settings,
+          speechSettings:speechNext,
+          captionLayout:res.bundle.captionLayout,
+          ...(importedGlossaries?{glossaryStore:importedGlossaries}:{}),
+          ...(res.bundle.vocab?{vocabItems:res.bundle.vocab}:{})
+        });
+        settings=res.bundle.settings;
+        if(importedGlossaries)glossaryStore=importedGlossaries;
+        cacheEpoch++;cache.clear();
+        if(res.bundle.vocab)void chrome.runtime.sendMessage({type:'vocab:updated'}).catch(()=>{});
+        await Promise.all([flushCacheClear(),broadcastLayout(res.bundle.captionLayout)]);
       });
-      settings=res.bundle.settings;
-      if(importedGlossaries)glossaryStore=importedGlossaries;
-      cacheEpoch++;cache.clear();await flushCacheClear();
+      captionWrites=vocabWrites=imported;
+      await imported;
       await speech.refreshGlossary();
       notifyPlayersRefresh();
       return {mode:res.mode,profiles:settings.profiles.length,vocabCount:res.bundle.vocab?.length??0,missingOrigins:[...new Set(missingOrigins)]};
@@ -918,12 +1034,13 @@ function clearTabState(tabId:number,closed=false){
   tabPages.delete(tabId);
   if(activeTabTranscript.delete(tabId))void flushTranscriptNow();
   const wasVideo=videoTabs.has(tabId);
+  videoBindings.delete(tabId);
   // Only the speech controller owns live cancellation during refresh/resume.
   const prunable=closed?jobs:new Map([...jobs].filter(([,job])=>job.tabId===tabId&&!job.taskId.startsWith('subtitle-live-')));
   const {budgetsChanged}=pruneTabState(tabId,{videoTabs,taskBudget,cancelledTasks,jobs:prunable});
   storageWrites=storageWrites.catch(()=>{}).then(()=>chrome.storage.session.remove('page:'+tabId));
   if(wasVideo||budgetsChanged)return write({
-    ...(wasVideo?{videoTabs:[...videoTabs]}:{}),
+    ...(wasVideo?videoSessionState():{}),
     ...(budgetsChanged?{taskBudgets:Object.fromEntries(taskBudget)}:{})
   });
   return storageWrites;

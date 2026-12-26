@@ -7,8 +7,9 @@ import {coalesceShortPieces} from '../src/core/utterances.ts';
 import {createSession,createTranscriptRecorder,enforceTranscriptBudget,recordTranscriptEntry,exportSRT,exportVTT} from '../src/core/transcript.ts';
 import {parseLivePlainText,streamLiveText} from '../src/core/stream-text.ts';
 import {extractPageMetadata} from '../src/core/page-metadata.ts';
-import {decodeHtmlEntities,enrichYouTubeTracks,parseYouTubeTimedText,readTimedText,withVttFormat} from '../src/core/youtube-subtitles.ts';
-import {CAPTION_SELECTORS,PLAYER_CONTROL_BARS,readSiteCaptionLines} from '../src/core/player.ts';
+import {decodeHtmlEntities,enrichYouTubeTracks,parseYouTubeTimedText,readTimedText,selectYouTubeTrack,timelineWindow,withVttFormat} from '../src/core/youtube-subtitles.ts';
+import {CAPTION_SELECTORS,PLAYER_CONTROL_BARS,playerVideoKey,readSiteCaptionLines,seekVideo} from '../src/core/player.ts';
+import {nativeCueIndices,NativeCaptionText,subtitleText,YouTubeCaptionTracker} from '../src/core/subtitles.ts';
 import {generateNotes} from '../src/core/provider.ts';
 import {DEFAULT_SETTINGS} from '../src/core/types.ts';
 
@@ -112,6 +113,157 @@ test('bounded timedtext reads accept split UTF-8, stop at the character cap, and
   await assert.rejects(readTimedText(new ReadableStream(),AbortSignal.abort()),{name:'AbortError'});
 });
 
+test('aborting a pending timedtext read releases the reader without a subsequent chunk',async()=>{
+  const controller=new AbortController();
+  let cancelled=false;
+  const stream=new ReadableStream<Uint8Array>({cancel(){cancelled=true;}});
+  const read=readTimedText(stream,controller.signal);
+  controller.abort();
+  await assert.rejects(read,{name:'AbortError'});
+  assert.equal(cancelled,true);
+  assert.equal(stream.locked,false);
+});
+
+test('seek requires an attached video, a finite position, and a successful media operation',()=>{
+  const video={isConnected:true,currentTime:3} as HTMLVideoElement;
+  assert.equal(seekVideo(undefined,2),false);
+  assert.equal(seekVideo(video,NaN),false);
+  assert.equal(seekVideo(video,Infinity),false);
+  assert.equal(video.currentTime,3);
+  assert.equal(seekVideo(video,9.25),true);
+  assert.equal(video.currentTime,9.25);
+  assert.equal(seekVideo({...video,isConnected:false} as HTMLVideoElement,5),false);
+  Object.defineProperty(video,'currentTime',{set(){throw new Error('unavailable');}});
+  assert.equal(seekVideo(video,5),false);
+});
+
+test('YouTube video identity survives chapter links and rejects a previous SPA track',()=>{
+  const base='https://www.youtube.com/';
+  for(const path of ['watch?v=new&t=30#chapter','shorts/new?x=1','live/new','embed/new']){
+    assert.equal(playerVideoKey('youtube',base+path),'new');
+  }
+  const stale={baseUrl:base+'api/timedtext?v=old',languageCode:'ja',vssId:'.ja'};
+  const fresh={baseUrl:base+'api/timedtext?v=new',languageCode:'en'};
+  assert.equal(selectYouTubeTrack([stale],undefined,'zh-Hans','new'),undefined);
+  assert.equal(selectYouTubeTrack([stale,fresh],{vssId:'.ja'},'zh-Hans','new'),fresh);
+  assert.notEqual(playerVideoKey('bilibili','https://www.bilibili.com/video/x?p=2'),playerVideoKey('bilibili','https://www.bilibili.com/video/x'));
+});
+
+test('simultaneous timedtext lines remain visible after their first frame and end at the next group',()=>{
+  const cues=parseYouTubeTimedText(JSON.stringify({events:[
+    {tStartMs:1000,dDurationMs:5000,segs:[{utf8:'one'}]},
+    {tStartMs:1000,dDurationMs:2000,segs:[{utf8:'two'}]},
+    {tStartMs:2500,dDurationMs:1000,segs:[{utf8:'three'}]}
+  ]}));
+  assert.deepEqual(cues.map(c=>c.end),[2.5,2.5,3.5]);
+  assert.deepEqual(timelineWindow(cues,0,0.5),[]);
+  for(const time of [1,1.01,2.49])assert.deepEqual(timelineWindow(cues,time,2.49).map(c=>c.text),['one','two']);
+  assert.deepEqual(timelineWindow(cues,2.5,10).map(c=>c.text),['three']);
+  assert.deepEqual(timelineWindow(cues,3.5,10),[]);
+});
+
+test('native cue markup parses once across ticks and refreshes on in-place edits',()=>{
+  const cache=new NativeCaptionText();
+  let reads=0;
+  const cue={text:'<b>One</b>',getCueAsHTML(){reads++;return {textContent:reads===1?'One':'Two'};}} as unknown as VTTCue;
+  for(let tick=0;tick<100;tick++)assert.equal(cache.read(cue),'One');
+  assert.equal(reads,1);
+  cue.text='Two';
+  assert.equal(cache.read(cue),'Two');
+  cache.clear();cache.read(cue);
+  assert.equal(reads,3);
+  assert.equal(subtitleText('a'.repeat(1999)+'😀'),'a'.repeat(1999));
+});
+
+test('native captions keep track order when active cues with equal starts move behind the lookahead',()=>{
+  const cues=[{startTime:1,endTime:6},{startTime:1,endTime:5},{startTime:4,endTime:7}];
+  for(const time of [1,1.2,3.9,4.1]){
+    const active=cues.filter(c=>c.startTime<=time&&c.endTime>time);
+    assert.deepEqual(nativeCueIndices(cues,active,time,10),[0,1,2]);
+  }
+  assert.deepEqual(nativeCueIndices(cues,[cues[0],cues[2]],5.1,10),[0,2]);
+});
+
+test('a short word inside another word is not a translated rolling prefix',()=>{
+  const tracker=new YouTubeCaptionTracker();
+  tracker.update(['No'],0);
+  tracker.applyTranslations([{source:'No',translation:'不'}],300);
+  tracker.update(['Now'],400);
+  assert.equal(tracker.display().translation,'');
+  assert.deepEqual(tracker.readyToTranslate(699),[]);
+  assert.equal(tracker.readyToTranslate(700)[0].text,'Now');
+  tracker.update(['No'],800);
+  tracker.update(['No way'],900);
+  assert.equal(tracker.display().translation,'不');
+  assert.deepEqual(tracker.readyToTranslate(1200),[]);
+  tracker.markDispatched('stream','No');
+  tracker.update(['Now'],1300);
+  assert.equal(tracker.progress('stream','不'),false);
+});
+
+test('a later cached line records once, without duplicating a redraw or a rewind',()=>{
+  const tracker=new YouTubeCaptionTracker(),rows:unknown[][]=[];
+  const show=(lines:string[],time:number)=>tracker.update(lines,time,time,(...row)=>rows.push(row));
+  show(['Hi.'],0);
+  tracker.applyTranslations([{source:'Hi.',translation:'你好。'}],200);
+  show(['Hi.'],5100);
+  show([],5200);show(['Hi.'],5300);
+  assert.deepEqual(rows,[]);
+  show([],5400);show(['Hi.'],10100);show(['Hi.'],10300);
+  assert.deepEqual(tracker.readyToTranslate(10300),[]);
+  assert.deepEqual(rows,[['Hi.','你好。',10100]]);
+  tracker.seek();
+  show(['Hi.'],100);show([],500);show(['Hi.'],10100);
+  assert.equal(rows.length,1);
+});
+
+test('visible captions use first appearance time, drop unrelated streams, and isolate seek context',()=>{
+  const tracker=new YouTubeCaptionTracker();
+  tracker.update(['We are running'],100,700);
+  tracker.update(['We are running'],400,1000);
+  assert.equal(tracker.mediaStart('We are running'),700);
+  tracker.markDispatched('request','We are running');
+  tracker.update(['We are running late'],500,1100);
+  assert.equal(tracker.progress('request','正要'),true);
+  assert.equal(tracker.streamText,'正要');
+  tracker.update(['We are here.'],600,1200);
+  assert.equal(tracker.streamText,'');
+  assert.equal(tracker.progress('request','旧译文'),false);
+  tracker.applyTranslations([{source:'We are running',translation:'正在跑'}],650);
+  assert.equal(tracker.display().translation,'');
+  tracker.applyTranslations([{source:'We are here.',translation:'我们到了。'}],680);
+  const stable=tracker.display();
+  tracker.update(['We are here.'],700,1300);
+  assert.equal(tracker.display(),stable);
+  tracker.update(['A new sentence.'],800,1400);
+  tracker.markDispatched('second','A new sentence.');
+  tracker.progress('second','新');
+  tracker.seek();
+  assert.equal(tracker.progress('second','新内容'),false);
+  tracker.update(['Unrelated.'],900,10100);
+  assert.deepEqual(tracker.readyToTranslate(1100),[{text:'Unrelated.',context:''}]);
+  tracker.update(['We are here.'],1200,10400);
+  assert.equal(tracker.display().translation,'我们到了。');
+  assert.equal(tracker.mediaStart('We are here.'),10400);
+  tracker.update(['We are here. And'],1400,10600);
+  assert.equal(tracker.display().translation,'我们到了。');
+});
+
+test('a disappearing caption cannot display a delayed stream and batches stay within the subtitle limit',()=>{
+  const tracker=new YouTubeCaptionTracker();
+  tracker.update(['Visible.'],0);
+  tracker.markDispatched('id','Visible.');
+  tracker.update([],200);
+  assert.equal(tracker.progress('id','将要消失'),false);
+  assert.equal(tracker.streamText,'');
+  const lines=Array.from({length:9},(_,i)=>String(i).repeat(1999)+'.');
+  tracker.update([lines[0],lines[1],...lines],250);
+  const batch=tracker.readyToTranslate(450);
+  assert.deepEqual(batch.map(b=>b.text),lines.slice(0,6));
+  tracker.applyTranslations(batch.map(({text})=>({source:text,translation:'译文'})),500);
+  assert.deepEqual(tracker.readyToTranslate(550).map(b=>b.text),lines.slice(6));
+});
+
 test('rolling cues, seeks, equal starts and late revisions keep sequence and both exports ordered',()=>{
   const s=createSession({sourceType:'track'});
   for(const [id,startMs] of [['c',5000],['a',1000],['d',5050],['b',2000],['e',5050],['b',2000]] as const){
@@ -206,4 +358,33 @@ test('worker recorder maintains the byte bound without rescanning earlier cues a
   assert.ok(Buffer.byteLength(JSON.stringify(list))<=5000);
   list=append(list,active,{id:'new',startMs:101000,source:'c',translation:'d'},5000);
   assert.ok(Buffer.byteLength(JSON.stringify(list))<=5000);
+});
+
+test('long timelines reuse measured bytes and evict at the same boundary as full JSON after revisions and seeks',()=>{
+  const record=createTranscriptRecorder(),session=createSession({id:'current',sourceType:'track',now:1});
+  const older=createSession({id:'older',sourceType:'track',now:0});
+  let list=[session,older];
+  for(let i=0;i<250;i++){
+    list=record(list,session,{id:'c'+i,startMs:i*100,source:'a'.repeat(32),translation:'译',now:i},60000);
+  }
+  assert.equal(list.length,2);
+  let reads=0;
+  const first=session.entries[0],source=first.source;
+  Object.defineProperty(first,'source',{enumerable:true,configurable:true,get(){reads++;return source;}});
+  for(let i=250;i<270;i++)list=record(list,session,{id:'c'+i,startMs:i*100,source:'a',translation:'b',now:i},60000);
+  assert.equal(reads,0,'normal appends should not rescan the first cue after measuring');
+  Object.defineProperty(first,'source',{enumerable:true,writable:true,value:source});
+  for(const [i,change] of [
+    {id:'c15',startMs:1500,source:'\u0001'.repeat(15),translation:'测试🌻'},
+    {id:'seek',startMs:900,source:'reordered',translation:'"\ud800'},
+    {id:'last',startMs:27000,source:'test',translation:'\nend'},
+    {id:'last',startMs:27000,source:'test',translation:'updated'}
+  ].entries()){
+    const expected=structuredClone(list),item={...change,now:1000+i};
+    recordTranscriptEntry(expected[0],item);
+    const budget=Buffer.byteLength(JSON.stringify(expected))-(i===3?1:0);
+    list=record(list,session,item,budget);
+    assert.deepEqual(list,enforceTranscriptBudget(expected,budget));
+  }
+  assert.equal(list.length,1);
 });

@@ -5,6 +5,13 @@ dist/
 artifacts/
 *.zip
 *.log
+.env
+.env.*
+.dev.vars*
+*.pem
+*.key
+*.sitranslate
+si-translate-config-redacted.json
 scratch/
 server/wrangler.toml
 server/.wrangler/

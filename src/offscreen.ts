@@ -1,10 +1,11 @@
-import {pcm16,type SpeechSettings,type SpeechUsage} from './core/speech';
+import {clipSpeechContextForModel,pcm16,type SpeechSettings,type SpeechUsage} from './core/speech';
 import {speechProtocol,type SpeechProtocol} from './core/speech-protocol';
 import {AudioClock} from './core/audio-clock';
-import {AudioPreroll} from './core/audio-preroll';
+import {AudioPreroll,PREROLL_SAMPLE_RATE} from './core/audio-preroll';
 let stream:MediaStream|undefined,audio:AudioContext|undefined,monitor:AudioContext|undefined,socket:WebSocket|undefined,processor:AudioWorkletNode|undefined;
 let sessionId='',generation=0,timer:ReturnType<typeof setInterval>|undefined,connectTimer:ReturnType<typeof setTimeout>|undefined;
-let bytes=0,seconds=0,lastSound=0,ready=false,retries=0,settings:SpeechSettings,testing=false;
+let bytes=0,capturedSamples=0,lastSound=0,ready=false,retries=0,settings:SpeechSettings,testing=false;
+let retryTimer:ReturnType<typeof setTimeout>|undefined;
 let connectedAt=0,recognitionId='',suspended=false;
 let protocol:SpeechProtocol|undefined,asrUsage:SpeechUsage|undefined;
 const audioClock=new AudioClock(),preroll=new AudioPreroll();
@@ -16,16 +17,33 @@ function sendSamples(samples:Float32Array,at=Date.now()){
   const data=pcm16(samples),frame=protocol.audio(data);audioClock.upload(samples.length,at);
   if(frame instanceof Uint8Array)socket.send(frame as Uint8Array<ArrayBuffer>);else send(frame);bytes+=data.length;return true;
 }
-function flushPreroll(){for(const frame of preroll.drain())if(!sendSamples(frame.samples,frame.at))return false;return true;}
+function flushPreroll(){
+  // The ASR clock starts at the first uploaded sample, after any discarded or suspended audio.
+  let firstSample=capturedSamples;
+  for(const frame of preroll.drain()){
+    if(!sendSamples(frame.samples,frame.at))return;
+    firstSample-=frame.samples.length;
+  }
+  return Math.round(firstSample*1000/PREROLL_SAMPLE_RATE);
+}
 function disconnectRecognition(){
   ready=false;preroll.clear();audioClock.reset();if(connectTimer)clearTimeout(connectTimer);connectTimer=undefined;
-  const old=socket;socket=undefined;if(old){old.onclose=null;old.onerror=null;old.onmessage=null;if(old.readyState===WebSocket.OPEN&&protocol)old.send(JSON.stringify(protocol.finish));old.close();}protocol=undefined;
+  if(retryTimer)clearTimeout(retryTimer);retryTimer=undefined;
+  const old=socket;socket=undefined;
+  if(old){
+    old.onopen=null;old.onclose=null;old.onerror=null;old.onmessage=null;
+    try{if(old.readyState===WebSocket.OPEN&&protocol)old.send(JSON.stringify(protocol.finish));}catch{ /* Connection already lost. */ }
+    old.close();
+  }
+  protocol=undefined;
   processor?.port.postMessage({reset:true});
 }
 async function cleanup(){generation++;suspended=true;disconnectRecognition();if(timer)clearInterval(timer);timer=undefined;
   if(processor){processor.port.onmessage=null;processor.disconnect();processor=undefined;}
   stream?.getTracks().forEach(t=>t.stop());stream=undefined;
-  await audio?.close().catch(()=>{});audio=undefined;await monitor?.close().catch(()=>{});monitor=undefined;
+  const previousAudio=audio,previousMonitor=monitor;
+  audio=undefined;monitor=undefined;
+  await Promise.all([previousAudio?.close().catch(()=>{}),previousMonitor?.close().catch(()=>{})]);
 }
 async function fail(message:string){void notify('speech:failed',{message});await cleanup();}
 function connect(run:number){
@@ -38,7 +56,12 @@ function connect(run:number){
     if(event.data.length>64000){void fail('语音服务返回数据过大，已停止。');return;}
     let data:any;try{data=JSON.parse(event.data);}catch{void fail('语音服务返回了无效响应。');return;}
     for(const result of adapter.parse(data)){
-      if(result.kind==='ready'){if(connectTimer)clearTimeout(connectTimer);connectTimer=undefined;if(!flushPreroll()||run!==generation)return;ready=true;connectedAt=Date.now();void notify('speech:ready',{testing});}
+      if(result.kind==='ready'&&!ready){
+        if(connectTimer)clearTimeout(connectTimer);connectTimer=undefined;
+        const captureOffsetMs=flushPreroll();
+        if(captureOffsetMs===undefined||run!==generation)return;
+        ready=true;connectedAt=Date.now();void notify('speech:ready',{testing,captureOffsetMs});
+      }
       if(result.kind==='failed'){void fail('百炼拒绝了语音请求。请检查 Key 所属地域、业务空间、余额、模型开通和识别参数。');return;}
       if(result.kind==='finished'){void fail('语音服务任务已结束，请点击开始重新连接。');return;}
       if(result.kind==='warning')void notify('speech:warning',{message:'一段语音识别失败，继续识别后续内容。'});
@@ -57,34 +80,50 @@ function connect(run:number){
       retries++;
       const delayMs=Math.min(8000,1000*2**(retries-1));
       void notify('speech:warning',{reconnecting:true,message:`语音连接中断，正在重连（${retries}/${maxRetries}）；就绪后只补最近约 2 秒。`});
-      setTimeout(()=>{if(socket===ws)connect(run);},delayMs);
+      retryTimer=setTimeout(()=>{retryTimer=undefined;if(socket===ws)connect(run);},delayMs);
     }else void fail('语音连接失败或已断开。请检查百炼地域、Key、余额或网络，再点击开始。');
   };
 }
 async function start(m:any){
-  await cleanup();sessionId=m.sessionId;recognitionId=m.recognitionId??'';suspended=false;settings=m.settings;testing=!!m.testing;bytes=0;seconds=0;lastSound=0;retries=0;asrUsage=undefined;const run=generation;
+  const run=generation+1;
+  await cleanup();
+  if(run!==generation)return;
+  sessionId=m.sessionId;recognitionId=m.recognitionId??'';suspended=false;settings=m.settings;testing=!!m.testing;bytes=0;capturedSamples=0;lastSound=0;retries=0;asrUsage=undefined;
   if(!testing){
-    try{stream=await navigator.mediaDevices.getUserMedia({audio:{mandatory:{chromeMediaSource:'tab',chromeMediaSourceId:m.streamId}} as MediaTrackConstraints,video:false});
-      if(run!==generation){stream.getTracks().forEach(t=>t.stop());return;}
-      audio=new AudioContext({sampleRate:16000});await audio.resume();
-      monitor=new AudioContext();await monitor.resume();monitor.createMediaStreamSource(stream).connect(monitor.destination); // Preserve original playback at the device sample rate.
+    try{
+      const captured=await navigator.mediaDevices.getUserMedia({audio:{mandatory:{chromeMediaSource:'tab',chromeMediaSourceId:m.streamId}} as MediaTrackConstraints,video:false});
+      if(run!==generation){captured.getTracks().forEach(t=>t.stop());return;}
+      stream=captured;
+      audio=new AudioContext({sampleRate:PREROLL_SAMPLE_RATE});await audio.resume();if(run!==generation)return;
+      monitor=new AudioContext();await monitor.resume();if(run!==generation)return;
+      monitor.createMediaStreamSource(stream).connect(monitor.destination); // Preserve original playback at the device sample rate.
       const source=audio.createMediaStreamSource(stream);
       await audio.audioWorklet.addModule(chrome.runtime.getURL('audio-worklet.js'));if(run!==generation)return;
       processor=new AudioWorkletNode(audio,'si-pcm');const silent=audio.createGain();silent.gain.value=0;source.connect(processor);processor.connect(silent);silent.connect(audio.destination);
-      processor.port.onmessage=event=>{if(run!==generation)return;const samples=event.data as Float32Array;seconds+=samples.length/16000;
-        if(samples.some(v=>Math.abs(v)>0.002))lastSound=seconds;
+      processor.port.onmessage=event=>{if(run!==generation)return;const samples=event.data as Float32Array;capturedSamples+=samples.length;
+        if(samples.some(v=>Math.abs(v)>0.002))lastSound=capturedSamples;
         if(suspended)return;
         if(ready&&socket?.readyState===WebSocket.OPEN){sendSamples(samples);return;}
         if(!ready)preroll.push(samples);
       };
       for(const track of stream.getTracks())track.onended=()=>{if(run===generation)void fail('标签页音频采集已结束，请重新开启。');};
-    }catch{await fail('无法采集标签页声音。请重新加载扩展、刷新直播页，播放视频后从工具栏点击开始。');return;}
+    }catch{if(run===generation)await fail('无法采集标签页声音。请重新加载扩展、刷新直播页，播放视频后从工具栏点击开始。');return;}
   }
   if(run!==generation)return;connect(run);
-  timer=setInterval(()=>{if(run===generation){const hasAudio=seconds-lastSound<5&&lastSound>0;const silentSeconds=hasAudio?0:Math.floor(lastSound>0?seconds-lastSound:seconds);void notify('speech:health',{seconds:Math.floor(seconds),sentBytes:bytes,hasAudio,silentSeconds,asrUsage});}},1000);
+  timer=setInterval(()=>{
+    if(run!==generation)return;
+    const seconds=Math.floor(capturedSamples/PREROLL_SAMPLE_RATE);
+    const elapsed=Math.floor((capturedSamples-lastSound)/PREROLL_SAMPLE_RATE);
+    const hasAudio=elapsed<5&&lastSound>0;
+    void notify('speech:health',{seconds,sentBytes:bytes,hasAudio,silentSeconds:hasAudio?0:elapsed,asrUsage});
+  },1000);
 }
 chrome.runtime.onMessage.addListener((m,sender,respond)=>{
   if(m?.target!=='speech-offscreen'||sender.id!==chrome.runtime.id)return;
+  if(m.action==='context'&&m.sessionId===sessionId&&typeof m.context==='string'&&settings){
+    settings={...settings,context:clipSpeechContextForModel(m.context,settings.model)};
+    respond({ok:true});return;
+  }
   if(m.action==='suspend'&&m.sessionId===sessionId){suspended=true;recognitionId=m.recognitionId;disconnectRecognition();respond({ok:true});return;}
   if(m.action==='resume'&&m.sessionId===sessionId&&m.recognitionId===recognitionId){if(suspended){processor?.port.postMessage({reset:true});suspended=false;retries=0;connect(generation);}respond({ok:true});return;}
   if(m.action==='stop'){void cleanup().then(()=>respond({ok:true}));return true;}

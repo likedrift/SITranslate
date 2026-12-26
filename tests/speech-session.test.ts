@@ -101,6 +101,71 @@ describe('live translation session',{concurrency:1},()=>{
     for(const action of ['start','stop','toggle'] as const)await assert.rejects(speech.controlTab(8,action),/其他标签页/);
     await speech.controlTab(7,'start');assert.equal((await speech.route({type:'speech:status'},ui) as typeof IDLE_SPEECH).sessionId,'sess');
   });
+  test('new uploads account for discarded reconnect audio and legacy end-only speech timing',async()=>{
+    const entries:any[]=[],session=activeSession();
+    installChrome(session,speechLocal(),[]);
+    const speech=createSpeechController({
+      ready:Promise.resolve(),config:async()=>session.speechConfig as never,cancel(){},
+      onTranscript:entry=>entries.push(entry),translate:translating([],[],async()=>{})
+    });
+    const event=(type:string,extra={})=>speech.route({type,sessionId:'sess',...extra},offscreen);
+    await event('speech:warning',{reconnecting:true,message:'正在重连'});
+    await event('speech:health',{seconds:16,silentSeconds:16,hasAudio:false});
+    assert.equal((await speech.route({type:'speech:status'},ui) as any).message,'正在重连');
+    await event('speech:ready',{captureOffsetMs:14200});
+    await event('speech:ready',{captureOffsetMs:15600});
+    await event('speech:health',{seconds:19,silentSeconds:19,hasAudio:false});
+    assert.match((await speech.route({type:'speech:status'},ui) as any).message,/未检测到声音/);
+    await event('speech:health',{seconds:20,hasAudio:true});
+    assert.doesNotMatch((await speech.route({type:'speech:status'},ui) as any).message,/未检测到声音/);
+    await speech.route({...transcript('first','最初です。'),beginMs:100,endMs:1100},offscreen);
+    await speech.route({...transcript('second','次の文です。'),endMs:3600},offscreen);
+    await drain([]);
+    assert.deepEqual(entries.map(e=>[e.startMs,e.endMs]),[[14300,15300],[15800,17800]]);
+  });
+  test('worker recovery and term refresh respect page overrides and explicit opt-out',async()=>{
+    const local=speechLocal(),session=activeSession(),inputs:TranslationInput[]=[];
+    Object.assign(session.speechState,{pageUrl:'https://example.test/watch'});
+    Object.assign(local.speechSettings,{context:'全局术语'});
+    installChrome(session,local,[]);
+    const commands:any[]=[];
+    Object.assign(chrome.runtime,{sendMessage:async(message:any)=>{commands.push(message);return {ok:true};}});
+    let terms:string|undefined='页面术语';
+    const speech=createSpeechController({
+      ready:Promise.resolve(),config:async()=>session.speechConfig as never,cancel(){},
+      speechTermsForTab:url=>{assert.equal(url,'https://example.test/watch');return terms;},
+      translate:async input=>{inputs.push(input);return {segments:[{id:'live',text:'译文'}],cached:false,usage:{input:1,output:1,estimatedCost:0}};}
+    });
+    await speech.route(transcript('a','第一句。'),offscreen);await drain([]);
+    terms='';await speech.refreshGlossary();
+    await speech.route(transcript('b','第二句。'),offscreen);await drain([]);
+    assert.equal((await speech.route({type:'speech:diagnostics'},ui) as any).settings.terms,false);
+    terms=undefined;await speech.refreshGlossary();
+    await speech.route(transcript('c','第三句。'),offscreen);await drain([]);
+    assert.deepEqual(inputs.map(input=>input.glossary),['页面术语',undefined,'全局术语']);
+    await speech.refreshGlossary();
+    assert.deepEqual(commands.map(m=>[m.action,m.sessionId,m.context]),[['context','sess',''],['context','sess','全局术语']]);
+  });
+  test('a connection-only test does not send disabled glossary terms or the speech credential to the offscreen page',async()=>{
+    const local=speechLocal(),commands:any[]=[];
+    Object.assign(local.speechSettings,{context:'全局术语'});
+    installChrome({},local,[]);
+    Object.assign(chrome.runtime,{getContexts:async()=>[],sendMessage:async(m:any)=>{commands.push(m);return {ok:true};}});
+    Object.assign(chrome.tabs,{query:async()=>[{id:7,url:'https://example.test/'}]});
+    Object.assign(chrome,{
+      action:{setBadgeText:async()=>{}},offscreen:{Reason:{USER_MEDIA:'USER_MEDIA'},createDocument:async()=>{}},
+      declarativeNetRequest:{updateSessionRules:async()=>{}}
+    });
+    const speech=createSpeechController({
+      ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+      speechTermsForTab:url=>{assert.equal(url,undefined);return '';},
+      translate:async()=>{throw new Error('no translation during test');}
+    });
+    await speech.route({type:'speech:test'},ui);
+    assert.equal(commands.length,1);assert.equal(commands[0].action,'start');assert.equal(commands[0].testing,true);
+    assert.equal(commands[0].settings.context,'');assert.equal(commands[0].settings.apiKey,'');
+    assert.equal(local.speechSettings.context,'全局术语');
+  });
   test('a completed timed prefix is never retranslated or merged into its later suffix',async()=>{
     const captions:Record<string,unknown>[]=[],jobs:Promise<unknown>[]=[],seen:string[]=[];
     installChrome(activeSession(),speechLocal(),captions);const clock=installClock(1_700_000_000_000),hold=deferred();
@@ -496,6 +561,32 @@ describe('live translation session',{concurrency:1},()=>{
       const continued=await speech.route({type:'speech:status'},ui) as {state:string;message:string};
       assert.equal(continued.state,'active');
       assert.equal(continued.message,'正在识别并翻译标签页声音。');
+    }finally{first.resolve();clock.restore();}
+  });
+  test('one timed-out sentence cannot cancel parallel results or discard fresh queued speech',async()=>{
+    const captions:Record<string,unknown>[]=[],controllers:AbortController[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
+    installChrome(activeSession(),speechLocal(),captions);
+    const clock=installClock(1_700_000_000_000),first=deferred();
+    const request=translating(seen,jobs,async index=>{if(index===1)await first.promise;});
+    const speech=createSpeechController({
+      ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){assert.fail('the session must keep running');},
+      translate:(input,tab,observer,controller)=>{controllers.push(controller);return request(input,tab,observer);}
+    });
+    try{
+      await speech.route(transcript('slow','超时。'),offscreen);
+      clock.advance(9000);
+      await speech.route(transcript('ready','已完成。'),offscreen);
+      await speech.route(transcript('queued','新内容。'),offscreen);
+      await drain([]);
+      assert.deepEqual(seen,['超时。','已完成。']);
+      clock.advance(3000);await drain([]);
+      assert.deepEqual(controllers.map(c=>c.signal.aborted),[true,false,false]);
+      first.resolve();await drain(jobs);
+      assert.deepEqual(captions.filter(m=>m.translation&&!m.partial).map(m=>m.source),['已完成。','新内容。']);
+      assert.ok(!captions.some(m=>m.translation&&m.source==='超时。'));
+      const report=await speech.route({type:'speech:diagnostics'},ui) as any;
+      assert.equal(report.outcomes.failed,1);assert.equal(report.outcomes.completed,2);
+      assert.equal(report.outcomes.skipped,0);
     }finally{first.resolve();clock.restore();}
   });
   test('a rate limit waits out the backoff before the next live request and keeps recognition running',async()=>{

@@ -37,28 +37,92 @@ export function systemPrompt(input: Pick<TranslationInput, 'kind' | 'taskId' | '
   return `${base}${clause}${sceneClause}\nTarget language: ${language} (${input.target}).`;
 }
 
+function checkProviderError(item:any){
+  if(!item?.error)return;
+  if(isRateLimitPayload(0,item.error))throw new RateLimitError();
+  throw new ProviderError('模型服务返回错误，请检查模型与配置。');
+}
+function completionFromJson(text:string){
+  let raw:any;
+  try{raw=JSON.parse(text);}catch{throw new ProviderError('模型返回的响应不是有效 JSON。');}
+  checkProviderError(raw);
+  const choice=raw?.choices?.[0],content=choice?.message?.content;
+  if(typeof content!=='string')throw new ProviderError('模型返回了空内容。');
+  return {content,usage:raw.usage??{},finishReason:choice.finish_reason};
+}
+
 export async function readSSE(response: Response, signal: AbortSignal, onText?: (text: string) => void): Promise<{content:string;usage:Record<string,number>;finishReason?:string}> {
+  signal.throwIfAborted();
   if(!response.body) throw new ProviderError('接口返回了空响应。');
   const reader=response.body.getReader(),decoder=new TextDecoder();
-  let pending='', content='',usage:Record<string,number>={},doneEvent=false,finishReason:string|undefined;
+  let pending='',partial='',content='',usage:Record<string,number>={},doneEvent=false,finishReason:string|undefined;
+  let format:'sse'|'json'|undefined;
+  const invalid=()=>new ProviderError('流式响应格式无效。');
   const consume=(line:string)=>{
-    if(!line.startsWith('data:')) return;
-    const data=line.slice(5).trim(); if(!data)return;
+    if(line&&!line.startsWith('data:'))return;
+    if(line&&partial){
+      partial+=line.slice(5)+'\n';
+      if(partial.length>200000)throw new ProviderError('流式响应超出限制。');
+      return;
+    }
+    const data=line?line.slice(5).trim():partial;
+    if(!data)return;
+    if(data.length>200000)throw new ProviderError('流式响应超出限制。');
     if(data==='[DONE]'){doneEvent=true;return;}
-    let item: any;try{item=JSON.parse(data);}catch{throw new ProviderError('流式响应格式无效。');}
-    if(item.error){if(isRateLimitPayload(0,item.error))throw new RateLimitError();throw new ProviderError('模型服务返回错误，请检查模型与配置。');}
+    // Gateways can split JSON over several data fields, or omit blank lines between complete deltas.
+    let item: any;
+    try{item=JSON.parse(data);partial='';}catch{
+      if(!line)throw invalid();
+      partial=data+'\n';return;
+    }
+    if(!item||typeof item!=='object')throw invalid();
+    checkProviderError(item);
     if(item.usage)usage=item.usage;
     if(typeof item.choices?.[0]?.finish_reason==='string')finishReason=item.choices[0].finish_reason;
     const delta=item.choices?.[0]?.delta?.content;
     if(typeof delta==='string'){content+=delta;if(content.length>150000)throw new ProviderError('模型响应超出限制。');onText?.(content);}
   };
+  const cancel=()=>{void reader.cancel().catch(()=>{});};
+  signal.addEventListener('abort',cancel,{once:true});
   try {
-    while(!doneEvent){ if(signal.aborted)throw new DOMException('已取消','AbortError');const item=await reader.read();pending+=decoder.decode(item.value,{stream:!item.done});
-      if(pending.length>200000)throw new ProviderError('流式响应超出限制。');
-      let newline;while((newline=pending.indexOf('\n'))>=0){const line=pending.slice(0,newline).replace(/\r$/,'');pending=pending.slice(newline+1);consume(line);}
-      if(item.done){if(pending.trim())consume(pending.replace(/\r$/,''));break;}
+    let scanned=0;
+    while(!doneEvent){
+      const item=await reader.read();
+      signal.throwIfAborted();
+      pending+=decoder.decode(item.value,{stream:!item.done});
+      // Some compatible endpoints ignore stream or send the wrong MIME type.
+      // Inspect the first non-whitespace byte without cloning the body or retrying.
+      if(!format){
+        pending=pending.trimStart();
+        if(pending)format=pending[0]==='{'?'json':'sse';
+      }
+      if(format==='json'){
+        if(pending.length>200000)throw new ProviderError('模型响应超出限制。');
+        if(item.done)return completionFromJson(pending);
+        continue;
+      }
+      // Retain a trailing CR until we know whether a split CRLF follows.
+      const end=!item.done&&pending.endsWith('\r')?pending.length-1:pending.length;
+      let start=0;
+      for(let i=scanned;i<end&&!doneEvent;i++){
+        if(pending[i]!=='\n'&&pending[i]!=='\r')continue;
+        consume(pending.slice(start,i));
+        if(pending[i]==='\r'&&pending[i+1]==='\n')i++;
+        start=i+1;
+      }
+      if(doneEvent)break;
+      pending=pending.slice(start);
+      scanned=end-start;
+      if(pending.length+partial.length>200000)throw new ProviderError('流式响应超出限制。');
+      if(item.done){
+        if(pending.trim())consume(pending);
+        if(partial)consume('');
+        break;
+      }
     }
-  } finally {await reader.cancel().catch(()=>{});reader.releaseLock();}
+    signal.throwIfAborted();
+    if(!doneEvent&&!finishReason)throw new ProviderError('模型响应中途断开，未收到结束标记。请重试。');
+  } finally {signal.removeEventListener('abort',cancel);await reader.cancel().catch(()=>{});reader.releaseLock();}
   return {content,usage,finishReason};
 }
 export async function withProviderRetry<T>(signal:AbortSignal,request:()=>Promise<T>):Promise<T>{
@@ -89,14 +153,17 @@ async function requestChatCompletion(profile:Profile,body:Record<string,unknown>
   const headerTimer=setTimeout(()=>headerTimeout.abort(),25000);
   const combined=AbortSignal.any([signal,timeout,headerTimeout.signal]);
   let response:Response;
-  try{response=await fetch(endpointFor(profile.baseUrl).url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${profile.apiKey}`},body:JSON.stringify(body),signal:combined,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});}
+  const headers:Record<string,string>={'Content-Type':'application/json'};
+  if(profile.apiKey.trim())headers.Authorization=`Bearer ${profile.apiKey.trim()}`;
+  try{response=await fetch(endpointFor(profile.baseUrl).url,{method:'POST',headers,body:JSON.stringify(body),signal:combined,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});}
   catch(error){if(signal.aborted)throw new DOMException('已取消','AbortError');if(timeout.aborted||headerTimeout.signal.aborted)throw new ProviderError('模型响应超时。请稍后重试。');throw new ProviderError('无法连接模型服务。请检查地址、权限或网络。');}
   finally{clearTimeout(headerTimer);}
   if(!response.ok){const snippet=await errorSnippet(response);const messages:Record<number,string>={400:'模型或请求参数不受支持。可尝试关闭 JSON 模式、流式响应，或检查模型名称。',401:'API Key 无效，请在设置中更新。',402:'模型账户余额不足。',403:'服务拒绝访问，请检查账户与权限。',404:'接口地址或模型不存在。',429:'请求过于频繁，请稍后再试。'};if(isRateLimitPayload(response.status,snippet))throw new RateLimitError(messages[429]);throw new ProviderError(messages[response.status]??`模型服务暂不可用（${response.status}）。`,response.status>=500);}
   let content:string,usage:Record<string,number>,finishReason:string|undefined;
   try {
-    if(profile.stream){({content,usage,finishReason}=await readSSE(response,combined,onText));}
-    else { const raw=await boundedJson(response,combined);content=raw.choices?.[0]?.message?.content;usage=raw.usage??{};finishReason=raw.choices?.[0]?.finish_reason;if(typeof content!=='string')throw new ProviderError('模型返回了空内容。'); }
+    ({content,usage,finishReason}=profile.stream
+      ?await readSSE(response,combined,onText)
+      :completionFromJson(await boundedJson(response,combined)));
   } catch(error) {if(signal.aborted)throw new DOMException('已取消','AbortError');if(timeout.aborted)throw new ProviderError('模型响应超时。');throw error;}
   const tokens=(value:unknown)=>Number.isFinite(Number(value))?Math.max(0,Number(value)):0;
   const inputTokens=tokens(usage.prompt_tokens),outputTokens=tokens(usage.completion_tokens);
@@ -163,12 +230,12 @@ async function errorSnippet(response:Response):Promise<string>{
   finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
   return text.slice(0,2048);
 }
-async function boundedJson(response:Response,signal:AbortSignal):Promise<any>{
+async function boundedJson(response:Response,signal:AbortSignal):Promise<string>{
   if(!response.body)throw new ProviderError('接口返回了空响应。');
   const reader=response.body.getReader(),decoder=new TextDecoder();let text='';
   try {while(true){if(signal.aborted)throw new DOMException('已取消','AbortError');const next=await reader.read();text+=decoder.decode(next.value,{stream:!next.done});if(text.length>200000)throw new ProviderError('模型响应超出限制。');if(next.done)break;}}
   finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
-  try{return JSON.parse(text);}catch{throw new ProviderError('模型返回的响应不是有效 JSON。');}
+  return text;
 }
 const adapters:Record<Profile['type'],ProviderAdapter>={deepseek:new CompatibleAdapter(),compatible:new CompatibleAdapter()};
 export const adapterFor=(profile:Profile)=>adapters[profile.type];

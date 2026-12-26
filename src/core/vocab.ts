@@ -35,7 +35,7 @@ export function normalizeVocab(raw: unknown): VocabItem[] {
       sourceUrl: cleanField(v.sourceUrl, 512),
       sourceTitle: cleanField(v.sourceTitle, 160),
       ...(Number.isFinite(v.timestampMs) && Number(v.timestampMs) >= 0 ? { timestampMs: Math.floor(Number(v.timestampMs)) } : {}),
-      createdAt: Number.isFinite(v.createdAt) ? Number(v.createdAt) : Date.now()
+      createdAt: Number.isFinite(v.createdAt) && Math.abs(Number(v.createdAt)) <= 8.64e15 ? Number(v.createdAt) : Date.now()
     });
     if (out.length >= MAX_VOCAB_ITEMS) break;
   }

@@ -107,6 +107,23 @@ export function detectPlayerSite(url: string): PlayerSite | undefined {
   }
 }
 
+// Treat chapter links, playback offsets and URL fragments as the same video.
+export function playerVideoKey(site:PlayerSite|undefined,href:string):string{
+  if(!site)return '';
+  const u=new URL(href);
+  if(site==='youtube')return u.searchParams.get('v')||u.pathname.match(/^\/(?:shorts|live|embed)\/([^/]+)/)?.[1]||u.pathname;
+  if(site==='bilibili')return `${u.pathname}?p=${u.searchParams.get('p')??'1'}`;
+  return u.pathname;
+}
+
+export function seekVideo(video:HTMLVideoElement|undefined,timeSec:unknown):boolean{
+  if(!video?.isConnected||typeof timeSec!=='number'||!Number.isFinite(timeSec))return false;
+  try{
+    video.currentTime=Math.max(0,timeSec);
+    return true;
+  }catch{return false;}
+}
+
 export function isYouTubePage(url: string): boolean {
   return detectPlayerSite(url) === 'youtube';
 }

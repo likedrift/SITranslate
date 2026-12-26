@@ -1,8 +1,8 @@
 import {EMPTY_VIDEO_STATUS,NO_VIDEO_CAPTION_MESSAGE,type PublicConfig,type TranslationResult,type VideoStatus} from './core/types';
 import {randomId} from './core/text';
-import {detectPlayerSite,readSiteCaptionLines,YOUTUBE_PLAYER,type PlayerSite} from './core/player';
-import {cueIndex,activeSubtitle,subtitleText,YouTubeCaptionTracker,type SubtitleCue} from './core/subtitles';
-import {enrichYouTubeTracks,readTimedText,parseYouTubeTimedText,selectYouTubeTrack,withJson3Format,withVttFormat,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
+import {detectPlayerSite,playerVideoKey,readSiteCaptionLines,seekVideo,YOUTUBE_PLAYER,type PlayerSite} from './core/player';
+import {nativeCueIndices,activeSubtitle,NativeCaptionText,YouTubeCaptionTracker,type SubtitleCue} from './core/subtitles';
+import {enrichYouTubeTracks,readTimedText,parseYouTubeTimedText,selectYouTubeTrack,timelineWindow,withJson3Format,withVttFormat,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
 import {DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPages,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
 import {LiveReader} from './core/live-reader';
 import {SmoothTextPacer} from './core/live-pacer';
@@ -19,9 +19,9 @@ function boot(){
   let config:PublicConfig|undefined,host:HTMLDivElement|undefined,original:HTMLDivElement|undefined,translated:HTMLDivElement|undefined;
   let timelineRequest:AbortController|undefined;
   let task='',generation=0,timer:ReturnType<typeof setInterval>|undefined,loadingTimer:ReturnType<typeof setTimeout>|undefined;
-  let entries=new Map<string,Entry>(),current:SubtitleCue[]=[],timelineCues:SubtitleCue[]=[],ytTimelineActive=false,ytHideStyle:HTMLStyleElement|undefined,working=false;
+  let entries=new Map<string,Entry>(),nearby:Entry[]=[],current:SubtitleCue[]=[],timelineCues:SubtitleCue[]=[],ytTimelineActive=false,ytHideStyle:HTMLStyleElement|undefined,working=false;
   let youtube=false,siteMode:PlayerSite|undefined,videoId='',mediaSource='',lastTime=0,lastError='',transcriptSessionId='';
-  const ytTracker=new YouTubeCaptionTracker();
+  const ytTracker=new YouTubeCaptionTracker(),nativeText=new NativeCaptionText();
   let liveSession='',liveShownAt=0,endedSession='',restartHint='',ending=false,restartTimer:ReturnType<typeof setTimeout>|undefined;
   let recognitionId:string|undefined,resyncing=false,seekPaused=false,seekTimer:ReturnType<typeof setTimeout>|undefined;
   const reader=new LiveReader(),pacer=new SmoothTextPacer(),sourcePacer=new SmoothTextPacer(),settledPaced=new Set<string>();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
@@ -33,9 +33,7 @@ function boot(){
     smoothFrame=requestAnimationFrame(()=>{
       smoothFrame=0;
       if(!host||!translated)return;
-      const now=performance.now();
-      if(pacer.hasPending())pacer.step(now);
-      if(sourcePacer.hasPending())sourcePacer.step(now);
+      // render() advances each pacer once, after applying the latest text.
       render();
     });
   }
@@ -44,7 +42,6 @@ function boot(){
   let menu:HTMLDivElement|undefined,menuToggle:HTMLButtonElement|undefined,menuOpen=false,menuHideTimer:ReturnType<typeof setTimeout>|undefined,hoveringOverlay=false;
   let quickOriginalBtn:HTMLButtonElement|undefined,quickLockBtn:HTMLButtonElement|undefined;
   let content:HTMLDivElement|undefined,pendingLayout:CaptionLayout|undefined;
-  let ytStreamRequestId='',ytStreamText='';
   let pageIndex=0,pageKey='',pageAt=0,pageCount=1;
   let drag:{x:number;y:number;pointerId:number;box:CaptionBox;area:CaptionBox;before:CaptionLayout;full:boolean;corner?:CaptionCorner;minHeight:number;moved:boolean}|undefined;
   const disposers:(()=>void)[]=[];
@@ -76,9 +73,6 @@ function boot(){
       }
     }else{ytHideStyle?.remove();ytHideStyle=undefined;}
   }
-  function timelineIndex(cues:SubtitleCue[],time:number){
-    let low=0,high=cues.length;while(low<high){const mid=(low+high)>>>1;if(cues[mid].start<time)low=mid+1;else high=mid;}return low;
-  }
   function stop(message='字幕翻译已停止。'){
     timelineRequest?.abort();timelineRequest=undefined;
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
@@ -87,9 +81,10 @@ function boot(){
     cancel();if(timer)clearInterval(timer);if(loadingTimer)clearTimeout(loadingTimer);timer=undefined;loadingTimer=undefined;
     for(const dispose of disposers.splice(0))dispose();
     if(track&&originalMode&&track.mode==='hidden')track.mode=originalMode;
+    originalMode=undefined;
     hideNativeYouTubeCaptions(false);timelineCues=[];ytTimelineActive=false;
     if(menuHideTimer){clearTimeout(menuHideTimer);menuHideTimer=undefined;}hoveringOverlay=false;
-    host?.remove();host=undefined;original=undefined;translated=undefined;card=undefined;menu=undefined;menuToggle=undefined;menuOpen=false;quickOriginalBtn=undefined;quickLockBtn=undefined;pager=undefined;content=undefined;drag=undefined;pendingLayout=undefined;pageKey='';video=undefined;track=undefined;entries.clear();current=[];ytTracker.reset();ytStreamRequestId='';ytStreamText='';siteMode=undefined;transcriptSessionId='';
+    host?.remove();host=undefined;original=undefined;translated=undefined;card=undefined;menu=undefined;menuToggle=undefined;menuOpen=false;quickOriginalBtn=undefined;quickLockBtn=undefined;pager=undefined;content=undefined;drag=undefined;pendingLayout=undefined;pageKey='';video=undefined;track=undefined;entries.clear();nearby=[];current=[];ytTracker.reset();nativeText.clear();siteMode=undefined;transcriptSessionId='';
     lastError='';status={...status,state:'stopped',message};
     notifyPlayer();
   }
@@ -109,10 +104,10 @@ function boot(){
     if(event.detail>0&&event.currentTarget instanceof HTMLElement)event.currentTarget.blur();
   }
   function quickPatch(patch:Partial<CaptionLayout>){
-    layoutEpoch++;
+    const run=generation,epoch=++layoutEpoch;
     useLayout({...layout,...patch});
     render();
-    void rpc<CaptionLayout>({type:'caption:quick',patch}).then(s=>{useLayout(s);render();}).catch(()=>{});
+    void rpc<CaptionLayout>({type:'caption:quick',patch}).then(s=>{if(run===generation&&epoch===layoutEpoch&&!drag){useLayout(s);render();}}).catch(()=>{});
   }
   function applyCardAppearance(){
     if(!card)return;
@@ -225,17 +220,15 @@ function boot(){
   function useLayout(next:CaptionLayout){layout=next;status.bilingual=layout.showOriginal;}
   async function ensureLayout(){const run=generation,epoch=layoutEpoch;try{const stored=await rpc<CaptionLayout>({type:'caption:get'});if(run!==generation||epoch!==layoutEpoch)return;useLayout(normalizeCaption(stored));}catch{status.bilingual=layout.showOriginal;}}
   function savePosition(full:boolean){void rpc({type:'caption:position',context:full?'fullscreen':'normal',position:layout[full?'fullscreen':'normal']}).catch(()=>{});}
-  function currentSiteVideoKey(site:PlayerSite|undefined){
-    const u=new URL(location.href);
-    if(site==='youtube')return u.searchParams.get('v')??u.pathname;
-    if(site==='bilibili')return `${u.pathname}?p=${u.searchParams.get('p')??'1'}`;
-    if(site==='twitch')return u.pathname;
-    return '';
-  }
   function videoSourceChanged(){
     if(!video)return false;
     if(mediaSource&&video.currentSrc&&video.currentSrc!==mediaSource)return true;
-    return !!siteMode&&currentSiteVideoKey(siteMode)!==videoId;
+    return !!siteMode&&playerVideoKey(siteMode,location.href)!==videoId;
+  }
+  function checkSubtitleSource(){
+    if(video?.isConnected&&!videoSourceChanged())return true;
+    stop('视频已切换，请重新开启字幕翻译。');
+    return false;
   }
   function placeHost(){
     if(!host||!card)return;
@@ -264,11 +257,18 @@ function boot(){
     armRestartHint(liveInterruptHint(cause));void rpc({type:'speech:stop',sessionId,cause}).catch(()=>{});
   }
   function resetLiveText(){reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';entries.clear();current=[];pageKey='';liveShownAt=0;render();}
+  function setText(node:Element,text:string){
+    if(node.textContent!==text)node.textContent=text;
+  }
   function paintOriginalSource(text:string,draftChars=0){
     if(!original)return;
-    if(draftChars<=0||!text){original.textContent=text;return;}
+    if(draftChars<=0||!text){
+      if(original.childElementCount)original.textContent=text;else setText(original,text);
+      return;
+    }
     const chars=Array.from(text),cut=Math.max(0,chars.length-draftChars);
     const stablePart=chars.slice(0,cut).join(''),draftPart=chars.slice(cut).join('');
+    if(original.lastElementChild?.textContent===draftPart&&original.textContent===text)return;
     original.replaceChildren();
     if(stablePart)original.append(document.createTextNode(stablePart));
     if(draftPart){const span=document.createElement('span');span.className='draft';span.textContent=draftPart;original.append(span);}
@@ -284,7 +284,7 @@ function boot(){
     const sentenceMode=readingMode==='sentence';
     if(liveSession)reader.tick(Date.now(),readingMode);
     const active=reader.current,rect=video?.getBoundingClientRect()??new DOMRect(0,0,innerWidth,innerHeight);
-    const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined;
+    const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined,ytStreamText=ytTracker.streamText;
     const useLiveSource=Boolean(liveSession&&!sentenceMode&&!reader.paused&&layout.showOriginal&&livePreview);
     const source=liveSession?(useLiveSource?livePreview:(active?.source??(!sentenceMode&&layout.showOriginal?livePreview:''))):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
     let texts='';
@@ -320,11 +320,11 @@ function boot(){
       texts=current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
     }
     const isStreamingActive=Boolean((liveSession&&!sentenceMode&&active&&(!active.final||pacer.hasPending()))||(!liveSession&&youtube&&((!ytDisplay?.translation&&ytStreamText)||pacer.hasPending())));
-    translated.dataset.streaming=String(isStreamingActive);
+    if(translated.dataset.streaming!==String(isStreamingActive))translated.dataset.streaming=String(isStreamingActive);
     if(drag&&drag.full!==!!full)finishGesture(true);
     const bounds=captionBounds(rect,innerWidth,innerHeight,layout,0,!!full);host.style.width=`${bounds.width}px`;card.style.minHeight=bounds.height?`${Math.min(bounds.height,bounds.areaHeight)}px`:'';card.style.fontSize=`${layout.fontSize}px`;applyCardAppearance();card.classList.toggle('locked',layout.locked);card.classList.toggle('moving',!!drag?.moved);card.tabIndex=layout.locked?-1:0;
     if(quickOriginalBtn)quickOriginalBtn.setAttribute('aria-pressed',String(layout.showOriginal));
-    if(quickLockBtn){quickLockBtn.setAttribute('aria-pressed',String(layout.locked));quickLockBtn.textContent=layout.locked?'已锁定':'锁定';}
+    if(quickLockBtn){quickLockBtn.setAttribute('aria-pressed',String(layout.locked));setText(quickLockBtn,layout.locked?'已锁定':'锁定');}
     const limit=Math.max(16,Math.floor((bounds.width-28)/layout.fontSize)*4),sourceLimit=Math.floor(limit/.78);
     const targets=captionPages(texts,limit);
     const sources=useLiveSource?['']:captionPages(layout.showOriginal||(!liveSession&&!texts)?source:'',sourceLimit);
@@ -344,15 +344,16 @@ function boot(){
       paintOriginalSource(sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))]??'');
     }
     const shownTarget=targets[Math.min(targets.length-1,Math.floor(pageIndex*targets.length/pageCount))];
-    card.dataset.paragraph=String(Array.from(shownTarget).length>24||shownTarget.includes('\n'));
-    translated.textContent=shownTarget;
+    const paragraph=String(Array.from(shownTarget).length>24||shownTarget.includes('\n'));
+    if(card.dataset.paragraph!==paragraph)card.dataset.paragraph=paragraph;
+    setText(translated,shownTarget);
     if(changed&&liveSession&&sentenceMode&&active?.final&&!reader.paused&&!drag&&!reducedMotion()){
       translated.animate([{opacity:.8,transform:'translateY(2px)'},{opacity:1,transform:'none'}],{duration:140,easing:'ease-out'});
     }
-    const chrome=captionChrome(menuOpen,!!liveSession,pageCount);menuOpen=chrome.menu;menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',chrome.menu?'true':'false');menu.hidden=!chrome.menu;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;pager.children[1].textContent=`${pageIndex+1} / ${pageCount}`;
+    const chrome=captionChrome(menuOpen,!!liveSession,pageCount);menuOpen=chrome.menu;menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',chrome.menu?'true':'false');menu.hidden=!chrome.menu;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;setText(pager.children[1],`${pageIndex+1} / ${pageCount}`);
     if(liveSession){
-      const previous=reader.previous;previousLine!.hidden=!previous;previousLine!.textContent=previous?captionPages(previous.text,limit).at(-1)??'':'';
-      holdButton!.textContent=reader.paused?'继续字幕':'暂停字幕滚动';liveHint!.textContent=[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · ');
+      const previous=reader.previous;previousLine!.hidden=!previous;setText(previousLine!,previous?captionPages(previous.text,limit).at(-1)??'':'');
+      setText(holdButton!,reader.paused?'继续字幕':'暂停字幕滚动');setText(liveHint!,[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · '));
     }
     const unsupported=full?.tagName==='VIDEO'||document.pictureInPictureElement===video;
     host.hidden=(!source&&!texts)||(layout.mode==='video'&&(rect.bottom<0||rect.top>innerHeight||rect.width<40))||unsupported;
@@ -366,83 +367,83 @@ function boot(){
   }
   function nativeCue(cue:TextTrackCue,index:number):SubtitleCue|undefined{
     if(!(cue instanceof VTTCue)||!track)return;
-    const text=subtitleText(cue.getCueAsHTML().textContent??'');if(!text)return;
-    const previous:string[]=[];for(let i=Math.max(0,index-2);i<index;i++){const c=track.cues?.[i];if(c instanceof VTTCue)previous.push(subtitleText(c.getCueAsHTML().textContent??''));}
+    const text=nativeText.read(cue);if(!text)return;
+    const previous:string[]=[];for(let i=Math.max(0,index-2);i<index;i++){const c=track.cues?.[i];if(c instanceof VTTCue)previous.push(nativeText.read(c));}
     return {id:`track-${index}-${cue.startTime}-${cue.endTime}-${text}`,start:cue.startTime,end:cue.endTime,text,context:previous.join(' ').slice(-800)};
   }
-  function add(cue:SubtitleCue){
-    if(!entries.has(cue.id))entries.set(cue.id,{cue,state:'pending'});
+  function remember(cue:SubtitleCue){
+    const entry:Entry=entries.get(cue.id)??{cue,state:'pending'};
+    if(entry.state==='pending')entry.cue=cue;
+    entries.delete(cue.id);
+    entries.set(cue.id,entry);
     // Timeline data stays in the browser track; only a bounded working set retains translations.
     while(entries.size>240){const oldest=entries.keys().next().value!;entries.delete(oldest);}
+    return entry;
+  }
+  function recordVisible(source:string,translation:string,startMs:number){
+    void rpc({type:'transcript:record',sessionId:transcriptSessionId,sourceType:'youtube',title:document.title,startMs,source,translation}).catch(()=>{});
   }
   function tick(){
     if(liveSession){render();return;}
     if(!video||status.state!=='active')return;
-    if(!video.isConnected||videoSourceChanged()){stop('视频已切换，请重新开启字幕翻译。');return;}
+    if(!checkSubtitleSource()||video.seeking)return;
     const time=video.currentTime;
-    if(Math.abs(time-lastTime)>3){cancel();current=[];if(youtube)ytTracker.update([],Date.now());}lastTime=time;
+    if(Math.abs(time-lastTime)>3){cancel();current=[];if(youtube)ytTracker.seek();}lastTime=time;
     if(youtube){
       const root=siteMode==='youtube'?video.closest(YOUTUBE_PLAYER):document;
       const lines=siteMode&&root?readSiteCaptionLines(siteMode,root):[];
-      ytTracker.update(lines,Date.now());
+      ytTracker.update(lines,Date.now(),Math.max(0,Math.floor(time*1000)),recordVisible);
       if(!lines.length&&!lastError)status.message=siteMode==='youtube'?'等待播放器字幕。请在 YouTube 中开启字幕。':'等待播放器 CC 字幕；若无字幕，请直接开启「实时语音翻译」。';
     }else if(ytTimelineActive){
-      const available:SubtitleCue[]=[],seen=new Set<string>();
-      const addTimelineCue=(c:SubtitleCue)=>{if(!seen.has(c.id)){seen.add(c.id);available.push(c);add(c);}};
-      const index=timelineIndex(timelineCues,time),horizon=time+Math.min(90,30*Math.max(1,video.playbackRate));
-      for(let i=Math.max(0,index-1),count=0;i<timelineCues.length&&count<12;i++,count++){
-        const c=timelineCues[i];
-        if(c.start>horizon)break;
-        if(c.end>time)addTimelineCue(c);
-      }
+      const available=timelineWindow(timelineCues,time,time+Math.min(90,30*Math.max(1,video.playbackRate)));
+      nearby=available.map(remember);
       current=activeSubtitle(available,time);
       if(!lastError)status.message='已加载完整字幕轴，提前预译中（播放时双语同步显示）。';
     }else if(track){
       const cues=track.cues;
-      if(!cues?.length){status.message='等待字幕轨道加载；若没有字幕，请先在播放器开启字幕。';current=[];render();return;}
-      const available:SubtitleCue[]=[],seen=new Set<string>();
-      const addCue=(cue:TextTrackCue,index:number)=>{const c=nativeCue(cue,index);if(c&&!seen.has(c.id)){seen.add(c.id);available.push(c);add(c);}};
-      const activeSet=new Set(Array.from(track.activeCues??[]));
-      const index=cueIndex(cues,time),horizon=time+Math.min(90,30*Math.max(1,video.playbackRate));
-      for(let i=Math.max(0,index-1),count=0;i<cues.length&&count<12;i++,count++){const c=cues[i];if(c.startTime>horizon&&!activeSet.has(c))break;if(c.endTime>time||activeSet.has(c)){addCue(c,i);activeSet.delete(c);}}
-      for(const c of activeSet){const idx=cueIndex(cues,c.startTime);addCue(c,idx);}
+      if(!cues?.length){if(!lastError)status.message='等待字幕轨道加载；若没有字幕，请先在播放器开启字幕。';current=[];nearby=[];render();return;}
+      const available:SubtitleCue[]=[],horizon=time+Math.min(90,30*Math.max(1,video.playbackRate));
+      for(const i of nativeCueIndices(cues,track.activeCues,time,horizon)){
+        const cue=nativeCue(cues[i],i);
+        if(cue)available.push(cue);
+      }
+      nearby=available.map(remember);
       current=activeSubtitle(available,time);if(!lastError)status.message='按播放进度显示译文，已加载字幕可提前翻译。';
     }
     render();void pump();
   }
   async function pump(){
-    if(working||!config||!video||status.state!=='active')return;
+    if(working||!config||!video||video.seeking||status.state!=='active')return;
     if(youtube){
       const pending=ytTracker.readyToTranslate(Date.now());
       if(!pending.length)return;
-      ytTracker.markDispatched();
       working=true;const run=generation,thisTask=task;
-      const requestId=randomId();ytStreamRequestId=pending.length===1?requestId:'';ytStreamText='';
-      const timeout=setTimeout(()=>{if(run===generation){cancel();ytStreamRequestId='';ytStreamText='';ytTracker.markFailed(pending.map(p=>p.text));lastError=status.message='字幕翻译超时，保留原文。可点击重试。';render();}},15000);
+      const requestId=randomId(),starts=pending.map(p=>ytTracker.mediaStart(p.text)??Math.max(0,Math.floor(video!.currentTime*1000)));
+      ytTracker.markDispatched(requestId,pending.length===1?pending[0].text:undefined);
+      const timeout=setTimeout(()=>{if(run===generation){cancel();ytTracker.markFailed(pending.map(p=>p.text));lastError=status.message='字幕翻译超时，保留原文。可点击重试。';render();}},15000);
       try{
         const result=await rpc<TranslationResult>({type:'translate',input:{kind:'subtitle',taskId:thisTask,requestId,profileId:config.profileId,target:config.target,
           blocks:pending.map((p,i)=>({id:`yt-${i}`,context:p.context,segments:[{id:`yt-seg-${i}`,text:p.text}]}))}});
-        if(run!==generation||status.state!=='active')return;
-        ytStreamRequestId='';ytStreamText='';
+        if(run!==generation||status.state!=='active'||!checkSubtitleSource())return;
         const output=new Map(result.segments.map(s=>[s.id,s.text]));
         const resolved:Array<{source:string;translation:string}>=[],failedSources:string[]=[];
-        pending.forEach((p,i)=>{const text=output.get(`yt-seg-${i}`);if(text){resolved.push({source:p.text,translation:text});status.completed++;void rpc({type:'transcript:record',sessionId:transcriptSessionId,sourceType:'youtube',title:document.title,startMs:Math.max(0,Math.floor((video?.currentTime??0)*1000)),source:p.text,translation:text}).catch(()=>{});}else failedSources.push(p.text);});
+        pending.forEach((p,i)=>{const text=output.get(`yt-seg-${i}`);if(text){resolved.push({source:p.text,translation:text});status.completed++;recordVisible(p.text,text,starts[i]);}else failedSources.push(p.text);});
         if(resolved.length)ytTracker.applyTranslations(resolved,Date.now());
         if(failedSources.length)ytTracker.markFailed(failedSources);
         lastError='';status.message='正在翻译播放器显示的字幕。';render();
-      }catch(error){if(run===generation){ytStreamRequestId='';ytStreamText='';ytTracker.markFailed(pending.map(p=>p.text));lastError=status.message=(error instanceof Error?error.message:'字幕翻译失败。')+' 可点击重试，原文仍保留。';render();}}
-      finally{clearTimeout(timeout);if(run===generation){ytStreamRequestId='';working=false;void pump();}}
+      }catch(error){if(run===generation){ytTracker.markFailed(pending.map(p=>p.text));lastError=status.message=(error instanceof Error?error.message:'字幕翻译失败。')+' 可点击重试，原文仍保留。';render();}}
+      finally{clearTimeout(timeout);if(run===generation){working=false;void pump();}}
       return;
     }
     const now=video.currentTime,horizon=now+Math.min(90,30*Math.max(1,video.playbackRate));
-    const selected=[...entries.values()].filter(e=>e.state==='pending'&&e.cue.end>now&&e.cue.start<=horizon).slice(0,6);
+    const selected=nearby.filter(e=>e.state==='pending'&&e.cue.end>now&&e.cue.start<=horizon).slice(0,6);
     if(!selected.length)return;
     working=true;const run=generation,thisTask=task;selected.forEach(e=>e.state='running');
     const requestId=randomId(),timeout=setTimeout(()=>{if(run===generation){cancel();selected.forEach(e=>e.state='failed');lastError=status.message='字幕翻译超时，保留原文。可点击重试。';render();}},15000);
     try{
       const result=await rpc<TranslationResult>({type:'translate',input:{kind:'subtitle',taskId:thisTask,requestId,profileId:config.profileId,target:config.target,
         blocks:selected.map((e,i)=>({id:`cue-${i}`,context:e.cue.context,segments:[{id:`caption-${i}`,text:e.cue.text}]}))}});
-      if(run!==generation||status.state!=='active')return;
+      if(run!==generation||status.state!=='active'||!checkSubtitleSource())return;
       const output=new Map(result.segments.map(s=>[s.id,s.text]));
       selected.forEach((e,i)=>{e.text=output.get(`caption-${i}`);e.state=e.text?'done':'failed';if(e.text){status.completed++;void rpc({type:'transcript:record',sessionId:transcriptSessionId,sourceType:'track',title:document.title,entryId:e.cue.id,startMs:Math.max(0,Math.floor(e.cue.start*1000)),endMs:Math.max(0,Math.floor(e.cue.end*1000)),source:e.cue.text,translation:e.text}).catch(()=>{});}});
       lastError='';status.message='已提前翻译附近字幕。';render();
@@ -455,13 +456,15 @@ function boot(){
     const signal=AbortSignal.any([request.signal,AbortSignal.timeout(4500)]);
     try{
       const info=await rpc<{videoId?:string;activeTrack?:YouTubeActiveTrack;tracks?:YouTubeTrackInfo[];observedUrls?:string[]}>({type:'video:youtube-tracks'});
-      const tracks=enrichYouTubeTracks(info?.tracks??[],info?.observedUrls??[],info?.videoId);
-      const chosen=selectYouTubeTrack(tracks,info?.activeTrack,targetLang);
+      if(signal.aborted||!video?.isConnected||videoSourceChanged())return;
+      const expectedId=videoId.startsWith('/')?info?.videoId:videoId;
+      const tracks=enrichYouTubeTracks(info?.tracks??[],info?.observedUrls??[],expectedId);
+      const chosen=selectYouTubeTrack(tracks,info?.activeTrack,targetLang,expectedId);
       if(!chosen)return undefined;
       const options={isAuto:chosen.kind==='asr',trackId:chosen.vssId||chosen.languageCode};
       const trackLabel=chosen.name||chosen.languageCode;
       for(const url of new Set([withJson3Format(chosen.baseUrl),chosen.baseUrl,withVttFormat(chosen.baseUrl)])){
-        if(signal.aborted)break;
+        if(signal.aborted||!video.isConnected||videoSourceChanged())break;
         try{
           const res=await fetch(url,{credentials:'include',redirect:'error',signal});
           if(!res.ok||!res.body){void res.body?.cancel().catch(()=>{});continue;}
@@ -473,45 +476,62 @@ function boot(){
     finally{if(timelineRequest===request)timelineRequest=undefined;}
   }
   async function start(next:PublicConfig){
-    stop();const run=generation;await ensureLayout();if(run!==generation)return;
+    stop();
+    const run=generation,detected=detectPlayerSite(location.href);
+    siteMode=detected;videoId=playerVideoKey(siteMode,location.href);
+    video=findVideo();mediaSource=video?.currentSrc??'';
+    await ensureLayout();if(run!==generation)return;
     status={state:'loading',source:'',completed:0,message:'正在寻找视频字幕…',bilingual:layout.showOriginal};config=next;
-    video=findVideo();if(!video){status.state='error';status.message='没有找到当前页面可访问的视频；嵌入其他网站的播放器暂不支持。';return;}
-    const detected=detectPlayerSite(location.href);
+    if(!video){status.state='error';status.message='没有找到当前页面可访问的视频；嵌入其他网站的播放器暂不支持。';return;}
+    if(!checkSubtitleSource())return;
     const domSite=detected==='youtube'?(video.closest(YOUTUBE_PLAYER)?'youtube':undefined):detected;
     const tracks=Array.from(video.textTracks).filter(t=>['subtitles','captions'].includes(t.kind));
     const candidateTrack=tracks.find(t=>t.mode==='showing')??tracks[0];
     // On DOM-caption sites (YouTube/Bilibili/Twitch), ignore empty/unloaded TextTracks so visible captions stay active.
     track=domSite&&(!candidateTrack?.cues||candidateTrack.cues.length===0)?undefined:candidateTrack;
     if(!track&&!domSite){video=undefined;status.state='error';status.message=NO_VIDEO_CAPTION_MESSAGE;return;}
-    siteMode=track?undefined:domSite;
     let loadedYtTimeline:{cues:SubtitleCue[];label:string}|undefined;
-    if(siteMode==='youtube'){
+    if(!track&&domSite==='youtube'){
       loadedYtTimeline=await loadYouTubeTimeline(next.target);
-      if(run!==generation)return;
+      if(run!==generation||!checkSubtitleSource())return;
     }
     ytTimelineActive=Boolean(loadedYtTimeline);
     timelineCues=loadedYtTimeline?.cues??[];
-    youtube=Boolean(siteMode)&&!ytTimelineActive;
+    youtube=!track&&Boolean(domSite)&&!ytTimelineActive;
     transcriptSessionId=`video-${randomId()}`;
     originalMode=track?.mode;
     if(track){track.mode='hidden';status.source=track.label||track.language||'视频字幕轨道';}
     else if(loadedYtTimeline){hideNativeYouTubeCaptions(true);status.source=loadedYtTimeline.label;}
     else status.source=siteMode==='bilibili'?'B 站当前字幕':siteMode==='twitch'?'Twitch 当前字幕':'YouTube 当前字幕';
-    mediaSource=video.currentSrc;videoId=currentSiteVideoKey(siteMode);lastTime=video.currentTime;ytTracker.reset();
+    mediaSource=video.currentSrc;lastTime=video.currentTime;ytTracker.reset();
     overlay();status.state='active';
     status.message=loadedYtTimeline?'已加载完整字幕轴，提前预译中（播放时双语同步显示）。':siteMode==='youtube'?'未发现可用字幕轴；请在 YouTube 中开启字幕，或直接开启「实时语音翻译」。':siteMode?'请在播放器中开启 CC 字幕；如无字幕，请直接开启「实时语音翻译」。':'正在读取字幕…';
-    const resync=()=>{cancel();current=[];ytTracker.update([],Date.now());lastTime=video?.currentTime??0;render();tick();};
+    const resync=()=>{cancel();current=[];nearby=[];ytTracker.seek();lastTime=video?.currentTime??0;render();tick();};
     listen(video,'seeking',resync);listen(video,'seeked',tick);listen(video,'ratechange',tick);listen(video,'pause',tick);listen(video,'play',tick);
     listen(video,'emptied',()=>stop('视频已更换，请重新开启字幕翻译。'));listen(document,'fullscreenchange',render);
-    if(track){listen(track,'cuechange',tick);listen(video.textTracks,'change',()=>{if(video&&Array.from(video.textTracks).some(t=>t!==track&&t.mode==='showing'))stop('字幕语言已切换，请重新开启字幕翻译。');});}
+    if(track){
+      listen(track,'cuechange',tick);
+      const checkTrack=()=>{
+        if(!track||!video)return;
+        const tracks=Array.from(video.textTracks);
+        if(!tracks.includes(track)||track.mode==='disabled'||tracks.some(t=>t!==track&&t.mode==='showing'&&['subtitles','captions'].includes(t.kind))){
+          if(originalMode==='showing')originalMode=undefined;
+          stop('字幕轨道已切换，请重新开启字幕翻译。');
+        }
+      };
+      listen(video.textTracks,'change',checkTrack);listen(video.textTracks,'removetrack',checkTrack);
+    }
     timer=setInterval(tick,200);tick();
-    loadingTimer=setTimeout(()=>{if(status.state==='active'&&!ytTimelineActive&&!entries.size&&!ytTracker.hasContent)status.message='未读到字幕。请开启播放器字幕，或检查轨道是否加载成功。';},6000);
+    loadingTimer=setTimeout(()=>{if(status.state==='active'&&!lastError&&!ytTimelineActive&&!entries.size&&!ytTracker.hasContent)status.message='未读到字幕。请开启播放器字幕，或检查轨道是否加载成功。';},6000);
   }
   const onMessage:Parameters<typeof chrome.runtime.onMessage.addListener>[0]=(m,sender,respond)=>{
     if(sender.id!==chrome.runtime.id||!m?.type?.startsWith('video:'))return;
     if(m.type==='video:layout'){layoutEpoch++;if(drag){pendingLayout=m.layout;if(m.layout.locked)finishGesture(true);}else{useLayout(m.layout);render();}respond(true);return;}
-    if(m.type==='video:subtitle-progress'){if(!liveSession&&youtube&&m.requestId&&m.requestId===ytStreamRequestId&&typeof m.text==='string'){ytStreamText=m.text;render();}respond(true);return;}
-    if(m.type==='video:seek'){if(video&&Number.isFinite(m.timeSec)){video.currentTime=Math.max(0,Number(m.timeSec));render();}respond(true);return;}
+    if(m.type==='video:subtitle-progress'){if(!liveSession&&youtube&&typeof m.text==='string'&&ytTracker.progress(m.requestId,m.text))render();respond(true);return;}
+    if(m.type==='video:seek'){
+      const moved=(!m.expectedUrl||m.expectedUrl===location.href.split('#')[0])&&status.state==='active'&&!videoSourceChanged()&&seekVideo(video,m.timeSec);
+      respond(moved);return;
+    }
     if(m.type==='video:get-status'){status.bilingual=layout.showOriginal;respond(status);return;}
     if(m.type==='video:player-status'){respond({state:liveSession?'stopped':status.state,message:liveSession?'':status.message});return;}
     if(m.type==='video:live-start'){
@@ -521,7 +541,7 @@ function boot(){
         status={state:'active',source:'标签页音频',message:'实时语音字幕已开启。',completed:0,bilingual:layout.showOriginal};overlay();
         siteMode=detectPlayerSite(location.href);
         youtube=siteMode==='youtube'&&!!video&&!!video.closest(YOUTUBE_PLAYER);
-        mediaSource=video?.currentSrc??'';videoId=currentSiteVideoKey(siteMode);
+        mediaSource=video?.currentSrc??'';videoId=playerVideoKey(siteMode,location.href);
         const seekGuard=new LiveSeekGuard();
         const bindVideo=()=>{if(video){
           seekGuard.note(video.currentTime,video.seeking);

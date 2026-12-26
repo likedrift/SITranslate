@@ -9,14 +9,18 @@ import {RateLimitError} from './core/provider';
 import {rateLimitBackoffMs} from './core/rate-limit';
 const SKIP_AFTER_MS=12000,EXPIRE_AFTER_MS=15000,TRANSLATION_TIMEOUT_MS=12000;
 const LATEST_LIMIT=128,SOURCE_META_LIMIT=32,FINAL_ITEM_LIMIT=64,MAX_LIVE_PIPELINE=2;
+const NO_SOUND='未检测到声音，请播放直播并检查播放器是否静音。';
+const LONG_SILENCE='持续静音中（暂停或静音仍在计费，不用时请停止）。';
+const LISTENING='正在识别并翻译标签页声音。';
 /** Health, finals and paint share one full snapshot. Lifecycle and failures flush immediately. */
 export const SPEECH_PERSIST_INTERVAL_MS=15_000;
 interface InflightJob{
+  controller:AbortController;
   item:SpeechPiece;parts:SpeechPiece[];traceId:string;traceIds:string[];version:string;
   started:number;queueMs:number;networkAt:number;firstTextAt:number;latestPartial?:string;
-  settled?:{ok:boolean;translation?:string;doneAt:number;cached?:boolean;rateLimited?:boolean;expired?:boolean;stale?:boolean};
+  settled?:{ok:boolean;translation?:string;doneAt:number;cached?:boolean;rateLimited?:boolean;timedOut?:boolean;expired?:boolean;stale?:boolean};
 }
-export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer?:TranslationObserver)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number,url?:string,documentId?:string)=>void|Promise<void>;onTabDetach?:(tabId:number)=>Promise<void>;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;serializeGlossary?:<T>(operation:()=>Promise<T>)=>Promise<T>;onGlossarySync?:(store:GlossaryStore)=>void;speechTermsForTab?:(url?:string)=>string|undefined;pipelineConcurrency?:number}){
+export function createSpeechController(deps:{ready:Promise<unknown>;config:(profileId?:string)=>Promise<PublicConfig>;translate:(input:TranslationInput,tabId:number,observer:TranslationObserver|undefined,controller:AbortController)=>Promise<TranslationResult>;cancel:(taskId:string)=>void;onTabAttach?:(tabId:number,url?:string,documentId?:string)=>void|Promise<void>;onTabDetach?:(tabId:number)=>Promise<void>;onTranscript?:(entry:{sessionId:string;tabId:number;url?:string;id:string;startMs:number;endMs?:number;source:string;translation:string})=>void;serializeGlossary?:<T>(operation:()=>Promise<T>)=>Promise<T>;onGlossarySync?:(store:GlossaryStore)=>void;speechTermsForTab?:(url?:string)=>string|undefined;pipelineConcurrency?:number}){
   const maxPipeline=Math.max(1,Math.min(MAX_LIVE_PIPELINE,deps.pipelineConcurrency??MAX_LIVE_PIPELINE));
   let state:SpeechStatus={...IDLE_SPEECH},config:PublicConfig,queue:SpeechPiece[]=[],epoch=0,shownOrder=-1;
   let inflightJobs:InflightJob[]=[],pipelineLimit=maxPipeline,cleanStreak=0,rateLimitUntil=0,draining=false;
@@ -43,7 +47,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     const fresh=pieces.filter(piece=>translatedPieces.get(piece.id)!==piece.text);
     for(const piece of fresh){
       const meta=sourceMeta.get(pieceItemId(piece));
-      const capturedMs=Math.floor(state.seconds*1000);
+      const capturedMs=meta?.endMs??Math.floor(state.seconds*1000);
       piece.startMs=meta?.startMs??Math.max(state.timeOffsetMs??0,capturedMs-2000);
       piece.endMs=meta?.endMs??(capturedMs>piece.startMs&&meta?.startMs===undefined?capturedMs:undefined);
       piece.sourceEndAt=meta?.sourceEndAt;
@@ -62,10 +66,11 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       }
       const prior=queue;
       queue=enqueuePiece(queue,piece);
-      for(const old of prior)for(const id of pieceTraceIds(old)){
-        if(queue.some(p=>pieceTraceIds(p).includes(id)))continue;
-        const part=pieceParts(old).find(p=>p.traceId===id);
-        diagnostics.update(id,{outcome:part?.id===piece.id?'stale':'skipped'});
+      if(prior.length){
+        const retained=new Set(queue.flatMap(pieceTraceIds));
+        for(const old of prior)for(const part of pieceParts(old)){
+          if(part.traceId&&!retained.has(part.traceId))diagnostics.update(part.traceId,{outcome:part.id===piece.id?'stale':'skipped'});
+        }
       }
       while(latest.size>LATEST_LIMIT){
         const key=latest.keys().next().value!;latest.delete(key);translatedPieces.delete(key);
@@ -87,14 +92,40 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   chrome.storage.onChanged?.addListener((changes,area)=>{
     if(area==='local'&&changes.captionLayout)applyReadingMode(changes.captionLayout.newValue?.readingMode);
   });
-  let lock=Promise.resolve<unknown>(undefined),testing=false,stopping=false,rateLimitStreak=0,speechGlossary='';
-  async function refreshGlossary(){const saved=await chrome.storage.local.get('speechSettings');speechGlossary=liveGlossary((saved.speechSettings as {context?:unknown}|undefined)?.context);}
+  let lock=Promise.resolve<unknown>(undefined),testing=false,stopping=false,rateLimitStreak=0,speechGlossary='',recognitionContext='';
+  function effectiveTerms(saved:SpeechSettings,url?:string){
+    const terms=deps.speechTermsForTab?.(url);
+    return terms===undefined?saved.context:clipSpeechContextForModel(terms,saved.model);
+  }
+  function useContext(context:string){
+    recognitionContext=context;
+    speechGlossary=liveGlossary(context);
+  }
+  async function currentTerms(){
+    const saved=await chrome.storage.local.get('speechSettings');
+    return effectiveTerms(saved.speechSettings??DEFAULT_SPEECH,state.pageUrl);
+  }
+  async function refreshGlossary(){
+    await loaded;
+    return serial(async()=>{
+      if(!running())return;
+      const context=await currentTerms();
+      if(context===recognitionContext)return;
+      useContext(context);
+      // The existing ASR handshake is immutable. Do not resend stale terms on automatic reconnect.
+      try{await command({action:'context',sessionId:state.sessionId,context});}
+      catch{await stop('音频处理页无法同步术语，请重新开始实时语音。',true);}
+    });
+  }
   const loaded=deps.ready.then(async()=>{const data=await chrome.storage.session.get(['speechState','speechConfig','speechDiagnostics']);if(isSpeechStatus(data.speechState))state=data.speechState;if(data.speechConfig)config=data.speechConfig;if(data.speechDiagnostics){diagnostics.load(data.speechDiagnostics.rows);counters={...counters,...data.speechDiagnostics.counters};}
-    await refreshGlossary();
     applyReadingMode((await chrome.storage.local.get('captionLayout')).captionLayout?.readingMode);
+    if(!running())return;
     const contexts=await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.OFFSCREEN_DOCUMENT]});
-    if(!contexts.length&&['active','connecting'].includes(state.state)){state={...state,state:'stopped',message:'上次音频会话已中断，请重新开启。'};await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[891]});}
-    if(contexts.length&&['active','connecting'].includes(state.state)){for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';await caption({resetProvisional:true});}
+    testing=state.tabId<0;
+    if(!contexts.length||!config){await stop('上次音频会话已中断，请重新开启。');return;}
+    useContext(await currentTerms());
+    for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';
+    await caption({resetProvisional:true});
   });
   let writes=Promise.resolve(),lastPersistAt=0;
   const persist=(force=false)=>{
@@ -106,12 +137,16 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     return writes;
   };
   const serial=<T>(fn:()=>Promise<T>):Promise<T>=>{const next=lock.catch(()=>{}).then(fn);lock=next;return next;};
-  const command=(extra:Record<string,unknown>)=>chrome.runtime.sendMessage({target:'speech-offscreen',...extra});
+  const command=async(extra:Record<string,unknown>)=>{
+    const response=await chrome.runtime.sendMessage({target:'speech-offscreen',...extra});
+    if(response?.ok!==true)throw new Error('音频处理页未响应。');
+  };
   const caption=(data:Record<string,unknown>)=>state.tabId<0?Promise.resolve():chrome.tabs.sendMessage(state.tabId,{type:'video:live-caption',sessionId:state.sessionId,recognitionId:state.recognitionId,...data},{frameId:0}).catch(()=>{});
   const running=()=>['active','connecting'].includes(state.state);
   const samePage=(url:string)=>!!state.pageUrl&&url.split('#')[0]===state.pageUrl.split('#')[0];
   function resetPipeline(){
     clearTailTimer();clearRateLimitTimer();thought.reset();
+    for(const job of inflightJobs)job.controller.abort();
     inflightJobs=[];queue=[];rateLimitStreak=0;rateLimitUntil=0;pipelineLimit=maxPipeline;cleanStreak=0;draining=false;
   }
   function resetRecognition(){
@@ -147,8 +182,13 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   }
   async function stop(message='实时语音翻译已停止。',error=false,hint=''){
     stopping=true;
-    epoch++;speechGlossary='';for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';resetRecognition();deps.cancel(`subtitle-live-${state.sessionId}`);
-    try{if((await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.OFFSCREEN_DOCUMENT]})).length){await command({action:'stop'});await chrome.offscreen.closeDocument();}}catch{ /* Closing a tab may have already released capture. */ }
+    epoch++;useContext('');for(const row of diagnostics.rows)if(!row.outcome)row.outcome='cancelled';resetRecognition();deps.cancel(`subtitle-live-${state.sessionId}`);
+    // A missing message receiver must not leave the offscreen capture running.
+    const contexts=await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.OFFSCREEN_DOCUMENT]}).catch(()=>undefined);
+    if(contexts?.length!==0){
+      await command({action:'stop'}).catch(()=>{});
+      await chrome.offscreen.closeDocument().catch(()=>{ /* May already be closed. */ });
+    }
     await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[891]});
     if(running()&&state.tabId>=0)await deps.onTabDetach?.(state.tabId);
     await caption(hint?{stop:true,hint:hint.slice(0,200)}:{stop:true});state={...state,state:error?'error':'stopped',resumePending:false,message};await chrome.action.setBadgeText({tabId:state.tabId>=0?state.tabId:undefined,text:''}).catch(()=>{});await persist(true);return state;
@@ -163,6 +203,12 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         const note=(patch:Partial<SpeechTrace>)=>{for(const id of head.traceIds)diagnostics.update(id,patch);};
         if(!s.ok){
           note({outcome:'failed'});
+          if(s.timedOut){
+            state.message='文字翻译超时，已跳过，继续识别。';
+            void caption({failed:true,pieceId:head.item.id,version:head.version});
+            void persist(true);
+            continue;
+          }
           await caption({failed:true,pieceId:head.item.id,version:head.version});
           if(run!==epoch)return;
           if(s.rateLimited){
@@ -201,7 +247,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         rateLimitStreak=0;
         cleanStreak++;
         if(cleanStreak>=4&&pipelineLimit<maxPipeline)pipelineLimit=maxPipeline;
-        state.lastTranslation=s.translation!;state.completed++;state.message='正在识别并翻译标签页声音。';
+        state.lastTranslation=s.translation!;state.completed++;state.message=LISTENING;
         note({outcome:'completed',translationMs:s.doneAt-head.networkAt,cache:s.cached,...(!head.firstTextAt?{firstTextMs:s.doneAt-head.networkAt}:{})});
         diagnostics.update(head.traceId,{targetChars:state.lastTranslation.length});
         state.timing={queueMs:head.queueMs,translationMs:s.doneAt-head.networkAt,textToCaptionMs:s.doneAt-head.item.at};
@@ -218,8 +264,8 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         void caption({source:nextHead.item.text,translation:nextHead.latestPartial,pieceId:nextHead.item.id,version:nextHead.version,traceId:nextHead.traceId,sourceEndAt:nextHead.item.sourceEndAt,partial:true});
       }
     }finally{
-      draining=false;
       if(run===epoch){
+        draining=false;
         if(inflightJobs[0]?.settled)void drainCompleted(run);
         else void pump();
       }
@@ -228,21 +274,23 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
   async function runJob(job:InflightJob,run:number,sessionId:string,tabId:number){
     const note=(patch:Partial<SpeechTrace>)=>{for(const id of job.traceIds)diagnostics.update(id,patch);};
     const isHead=()=>inflightJobs[0]===job;
-    const valid=()=>run===epoch&&state.state==='active'&&jobUnchanged(job)&&job.item.order>=shownOrder;
+    const {controller}=job;
+    const valid=()=>run===epoch&&!controller.signal.aborted&&state.state==='active'&&jobUnchanged(job)&&job.item.order>=shownOrder;
     const reqContext=liveRequestContext(dialogue.context(job.item.context),job.item.text);
     const timeout=setTimeout(()=>{
       if(run===epoch&&!job.settled){
-        deps.cancel(`subtitle-live-${sessionId}`);
-        for(const active of inflightJobs)for(const id of active.traceIds)diagnostics.update(id,{outcome:'failed'});
-        for(const queued of queue)for(const id of pieceTraceIds(queued))diagnostics.update(id,{outcome:'skipped'});
-        epoch++;
-        const head=inflightJobs[0]??job;
-        resetPipeline();scheduleTailFlush();
-        void caption({failed:true,pieceId:head.item.id,version:head.version});
-        state.message='文字翻译超时，已跳过，继续识别。';
-        void persist(true);
+        // One slow sentence must not discard a completed sibling or newer queued speech.
+        job.settled={ok:false,timedOut:true,doneAt:Date.now()};
+        controller.abort();
+        queue=queue.filter(piece=>{
+          if(Date.now()-piece.at<SKIP_AFTER_MS)return true;
+          for(const id of pieceTraceIds(piece))diagnostics.update(id,{outcome:'skipped'});
+          return false;
+        });
+        void drainCompleted(run);
       }
     },TRANSLATION_TIMEOUT_MS);
+    controller.signal.addEventListener('abort',()=>clearTimeout(timeout),{once:true});
     try{
       let result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:job.version,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:reqContext,segments:[{id:'live',text:job.item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId,{
         start:streaming=>{job.networkAt=Date.now();note({schedulerMs:job.networkAt-job.started,streaming});},
@@ -254,25 +302,25 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
           job.latestPartial=text;
           if(isHead())void caption({source:job.item.text,translation:text,pieceId:job.item.id,version:job.version,traceId:job.traceId,sourceEndAt:job.item.sourceEndAt,partial:true});
         }
-      });
-      if(run!==epoch||state.state!=='active')return;
-      if(isLiveContextLeak(job.item.text,result.segments[0].text,reqContext,config.target)){
+      },controller);
+      if(run!==epoch||job.settled||state.state!=='active')return;
+      if(valid()&&isLiveContextLeak(job.item.text,result.segments[0].text,reqContext,config.target)){
         // Model echoed prior block.context into segments[].text; withdraw provisional text and retry cleanly without context.
         if(isHead())void caption({failed:true,pieceId:job.item.id,version:job.version});
         job.latestPartial=undefined;
         const retryRequestId=crypto.randomUUID();
         job.version=retryRequestId;
-        result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:retryRequestId,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:'',segments:[{id:'live',text:job.item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId);
-        if(run!==epoch||state.state!=='active')return;
+        result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:retryRequestId,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:'',segments:[{id:'live',text:job.item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId,undefined,controller);
+        if(run!==epoch||job.settled||state.state!=='active')return;
       }
       const doneAt=Date.now();
       job.settled={ok:true,translation:result.segments[0].text,doneAt,cached:result.cached,expired:doneAt-job.item.at>EXPIRE_AFTER_MS,stale:!valid()};
     }catch(error){
-      if(run!==epoch)return;
+      if(run!==epoch||job.settled)return;
       job.settled={ok:false,doneAt:Date.now(),rateLimited:error instanceof RateLimitError};
     }finally{
       clearTimeout(timeout);
-      if(run===epoch)void drainCompleted(run);
+      if(run===epoch&&!job.settled?.timedOut)void drainCompleted(run);
     }
   }
   async function pump(){
@@ -291,11 +339,11 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(inflightJobs.some(j=>j.item.id===next.id||j.parts.some(p=>parts.some(q=>q.id===p.id))))break;
       queue.shift();
       const traces=pieceTraceIds(next);
-      if(Date.now()-next.at>SKIP_AFTER_MS){for(const id of traces)diagnostics.update(id,{outcome:'skipped'});state.message='翻译跟不上语速，已跳过过期片段。';void persist();continue;}
+      if(Date.now()-next.at>=SKIP_AFTER_MS){for(const id of traces)diagnostics.update(id,{outcome:'skipped'});state.message='翻译跟不上语速，已跳过过期片段。';void persist();continue;}
       if(parts.every(part=>translatedPieces.get(part.id)===part.text))continue;
       const run=epoch,sessionId=state.sessionId,tabId=state.tabId,started=Date.now(),queueMs=started-next.at,version=crypto.randomUUID(),traceId=next.traceId!;
       for(const part of parts)if(part.traceId)diagnostics.update(part.traceId,{queueMs:Math.max(0,started-part.at)});
-      const job:InflightJob={item:next,parts,traceId,traceIds:traces,version,started,queueMs,networkAt:started,firstTextAt:0};
+      const job:InflightJob={controller:new AbortController(),item:next,parts,traceId,traceIds:traces,version,started,queueMs,networkAt:started,firstTextAt:0};
       inflightJobs.push(job);
       inflightJobs.sort((a,b)=>a.item.order-b.item.order);
       void runJob(job,run,sessionId,tabId);
@@ -306,10 +354,8 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     if(!baseSettings.apiKey.trim())throw new Error('请先在设置的「实时语音」中填写百炼 API Key。');
     config=await deps.config(baseSettings.profileId);if(!test&&!config.ready)throw new Error('请先配置文字翻译模型。');
     const tab=targetTabId===undefined?(await chrome.tabs.query({active:true,currentWindow:true}))[0]:await chrome.tabs.get(targetTabId);if(!test&&(tab?.id===undefined||!/^https?:\/\//.test(tab.url??'')))throw new Error('请在要翻译的视频网页中开始。');
-    const pageTerms=!test&&deps.speechTermsForTab?deps.speechTermsForTab(tab.url):undefined;
-    const effectiveTerms=pageTerms!==undefined?clipSpeechContextForModel(pageTerms,baseSettings.model):baseSettings.context;
-    const settings:SpeechSettings={...baseSettings,context:effectiveTerms};
-    speechGlossary=liveGlossary(settings.context);
+    const settings:SpeechSettings={...baseSettings,context:effectiveTerms(baseSettings,test?undefined:tab.url)};
+    useContext(settings.context);
     stopping=false;testing=test;state={...IDLE_SPEECH,state:'connecting',sessionId:crypto.randomUUID(),recognitionId:crypto.randomUUID(),pageUrl:test?undefined:tab.url,tabId:test?-1:tab.id!,message:test?'正在测试语音连接…':'正在连接语音服务…'};await persist(true);
     try{
       if(!test)await attachCaption();
@@ -339,9 +385,27 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(!offscreen)throw new Error('语音事件只允许来自音频处理页。');
       if(stopping||m.sessionId!==state.sessionId||m.recognitionId!==state.recognitionId||!['connecting','active'].includes(state.state))return;
       if(m.type==='speech:failed')return serial(()=>m.sessionId===state.sessionId&&m.recognitionId===state.recognitionId?stop(String(m.message??'音频连接失败。').slice(0,300),true):Promise.resolve(state));
-      if(m.type==='speech:ready'){if(testing)return serial(()=>m.sessionId===state.sessionId?stop('语音连接成功，可以开始直播翻译。'):Promise.resolve(state));state.state='active';state.message='已连接，等待标签页声音。';await caption({resumed:true});await persist(true);return;}
+      if(m.type==='speech:ready'){
+        if(testing)return serial(()=>m.sessionId===state.sessionId?stop('语音连接成功，可以开始直播翻译。'):Promise.resolve(state));
+        if(state.resumePending||state.state==='active')return;
+        if(Number.isSafeInteger(m.captureOffsetMs)&&m.captureOffsetMs>0)state.timeOffsetMs=Math.max(state.timeOffsetMs??0,m.captureOffsetMs);
+        state.state='active';state.message='已连接，等待标签页声音。';await caption({resumed:true});await persist(true);return;
+      }
       if(m.type==='speech:warning'){if(m.reconnecting){advanceTimeBase();for(const active of inflightJobs)for(const id of active.traceIds)diagnostics.update(id,{outcome:'cancelled'});if(inflightJobs[0])void caption({failed:true,pieceId:inflightJobs[0].item.id,version:inflightJobs[0].version});for(const p of queue)for(const id of pieceTraceIds(p))diagnostics.update(id,{outcome:'cancelled'});epoch++;resetRecognition();deps.cancel(`subtitle-live-${state.sessionId}`);state.state='connecting';}state.message=String(m.message).slice(0,300);await persist(true);return;}
-      if(m.type==='speech:health'){state.seconds=Math.max(0,Number(m.seconds)||0);state.sentBytes=Math.max(0,Number(m.sentBytes)||0);state.hasAudio=!!m.hasAudio;if(m.asrUsage&&['inputTokens','outputTokens','totalTokens'].every(k=>Number.isSafeInteger(m.asrUsage[k])&&m.asrUsage[k]>=0&&m.asrUsage[k]<=2e12))state.asrUsage={inputTokens:m.asrUsage.inputTokens,outputTokens:m.asrUsage.outputTokens,totalTokens:m.asrUsage.totalTokens};const silentSeconds=Math.max(0,Number(m.silentSeconds)||0);const hasErrorNotice=/失败|过于频繁/.test(state.message);if(!hasErrorNotice){if(!state.hasAudio&&silentSeconds>=20&&state.completed>0)state.message='持续静音中（暂停或静音仍在计费，不用时请停止）。';else if(!state.hasAudio&&state.seconds>8)state.message='未检测到声音，请播放直播并检查播放器是否静音。';}if(m.sessionId!==state.sessionId||!['connecting','active'].includes(state.state))return;accept(utterances.flush());scheduleTailFlush();await persist();return;}
+      if(m.type==='speech:health'){
+        state.seconds=Math.max(0,Number(m.seconds)||0);state.sentBytes=Math.max(0,Number(m.sentBytes)||0);state.hasAudio=!!m.hasAudio;
+        if(m.asrUsage&&['inputTokens','outputTokens','totalTokens'].every(k=>Number.isSafeInteger(m.asrUsage[k])&&m.asrUsage[k]>=0&&m.asrUsage[k]<=2e12))state.asrUsage={inputTokens:m.asrUsage.inputTokens,outputTokens:m.asrUsage.outputTokens,totalTokens:m.asrUsage.totalTokens};
+        if(state.state==='active'){
+          if(state.hasAudio){
+            if(state.message===NO_SOUND||state.message===LONG_SILENCE)state.message=LISTENING;
+          }else if(!/失败|过于频繁/.test(state.message)){
+            if(m.silentSeconds>=20&&state.completed>0)state.message=LONG_SILENCE;
+            else if(state.seconds>8)state.message=NO_SOUND;
+          }
+          accept(utterances.flush());scheduleTailFlush();
+        }
+        await persist();return;
+      }
       if(state.resumePending||state.state!=='active')return;
       const text=typeof m.text==='string'?m.text.trim().slice(-1500):'',preview=typeof m.preview==='string'?m.preview.slice(0,500):'';
       const itemId=String(m.itemId??'unknown').slice(0,100);
@@ -377,7 +441,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       return {
         extensionVersion:chrome.runtime.getManifest().version,...diagnostics.report(),counters:{...counters},
         settings:diagnosticSettings({asrModel:speech.model,language:speech.language,textModel:profile?.model,
-          textStream:profile?.stream,readingMode:local.captionLayout?.readingMode??'sentence',target,terms:liveGlossary(speech.context).length>0}),
+          textStream:profile?.stream,readingMode:local.captionLayout?.readingMode??'sentence',target,terms:liveGlossary(effectiveTerms(speech,running()?state.pageUrl:undefined)).length>0}),
         policy:{maxQueue:LIVE_QUEUE_LIMIT,skipAfterMs:SKIP_AFTER_MS,expireAfterMs:EXPIRE_AFTER_MS,
           translationTimeoutMs:TRANSLATION_TIMEOUT_MS,silenceDurationMs:vadSilenceMs(speech.silenceDurationMs)}
       };
@@ -401,7 +465,6 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         if(running())await serial(()=>stop('语音配置已修改，请重新开始。'));
         await chrome.storage.local.set({speechSettings:next,glossaryStore:store});
         deps.onGlossarySync?.(store);
-        speechGlossary=liveGlossary(next.context);
         return true;
       };
       return deps.serializeGlossary?deps.serializeGlossary(save):save();
@@ -435,5 +498,5 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       if(!running())await start(false,tabId);
     });
   }
-  return {ready:loaded,route,footprint,statusForTab,controlTab,refreshGlossary,stopIfRunning:async(msg:string)=>{await loaded;if(running())await serial(()=>stop(msg));},activeTabId:()=>running()?state.tabId:-1};
+  return {ready:loaded,route,footprint,statusForTab,controlTab,refreshGlossary,stopIfRunning:async(msg:string)=>{await loaded;if(running())await serial(()=>stop(msg));},activeTabId:()=>running()?state.tabId:-1,activeProfileId:()=>running()?config?.profileId:undefined};
 }

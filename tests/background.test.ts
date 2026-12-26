@@ -21,7 +21,7 @@ function storage(data:Record<string,any>){
 
 const session:Record<string,any>={videoTabs:[7,8],taskBudgets:{'7:0:job':{chars:10,limit:10000}},
   'page:7':{...EMPTY_STATUS,state:'watching'},pageContexts:{'youtube:v:promote':{name:'Page',terms:'页'.repeat(700),style:'natural',background:'',enabled:true,pageKey:"youtube:v:promote"}}};
-const local:Record<string,any>={settings:structuredClone(DEFAULT_SETTINGS),
+const local:Record<string,any>={settings:structuredClone(DEFAULT_SETTINGS),selectionOrigins:[],
   speechSettings:{...DEFAULT_SPEECH,model:STREAMING_MODEL,endpoint:'wss://test.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference'},
   glossaryStore:structuredClone(DEFAULT_GLOSSARIES)};
 local.settings.profiles[0].apiKey='fixture';
@@ -51,6 +51,12 @@ function rpc(type:string,extra:object={},sender:object=ui):Promise<any>{
     if(reply.ok)resolve(reply.data);else reject(new Error(reply.error));
   }));
 }
+
+test('an existing opt-out is preserved when initializing selection defaults',async()=>{
+  assert.deepEqual(await rpc('selection:origins'),[]);
+  assert.equal(local.selectionDefaultsVersion,1);
+  assert.deepEqual(await rpc('selection:state',{url}),{enabled:false,supported:true});
+});
 
 test('restored video tabs accept all layout and transcript messages, SPA retains budget, unload and close prune it',async()=>{
   await rpc('transcript:record',{source:'字',translation:'text',startMs:55},page);
@@ -141,4 +147,103 @@ test('context generation uses the shared scheduler between captions and whole pa
   assert.equal(out.draft.name,'Scene');
   assert.equal(enqueue.mock.calls.length,1);
   assert.equal(enqueue.mock.calls[0].arguments[0],5);
+});
+
+test('page, retry and video stay bound to the starting document and profile across preference changes',async t=>{
+  const original=structuredClone(local.settings),first=original.profiles[0];
+  const second={...first,id:'other',model:'another-model',baseUrl:'https://other.example.test'};
+  await rpc('settings:save',{settings:{...original,profiles:[first,second]}});
+  const sender={...page,documentId:'doc'};
+  const calls:string[]=[];
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+    calls.push(url);
+    return Response.json({choices:[{message:{content:JSON.stringify({segments:[{id:'s',text:'结果'}]})}}]});
+  });
+  try{
+    await rpc('tab:action',{action:'start'});
+    const taskId=sent.findLast(m=>m.type==='page:start').taskId;
+    await rpc('video:action',{action:'start'});
+    await rpc('preferences:save',{profileId:second.id,target:'ja',display:'replace'});
+    const input={kind:'page',taskId,requestId:'a',profileId:first.id,target:original.target,
+      blocks:[{id:'b',context:'',segments:[{id:'s',text:'source'}]}]};
+    await rpc('translate',{input},sender);
+    await rpc('tab:action',{action:'retry'});
+    assert.equal(sent.at(-1).taskId,taskId);
+    await rpc('task:cancel',{taskId},sender);
+    await rpc('tab:action',{action:'retry'});
+    const retry=sent.at(-1).taskId;
+    assert.notEqual(retry,taskId);
+    const budget=session.taskBudgets['7:0:'+retry];
+    assert.equal(budget.chars,6);assert.equal(budget.profileId,first.id);
+    assert.equal('apiKey' in budget,false);assert.equal('apiKey' in session.videoBindings[7],false);
+    await rpc('translate',{input:{...input,taskId:retry,requestId:'b'}},sender);
+    const subtitle={...input,kind:'subtitle',taskId:'subtitle-1',requestId:'c'};
+    await rpc('translate',{input:subtitle},sender);
+    for(const invalid of [{...subtitle,profileId:second.id},{...subtitle,target:'ja'},input]){
+      await assert.rejects(rpc('translate',{input:invalid},sender),/失效/);
+    }
+    await assert.rejects(rpc('translate',{input:subtitle},{...sender,documentId:'other-doc'}),/失效/);
+    await rpc('settings:save',{settings:{...original,profiles:[{...first,baseUrl:'https://changed.example.test'}]}});
+    await assert.rejects(rpc('translate',{input:subtitle},sender),/已更改/);
+    await assert.rejects(rpc('translate',{input:{...input,taskId:retry}},sender),/已更改/);
+    await assert.rejects(rpc('tab:action',{action:'retry'}),/已更改/);
+    await rpc('video:action',{action:'stop'});
+    await assert.rejects(rpc('translate',{input:subtitle},sender),/失效/);
+    assert.deepEqual(calls,['https://api.deepseek.com/chat/completions','https://api.deepseek.com/chat/completions']);
+  }finally{
+    await rpc('settings:save',{settings:original});
+    onRemoved.fire(7);await turn();
+  }
+});
+
+test('failed preference writes leave the active settings intact and subsequent changes recover',async t=>{
+  const original=await rpc('settings:get');
+  const prefs={target:'ja',display:original.display,profileId:original.activeProfileId};
+  const set=chromeMock.storage.local.set;
+  const save=t.mock.method(chromeMock.storage.local,'set',async()=>{throw new Error('storage full');});
+  await assert.rejects(rpc('preferences:save',prefs),/storage full/);
+  assert.deepEqual(await rpc('settings:get'),original);
+  save.mock.mockImplementation(set);
+  await rpc('preferences:save',prefs);
+  await rpc('preferences:save',prefs);
+  assert.equal(save.mock.callCount(),2);assert.equal(local.settings.target,'ja');
+  await rpc('preferences:save',{...prefs,target:original.target});
+});
+
+test('connection tests bypass cached responses and allow keyless loopback only',async t=>{
+  const original=structuredClone(local.settings);
+  const profile={...original.profiles[0],apiKey:'',baseUrl:'http://[::1]:11434/v1'};
+  const request={input:{kind:'test',requestId:'request',taskId:'test',profileId:profile.id,target:original.target,
+    blocks:[{id:'b',context:'',segments:[{id:'s',text:'check'}]}]}};
+  const fetch=t.mock.method(globalThis,'fetch',async()=>Response.json({choices:[{message:{content:'{"segments":[{"id":"s","text":"通过"}]}'}}]}));
+  try{
+    await rpc('settings:save',{settings:{...original,profiles:[profile]}});
+    assert.equal((await rpc('page:config',{},page)).ready,true);
+    await rpc('translate',request);await rpc('translate',request);
+    profile.baseUrl='https://localhost.example.test';
+    await rpc('settings:save',{settings:{...original,profiles:[profile]}});
+    assert.equal((await rpc('page:config',{},page)).ready,false);
+    await assert.rejects(rpc('translate',request),/API Key/);
+    assert.equal(fetch.mock.callCount(),2);
+  }finally{await rpc('settings:save',{settings:original});}
+});
+
+test('timeline seek never redirects to an unrelated active tab or accepts an unhandled message',async t=>{
+  const other={id:10,url:'https://example.test',active:true};
+  t.mock.method(chromeMock.tabs,'query',async()=>[other]);
+  const send=t.mock.method(chromeMock.tabs,'sendMessage',async()=>false);
+  const execute=t.mock.method(chromeMock.scripting,'executeScript',async()=>[{result:false}]);
+  await assert.rejects(rpc('transcript:seek',{url,timeMs:3000}),/原视频/);
+  await assert.rejects(rpc('transcript:seek',{url,timeMs:-1}),/无效/);
+  assert.equal(send.mock.callCount(),0);assert.equal(execute.mock.callCount(),0);
+  await assert.rejects(rpc('transcript:seek',{url:other.url+'#test',timeMs:3000}),/播放器/);
+  assert.equal(execute.mock.callCount(),1);
+  assert.deepEqual(execute.mock.calls[0].arguments[0].args,[3,other.url]);
+  other.url=url+'&t=42';
+  send.mock.mockImplementation(async()=>true);
+  await rpc('transcript:seek',{url,timeMs:1400});
+  assert.equal(send.mock.calls.at(-1)!.arguments[1].expectedUrl,other.url);
+  other.url='https://www.bilibili.com/video/BV1test?p=2';
+  await assert.rejects(rpc('transcript:seek',{url:'https://www.bilibili.com/video/BV1test?p=1',timeMs:900}),/原视频/);
+  assert.equal(execute.mock.callCount(),1);
 });

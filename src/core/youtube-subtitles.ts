@@ -78,9 +78,11 @@ function langBase(code: string): string {
 export function selectYouTubeTrack(
   tracks: YouTubeTrackInfo[],
   activeTrack?: YouTubeActiveTrack,
-  targetLang = 'zh-Hans'
+  targetLang = 'zh-Hans',
+  videoId?: string
 ): YouTubeTrackInfo | undefined {
-  const valid = tracks.filter(t => t && typeof t.baseUrl === 'string' && isValidYouTubeTimedTextUrl(t.baseUrl));
+  const valid = tracks.filter(t => t && typeof t.baseUrl === 'string' && isValidYouTubeTimedTextUrl(t.baseUrl)
+    && (!videoId || new URL(t.baseUrl).searchParams.get('v') === videoId));
   if (!valid.length) return undefined;
   if (activeTrack?.vssId) {
     const exact = valid.find(t => t.vssId === activeTrack.vssId);
@@ -112,18 +114,22 @@ export function decodeHtmlEntities(input: string): string {
 
 export async function readTimedText(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<string> {
   const reader = body.getReader(), decoder = new TextDecoder();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, {once: true});
   let text = '';
   try {
     while (true) {
       signal.throwIfAborted();
       const {done, value} = await reader.read();
+      signal.throwIfAborted();
       const chunk = decoder.decode(value, {stream: !done});
       if (text.length + chunk.length > 2_000_000) throw new Error('字幕轴过大。');
       text += chunk;
       if (done) return text;
     }
   } finally {
-    void reader.cancel().catch(() => {});
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -187,12 +193,38 @@ function normalizeTimeline(raw: RawCue[]): RawCue[] {
       prev.end = Math.max(prev.end, cue.end);
       continue;
     }
-    if (prev && prev.end > cue.start && cue.start > prev.start) {
-      prev.end = cue.start;
+    if (prev && cue.start > prev.start) {
+      // Multiple speakers can share a timestamp. End the whole group together.
+      for (let i = out.length - 1; i >= 0 && out[i].start === prev.start; i--) {
+        out[i].end = Math.min(out[i].end, cue.start);
+      }
     }
     out.push({ ...cue });
   }
   return out;
+}
+
+// The normalized timeline has no overlap across distinct start times. Include
+// simultaneous speakers and keep both lookback and prefetch bounded.
+export function timelineWindow(cues:SubtitleCue[], time:number, horizon:number):SubtitleCue[]{
+  let low=0,high=cues.length;
+  while(low<high){
+    const mid=(low+high)>>>1;
+    if(cues[mid].start<=time)low=mid+1;
+    else high=mid;
+  }
+  const start=cues[low-1]?.start;
+  const available:SubtitleCue[]=[];
+  for(let index=low-1;index>=Math.max(0,low-12)&&cues[index].start===start;index--){
+    if(cues[index].end>time)available.push(cues[index]);
+  }
+  available.reverse();
+  for(let index=low;index<cues.length&&available.length<12;index++){
+    const cue=cues[index];
+    if(cue.start>horizon)break;
+    available.push(cue);
+  }
+  return available;
 }
 
 function parseJson3(raw: string): RawCue[] {

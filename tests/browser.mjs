@@ -63,6 +63,7 @@ async function rpc(type,extra={}){return ui.evaluate(async({type,extra})=>{const
 async function activate(){await worker.evaluate(id=>chrome.tabs.update(id,{active:true}),tabId);}
 async function isInjected(){const result=await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>!!globalThis.__siTranslate}),tabId);return result[0]?.result;}
 async function act(action){await activate();return rpc('tab:action',{action});}
+async function displayPage(display){return worker.evaluate(({id,display})=>chrome.tabs.sendMessage(id,{type:'page:display',display},{frameId:0}),{id:tabId,display});}
 async function status(){return worker.evaluate(id=>chrome.tabs.sendMessage(id,{type:'page:get-status'},{frameId:0}),tabId);}
 async function until(predicate,timeout=12000){const start=performance.now();while(performance.now()-start<timeout){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,60));}throw new Error('Condition timed out');}
 async function complete(){await until(async()=>['watching','done'].includes((await status()).state));}
@@ -191,6 +192,19 @@ try{
     const before=requests.length;await page.locator('#dynamic').evaluate(el=>{const p=document.createElement('p');p.id='added';p.textContent='New dynamic content.';el.append(p);});
     await until(async()=>await page.locator('#added').textContent()==='动态新增内容。');await new Promise(resolve=>setTimeout(resolve,800));assert.equal(requests.length,before+1);
   });
+  await step('Continuous page updates do not starve translation or send whitespace-only chunks',async()=>{
+    const before=requests.length,source='While the clock keeps ticking.'+' '.repeat(2200);
+    await page.locator('#dynamic').evaluate((el,source)=>{
+      const p=document.createElement('p'),clock=document.createElement('span');
+      p.id='ticking';p.textContent=source;el.append(p,clock);
+      globalThis.clockTimer=setInterval(()=>clock.classList.toggle('tick'),60);
+    },source);
+    try{
+      await until(async()=>await page.locator('#ticking').textContent()==='译：'+source,4000);
+      assert.equal(requests.length,before+1);
+      assert.ok(requests.at(-1).blocks.every(b=>b.segments.every(s=>s.text.trim())));
+    }finally{await page.evaluate(()=>clearInterval(globalThis.clockTimer));}
+  });
   await step('Open Shadow DOM and newly revealed text translate without exposing closed roots',async()=>{
     await page.evaluate(()=>{const host=document.createElement('article-card');host.id='shadow-card';host.attachShadow({mode:'open'}).innerHTML='<p>Shadow article text.</p>';document.body.append(host);const closed=document.createElement('closed-card');closed.attachShadow({mode:'closed'}).innerHTML='<p>Closed hidden text.</p>';document.body.append(closed);document.querySelector('#hidden').style.display='block';});
     await until(async()=>await page.locator('#shadow-card p').textContent()==='译：Shadow article text.');
@@ -208,11 +222,42 @@ try{
     await new Promise(r=>setTimeout(r,550));
     assert.equal(await count(),0);
   });
+  await step('Revealing a hidden paragraph applies the latest display mode without another translation',async()=>{
+    const before=requests.length,chars=(await status()).chars,plain=page.locator('#plain');
+    await plain.evaluate(el=>el.hidden=true);
+    await displayPage('bilingual');
+    assert.equal(await plain.textContent(),'你好，世界。');
+    await plain.evaluate(el=>el.hidden=false);
+    await until(async()=>await plain.textContent()==='Hello world.你好，世界。');
+    await plain.evaluate(el=>el.hidden=true);
+    await displayPage('replace');
+    assert.equal(await plain.textContent(),'Hello world.你好，世界。');
+    await plain.evaluate(el=>el.hidden=false);
+    await until(async()=>await plain.textContent()==='你好，世界。');
+    assert.equal((await status()).chars,chars);assert.equal(requests.length,before);
+  });
+  await step('Editing a detached paragraph before reinsertion replaces stale bilingual text exactly once',async()=>{
+    await displayPage('bilingual');
+    const added=page.locator('#added'),before=requests.length;
+    assert.equal(await added.textContent(),'New dynamic content.动态新增内容。');
+    await added.evaluate(async el=>{
+      const parent=el.parentElement;
+      el.remove();
+      await Promise.resolve(); // let the removal observer run before changing the detached text
+      el.firstChild.data='Reused paragraph.';
+      parent.append(el);
+    });
+    await until(async()=>await added.textContent()==='Reused paragraph.译：Reused paragraph.');
+    assert.equal(await added.locator('[data-si-owned=translation]').count(),1);
+    assert.equal(requests.length,before+1);
+  });
   await step('Display switch and restore keep website updates',async()=>{
     const settings=await rpc('settings:get');await rpc('preferences:save',{target:settings.target,display:'bilingual',profileId:settings.activeProfileId});await act('display');
     assert.equal(await page.locator('#plain').evaluate(el=>el.firstChild.textContent),'Hello world.');assert.equal(await page.locator('#plain [data-si-owned=translation]').textContent(),'你好，世界。');assert.equal(await page.locator('#plain [data-si-owned=translation]').evaluate(el=>getComputedStyle(el).display),'block');
     await page.locator('#changing').evaluate(el=>{el.textContent='Updated by the website.';});await act('restore');
     assert.equal(await page.locator('#plain').textContent(),'Hello world.');assert.equal(await page.locator('#changing').textContent(),'Updated by the website.');assert.equal(await page.locator('[data-si-owned=translation]').count(),0);
+    assert.equal(await page.locator('#ticking').textContent(),'While the clock keeps ticking.'+' '.repeat(2200));
+    assert.equal(await page.locator('#added').textContent(),'Reused paragraph.');
     await rpc('preferences:save',{target:settings.target,display:'replace',profileId:settings.activeProfileId});
   });
   await step('Selection makes no network call before explicit click and then streams a floating result',async()=>{
@@ -222,6 +267,26 @@ try{
     await until(()=>requests.length===before+1);assert.equal(requests.at(-1).blocks[0].context,'');assert.equal(requests.at(-1).blocks[0].segments[0].text,'This is the selected sentence.');
     const cdp=await context.newCDPSession(page);await until(async()=>{const tree=await cdp.send('Accessibility.getFullAXTree');return tree.nodes.some(n=>n.name?.value==='这是选中的句子。');});await cdp.detach();
     await page.screenshot({path:'artifacts/selection-result.png'});await page.keyboard.press('Escape');assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
+  });
+  await step('Opt-in selection context excludes protected text and a pinned card survives another selection',async()=>{
+    const settings=await rpc('settings:get'),before=requests.length;
+    await rpc('settings:save',{settings:{...settings,includeContext:true}});
+    try{
+      await page.locator('#selection').evaluate(el=>{
+        el.innerHTML='<b>Pick me</b> in this paragraph.<span hidden>secret</span><em style="display:none">hidden</em><span translate="no">protected</span><i contenteditable>draft</i><script>private</script>';
+        const sel=getSelection();sel.selectAllChildren(el.firstChild);el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));
+      });
+      const panel=page.locator('[data-si-owned=panel]');await panel.waitFor();
+      assert.equal(requests.length,before);
+      const box=await panel.boundingBox();await page.mouse.click(box.x+17,box.y+17);
+      await until(async()=>!!await captionButton('复制'));
+      assert.equal(requests.at(-1).blocks[0].context,'Pick me in this paragraph.');
+      const pin=await captionButton('钉住窗口');await page.mouse.click(pin.x,pin.y);
+      await until(async()=>!!await captionButton('取消钉住'));
+      await page.locator('#plain').evaluate(el=>{getSelection().selectAllChildren(el);el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));});
+      await new Promise(r=>setTimeout(r,200));
+      assert.ok(await captionButton('取消钉住'));assert.equal(requests.length,before+1);
+    }finally{await page.keyboard.press('Escape');await rpc('settings:save',{settings});}
   });
   await step('Real mouse selection inside nested Shadow DOM anchors next to the comment and clicks translate only that text',async()=>{
     await page.goto(`${origin}/selection`);await until(isInjected);const before=requests.length;
@@ -281,11 +346,23 @@ try{
   });
   await step('Invalid model output leaves original text, exposes failure and retries only failed batches',async()=>{
     await rpc('cache:clear');behavior='invalid';await act('start');await complete();assert.equal(await page.locator('#plain').textContent(),'Hello world.');assert.ok((await status()).failed>0);
-    behavior='normal';await act('retry');await complete();assert.equal(await page.locator('#plain').textContent(),'你好，世界。');assert.equal((await status()).failed,0);await act('restore');
+    const before=requests.length;
+    await page.evaluate(()=>{document.querySelector('#mixed').hidden=true;document.querySelector('#link').setAttribute('translate','no');});
+    behavior='normal';await act('retry');await complete();assert.equal(await page.locator('#plain').textContent(),'你好，世界。');
+    const s=await status();assert.equal(s.failed,0);assert.equal(s.total,s.completed);
+    assert.doesNotMatch(JSON.stringify(requests.slice(before).map(r=>r.blocks)),/documentation|English and 日本語 mixed/);
+    assert.equal(await page.locator('#link').textContent(),'documentation');
+    await act('restore');
+    await page.evaluate(()=>{document.querySelector('#mixed').hidden=false;document.querySelector('#link').removeAttribute('translate');});
   });
   await step('Late response cannot overwrite newer website content',async()=>{
-    await rpc('cache:clear');delay=500;await act('start');await until(()=>requests.at(-1)?.blocks.some(b=>b.segments.some(s=>s.text==='Original content.')));
+    const before=requests.length;
+    await rpc('cache:clear');delay=500;await act('start');await until(()=>requests.slice(before).some(r=>r.blocks.some(b=>b.segments.some(s=>s.text==='Original content.'))));
+    await page.locator('#mixed').evaluate(el=>el.contentEditable='true');
     await page.locator('#changing').evaluate(el=>{el.textContent='Updated by the website.';});await complete();await until(async()=>await page.locator('#changing').textContent()==='网站更新了内容。');
+    assert.equal(await page.locator('#mixed').textContent(),'English and 日本語 mixed.');
+    await page.locator('#mixed').evaluate(el=>el.removeAttribute('contenteditable'));
+    await until(async()=>await page.locator('#mixed').textContent()==='英语和日语混合。');
     await act('restore');assert.equal(await page.locator('#changing').textContent(),'Updated by the website.');delay=0;
   });
   await step('Output truncation automatically subdivides without writing incomplete translations',async()=>{
@@ -369,7 +446,36 @@ try{
     const start=performance.now();await act('start');await complete();const durationMs=Math.round(performance.now()-start),tasks=await page.evaluate(()=>globalThis.longTasks),firstTranslationMs=await page.evaluate(()=>globalThis.firstTranslationMs);
     await cdp.send('HeapProfiler.collectGarbage');const after=await metrics();
     const data={loadedChars,sourceChars:(await status()).chars,durationMs,firstTranslationMs:Math.round(firstTranslationMs),baselineHeapBytes:Math.round(baseline.JSHeapUsedSize),translatedHeapBytes:Math.round(after.JSHeapUsedSize),heapDeltaBytes:Math.round(after.JSHeapUsedSize-baseline.JSHeapUsedSize),longTasks:tasks,maxLongTaskMs:Math.round(Math.max(0,...tasks)),requests:requests.length-before};
-    await writeFile('artifacts/performance.json',JSON.stringify(data,null,2));assert.ok((await status()).limited);assert.ok((await status()).chars<=100000);assert.equal(tasks.length,0,'No added main-thread task over 50 ms');assert.ok(data.requests<=40,'Short paragraphs must be batched to control API overhead');await act('restore');await cdp.detach();
+    await writeFile('artifacts/performance.json',JSON.stringify(data,null,2));assert.ok((await status()).limited);assert.ok((await status()).chars<=100000);assert.equal(tasks.length,0,'No added main-thread task over 50 ms');assert.ok(data.requests<=40,'Short paragraphs must be batched to control API overhead');await cdp.detach();
+  });
+  await step('Switching display during a yielded long-page restore cannot repaint restored paragraphs',async()=>{
+    await displayPage('bilingual');
+    const annotations=page.locator('[data-si-owned=translation]'),count=await annotations.count();
+    assert.ok(count>1000);
+    // Intercept only the first zero-delay yield in the isolated world to reproduce the race.
+    await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{
+      const schedule=globalThis.setTimeout;
+      let time=performance.now();
+      performance.now=()=>time+=7;
+      globalThis.setTimeout=(fn,delay,...args)=>{
+        if(delay!==0)return schedule(fn,delay,...args);
+        globalThis.setTimeout=schedule;delete performance.now;
+        globalThis.resumeRestore=()=>fn(...args);
+      };
+    }}),tabId);
+    const restoring=act('restore');
+    try{
+      await until(async()=>await annotations.count()===count-1);
+      await displayPage('replace');
+    }finally{
+      await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{
+        globalThis.resumeRestore?.();delete globalThis.resumeRestore;
+      }}),tabId);
+      await restoring;
+    }
+    assert.equal((await status()).state,'idle');
+    assert.equal(await annotations.count(),0);
+    assert.ok(await page.locator('p').evaluateAll(ps=>ps.every((el,i)=>el.textContent===`Paragraph ${i}: Clear language makes a better reading experience.`)));
   });
   async function videoAct(action,bilingual){await activate();return rpc('video:action',{action,...(typeof bilingual==='boolean'?{bilingual}:{})});}
   async function captionText(){const session=await context.newCDPSession(page);try{const tree=await session.send('Accessibility.getFullAXTree');return tree.nodes.filter(n=>n.role?.value==='StaticText').map(n=>n.name?.value??'').join('\n');}finally{await session.detach();}}
@@ -949,6 +1055,24 @@ try{
     assert.equal(store.profiles.find(p=>p.id===store.activeId).terms,terms);
     await rpc('speech:settings-save',{settings:saved});
   });
+  await step('Options preserve unsaved context when toggling flags or cancelling a new pack',async()=>{
+    await ui.reload();
+    await until(async()=>await ui.locator('#glossary-list option').count()>0);
+    const initial=await ui.locator('#speech-context').inputValue();
+    const wiki=ui.locator('#context-wiki'),checked=await wiki.isChecked();
+    await ui.locator('#glossary-name').fill('未保存的草稿');
+    await ui.locator('#speech-context').fill('未保存的术语');
+    await wiki.setChecked(!checked);
+    await until(async()=>(await rpc('glossary:get')).store.wikiLookup!==checked);
+    assert.equal(await ui.locator('#glossary-name').inputValue(),'未保存的草稿');
+    assert.equal(await ui.locator('#speech-context').inputValue(),'未保存的术语');
+    await wiki.setChecked(checked);
+    await until(async()=>(await rpc('glossary:get')).store.wikiLookup===checked);
+    await ui.locator('#glossary-new').click();
+    await ui.locator('#speech-context').fill('新草稿');
+    await ui.locator('#glossary-clear').click();
+    assert.equal(await ui.locator('#speech-context').inputValue(),initial);
+  });
   await step('Isolated side panel fixture hides unrelated summaries and cancels the generating session on pagehide',async()=>{
     const sp=await context.newPage();
     try{
@@ -959,6 +1083,7 @@ try{
         let calls=0;
         chrome.runtime.sendMessage=async m=>{
           if(m.type==='transcript:list')return {ok:true,data:{sessions,license:{active:true,state:'active'}}};
+          if(m.type==='transcript:delete')globalThis.deletedSession=m.id;
           if(m.type==='transcript:summarize'){
             if(++calls===1)return {ok:true,data:{markdown:'Summary of alpha'}};
             return new Promise(resolve=>{globalThis.finishSummary=()=>resolve({ok:true,data:{markdown:'Late summary'}});});
@@ -984,6 +1109,10 @@ try{
       assert.equal(cancelled,'beta');
       await until(async()=>await sp.locator('#ai-summary-btn').isEnabled());
       assert.equal(await sp.locator('#summary-box').isHidden(),true);
+      await sp.locator('#delete-session').click();
+      await select.selectOption('beta');
+      await sp.locator('#delete-session').click();
+      assert.equal(await sp.evaluate(()=>globalThis.deletedSession),undefined);
     }finally{await sp.close();}
   });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));

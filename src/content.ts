@@ -10,15 +10,15 @@ function boot(){
   const blocked='script,style,noscript,code,pre,kbd,samp,textarea,input,select,option,svg,math,canvas,video,audio,track,.ytp-caption-window-container,.bpx-player-subtitle-panel-wrap,.bili-subtitle-x-subtitle-panel,[data-a-target="player-captions-container"],.player-captions-container,[contenteditable]:not([contenteditable="false"]),[translate="no"],[hidden],[aria-hidden="true"],[data-si-owned]';
   const selectionBlocked='input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-si-owned]';
   const blockSelector='p,h1,h2,h3,h4,h5,h6,li,td,th,dt,dd,button,label,figcaption,blockquote,summary,caption';
-  interface Record {node:Text;source:string;applied:string;ids:string[];texts:Map<string,string>;root:Element;annotation?:HTMLElement;version:number;state:'queued'|'translated'|'failed'}
-  interface Work {block:TextBlock;records:Record[];version:number;priority:number;failures:number;tokens:number}
+  interface Record {node:Text;source:string;applied:string;parts:TextBlock['segments'];texts:Map<string,string>;annotation?:HTMLElement;display?:DisplayMode}
+  interface Work {block:TextBlock;records:Record[];order:number;priority:number;failures:number;tokens:number}
   let config:PublicConfig|undefined,taskId='',generation=0,startToken=0,sequence=0,active=false,processing=false;
-  let status:PageStatus={...EMPTY_STATUS},observer:MutationObserver|undefined,muted=0;
+  let status:PageStatus={...EMPTY_STATUS},observer:MutationObserver|undefined;
   const records=new Map<Text,Record>();let pending:Work[]=[];const failed:Work[]=[];
-  const changed=new Set<Node>();let mutationTimer:ReturnType<typeof setTimeout>|undefined,statusTimer:ReturnType<typeof setTimeout>|undefined;
+  let mutationTimer:ReturnType<typeof setTimeout>|undefined,statusTimer:ReturnType<typeof setTimeout>|undefined;
   let observedShadows=new WeakSet<ShadowRoot>();
-  const observeOptions:MutationObserverInit={childList:true,characterData:true,subtree:true,attributes:true,attributeFilter:['hidden','open','aria-hidden','class','style','translate']};
-  let panelHost:HTMLElement|undefined,panelRoot:ShadowRoot|undefined,selectionText='',selectionContext='',selectionTask='',selectionRequest='',selectionAnchor:DOMRect|undefined;
+  const observeOptions:MutationObserverInit={childList:true,characterData:true,subtree:true,attributes:true,attributeFilter:['hidden','open','aria-hidden','class','style','translate','contenteditable']};
+  let panelHost:HTMLElement|undefined,panelRoot:ShadowRoot|undefined,selectionText='',selectionContext:string|undefined,selectionTask='',selectionRequest='',selectionAnchor:DOMRect|undefined;
   let selectionRange:Range|undefined,selectionRoots:ShadowRoot[]=[],selectionPoint:{x:number;y:number}|undefined,selectionBackward=false;
   let selectionTimer:ReturnType<typeof setTimeout>|undefined,selectionPhase:'button'|'loading'|'result'='button';
   let selectionEnabled=false,panelDragged=false,panelPinned=false,selectionTarget='',copyResetTimer:ReturnType<typeof setTimeout>|undefined;
@@ -35,7 +35,13 @@ function boot(){
       if(!step.done)ensureSelectionSmooth();
     });
   }
-  async function refreshSelection(){try{const state=await message<{enabled:boolean}>({type:'selection:state'});selectionEnabled=state.enabled;if(!selectionEnabled)closePanel();}catch{selectionEnabled=false;}}
+  let selectionRevision=0;
+  async function refreshSelection(){
+    const revision=++selectionRevision;
+    const state=await message<{enabled:boolean}>({type:'selection:state'}).catch(()=>({enabled:false}));
+    if(revision!==selectionRevision||signal.aborted)return;
+    selectionEnabled=state.enabled;if(!selectionEnabled)closePanel();
+  }
 
   async function message<T=unknown>(value:{type:string;[key:string]:unknown}):Promise<T>{
     if(!chrome.runtime?.id)throw new Error('扩展已更新或重新加载，请刷新网页后重试。');
@@ -56,15 +62,28 @@ function boot(){
   }
   const yieldThread=()=>new Promise<void>(resolve=>setTimeout(resolve,0));
   function isBlocked(element:Element,selector:string){let current:Element|undefined=element;while(current){if(current.closest(selector))return true;const root=current.getRootNode();current=root instanceof ShadowRoot?root.host:undefined;}return false;}
-  function mutedWrite(fn:()=>void){muted++;try{fn();}finally{muted--;}}
-  function same(record:Record,version:number){return record.node.isConnected&&record.version===version&&record.node.data===record.applied;}
+  function visibleText(parent:Element,node:Text){
+    const style=getComputedStyle(parent);
+    if(style.visibility!=='visible'||style.display==='none')return false;
+    if(parent.getClientRects().length)return true;
+    if(style.display!=='contents')return false;
+    const range=document.createRange();range.selectNode(node);return range.getClientRects().length>0;
+  }
+  // Identity also distinguishes a node that was reused by the site between two requests.
+  function current(record:Record){
+    const node=record.node;
+    if(records.get(node)!==record)return false;
+    if(node.isConnected&&node.ownerDocument===document&&node.data===record.applied&&node.parentElement&&!isBlocked(node.parentElement,blocked))return true;
+    // Completed results can be rendered locally if the site later reveals this node.
+    if(record.texts.size!==record.parts.length)records.delete(node);
+    return false;
+  }
   function split(text:string,max=1000){const pieces:string[]=[];let remaining=text;while(remaining.length>max){let cut=Math.max(remaining.lastIndexOf(' ',max),remaining.lastIndexOf('\n',max));if(cut<max*.6)cut=max;if(/[\uD800-\uDBFF]/.test(remaining.charAt(cut-1)))cut--;pieces.push(remaining.slice(0,cut));remaining=remaining.slice(cut);}if(remaining)pieces.push(remaining);return pieces;}
   function translatedValue(record:Record){
-    const sourceParts=split(record.source);
-    return record.ids.map((id,i)=>{
+    return record.parts.map(({id,text:source})=>{
       const text=(record.texts.get(id)??'').trim();
-      if(!text)return '';
-      return (sourceParts[i].match(/^\s*/)?.[0]??'')+text+(sourceParts[i].match(/\s*$/)?.[0]??'');
+      if(!text)return source.trim()?'':source;
+      return (source.match(/^\s*/)?.[0]??'')+text+(source.match(/\s*$/)?.[0]??'');
     }).join('');
   }
   const bilingualBlockTags=new Set(['P','H1','H2','H3','H4','H5','H6','LI','BLOCKQUOTE','FIGCAPTION','DT','DD','TD','TH']);
@@ -80,50 +99,48 @@ function boot(){
     return true;
   }
   function renderRecord(record:Record,display:DisplayMode){
-    if(!same(record,record.version)||record.texts.size!==record.ids.length)return;
+    if(record.texts.size!==record.parts.length||!current(record))return;
     const translation=translatedValue(record);
-    mutedWrite(()=>{
-      record.annotation?.remove();record.annotation=undefined;
-      if(display==='replace'){record.node.data=translation;record.applied=translation;}
-      else {
-        record.node.data=record.source;record.applied=record.source;
-        const clean=translation.trim();
-        if(clean){
-          const block=isStandaloneBlockText(record.node);
-          const span=document.createElement('span');span.dataset.siOwned='translation';span.lang=config?.target??'zh-Hans';
-          if(block){
-            span.textContent=clean;
-            span.style.cssText='display:block;margin-top:.32em;padding:.1em 0 .1em .65em;border-inline-start:2px solid color-mix(in srgb,currentColor 26%,transparent);color:inherit;opacity:.82;font-size:.93em;line-height:1.55;font-weight:400;overflow-wrap:anywhere;';
-          }else{
-            span.textContent=` ${clean}`;
-            span.style.cssText='color:inherit;opacity:.78;margin-inline-start:.3em;font-size:.93em;overflow-wrap:anywhere;';
-          }
-          record.node.after(span);record.annotation=span;
-        }
+    record.annotation?.remove();record.annotation=undefined;
+    record.applied=display==='replace'?translation:record.source;
+    if(record.node.data!==record.applied)record.node.data=record.applied;
+    if(display==='bilingual'&&translation.trim()){
+      const block=isStandaloneBlockText(record.node);
+      const span=document.createElement('span');span.dataset.siOwned='translation';span.lang=config?.target??'zh-Hans';
+      if(block){
+        span.textContent=translation.trim();
+        span.style.cssText='display:block;margin-top:.32em;padding:.1em 0 .1em .65em;border-inline-start:2px solid color-mix(in srgb,currentColor 26%,transparent);color:inherit;opacity:.82;font-size:.93em;line-height:1.55;font-weight:400;overflow-wrap:anywhere;';
+      }else{
+        span.textContent=` ${translation.trim()}`;
+        span.style.cssText='color:inherit;opacity:.78;margin-inline-start:.3em;font-size:.93em;overflow-wrap:anywhere;';
       }
-    });record.state='translated';
+      record.node.after(span);record.annotation=span;
+    }
+    record.display=display;
   }
   async function collect(root:Node,run:number){
     const shadowRoots:ShadowRoot[]=[];
     function discover(element:Element){if(element.shadowRoot&&!isBlocked(element,blocked)){shadowRoots.push(element.shadowRoot);if(observer&&!observedShadows.has(element.shadowRoot)){observer.observe(element.shadowRoot,observeOptions);observedShadows.add(element.shadowRoot);}}}
-    if(root instanceof Element)discover(root);
-    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT|NodeFilter.SHOW_ELEMENT);let candidate:Node|null=root.nodeType===Node.TEXT_NODE?root:walker.nextNode();
+    if(run!==generation||!active||!root.isConnected)return;
+    if(root instanceof Element){if(isBlocked(root,blocked))return;discover(root);}
+    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT|NodeFilter.SHOW_ELEMENT,
+      node=>node instanceof Element&&node.matches(blocked)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT);
+    let candidate:Node|null=root.nodeType===Node.TEXT_NODE?root:walker.nextNode();
     const groups=new Map<Element,Record[]>(),visibility=new Map<Element,boolean>();let sliceStart=performance.now();
     while(candidate){
       if(run!==generation||!active)return;
       if(candidate instanceof Element){discover(candidate);candidate=walker.nextNode();if(performance.now()-sliceStart>6){await yieldThread();sliceStart=performance.now();}continue;}
-      const node=candidate as Text,parent=node.parentElement;
-      if(parent&&node.data.trim()&&/\p{L}/u.test(node.data)&&!isBlocked(parent,blocked)&&!records.has(node)){
+      const node=candidate as Text,parent=node.parentElement,existing=records.get(node);
+      if(existing&&existing.display!==status.display)renderRecord(existing,status.display);
+      if(parent&&!existing&&/\p{L}/u.test(node.data)&&!isBlocked(parent,blocked)){
         const container=parent.closest(blockSelector)??parent;
         let visible=visibility.get(parent);
-        if(visible===undefined){const style=getComputedStyle(parent);let hasRect=parent.getClientRects().length>0;
-          if(!hasRect&&style.display==='contents'){const range=document.createRange();range.selectNode(node);hasRect=range.getClientRects().length>0;}
-          visible=style.visibility==='visible'&&style.display!=='none'&&hasRect;visibility.set(parent,visible);}
+        if(visible===undefined){visible=visibleText(parent,node);visibility.set(parent,visible);}
         if(visible){
           if(status.chars+node.data.length>config!.maxPageChars){status.limited=true;}
           else {
-            const id=++sequence,parts=split(node.data),ids=parts.map((_,i)=>`s${id}_${i}`);
-            const record:Record={node,source:node.data,applied:node.data,ids,texts:new Map(),root:container,version:0,state:'queued'};
+            const id=++sequence,parts=split(node.data).map((text,i)=>({id:`s${id}_${i}`,text}));
+            const record:Record={node,source:node.data,applied:node.data,parts,texts:new Map()};
             records.set(node,record);status.chars+=node.data.length;
             if(!groups.has(container))groups.set(container,[]);groups.get(container)!.push(record);
           }
@@ -135,18 +152,34 @@ function boot(){
     for(const [container,list] of groups){
       if(run!==generation||!active)return;
       const rect=container.getBoundingClientRect();const priority=rect.bottom>=0&&rect.top<=innerHeight?0:Math.abs(rect.top)+1000;
-      const context=list.map(r=>r.source).join('').slice(0,2500);
       let segments:TextBlock['segments']=[],used:Record[]=[];let chars=0,tokens=0;
-      const flush=()=>{if(!segments.length)return;pending.push({block:{id:`b${++sequence}`,context,segments},records:[...new Set(used)],version:0,priority,failures:0,tokens});status.total++;segments=[];used=[];chars=0;tokens=0;};
-      for(const record of list){const parts=split(record.source);for(let i=0;i<parts.length;i++){
-        const estimated=estimateOutputTokens(parts[i]);
-        if(chars+parts[i].length>6000||segments.length>=64||tokens+estimated>1800)flush();
-        segments.push({id:record.ids[i],text:parts[i]});used.push(record);chars+=parts[i].length;tokens+=estimated;
+      const flush=()=>{
+        if(!segments.length)return;
+        const order=++sequence,context=segments.map(s=>s.text).join('').slice(0,2500);
+        pending.push({block:{id:`b${order}`,context,segments},records:[...new Set(used)],order,priority,failures:0,tokens});
+        status.total++;segments=[];used=[];chars=0;tokens=0;
+      };
+      for(const record of list){for(const part of record.parts){
+        // Keep long indentation and blank lines in place without sending invalid empty segments.
+        if(!part.text.trim()){record.texts.set(part.id,'');continue;}
+        const estimated=estimateOutputTokens(part.text);
+        if(chars+part.text.length>6000||segments.length>=64||tokens+estimated>1800)flush();
+        segments.push(part);used.push(record);chars+=part.text.length;tokens+=estimated;
       }}flush();
       if(performance.now()-sliceStart>6){await yieldThread();sliceStart=performance.now();}
     }
-    pending.sort((a,b)=>a.priority-b.priority);publish();
     for(const shadow of shadowRoots)await collect(shadow,run);
+  }
+  function pruneWork(item:Work){
+    const valid=item.records.filter(current);
+    if(!valid.length){status.total--;return false;}
+    if(valid.length!==item.records.length){
+      const kept=new Set(valid.flatMap(r=>r.parts));
+      item.records=valid;
+      item.block.segments=item.block.segments.filter(s=>kept.has(s));
+      item.block.context=item.block.segments.map(s=>s.text).join('').slice(0,2500);
+    }
+    return true;
   }
   async function requestBatch(work:Work[],run:number){
     const thisTask=taskId;
@@ -158,8 +191,7 @@ function boot(){
       const output=new Map(result.segments.map(s=>[s.id,s.text]));let start=performance.now();
       for(const item of work){
         for(const record of item.records){
-          if(!same(record,item.version))continue;
-          for(const id of record.ids){const text=output.get(id);if(text!==undefined)record.texts.set(id,text);}
+          for(const {id} of record.parts){const text=output.get(id);if(text!==undefined)record.texts.set(id,text);}
           renderRecord(record,status.display);
           if(performance.now()-start>6){await yieldThread();start=performance.now();if(run!==generation||!active)return;}
         }
@@ -167,19 +199,22 @@ function boot(){
       }
     }catch(error){
       if(run!==generation||!active)return;
-      for(const w of work){w.failures++;failed.push(w);for(const r of w.records)if(same(r,w.version))r.state='failed';status.failed++;}
-      status.message=error instanceof Error?error.message:'部分内容翻译失败。';
+      for(const w of work)if(pruneWork(w)){w.failures++;failed.push(w);status.failed++;}
+      if(status.failed)status.message=error instanceof Error?error.message:'部分内容翻译失败。';
     }finally{clearInterval(keepalive);if(run===generation)publish();}
   }
   async function drain(run:number){
-    if(processing||run!==generation||!active)return;processing=true;status.state='translating';publish();
+    if(run!==generation||!active)return;
+    // Sort once per scan, then pop in viewport and document order.
+    pending.sort((a,b)=>b.priority-a.priority||b.order-a.order);
+    if(processing)return;processing=true;status.state='translating';publish();
     const worker=async()=>{while(active&&run===generation&&pending.length){
       const batch:Work[]=[];let chars=0,contexts=0,count=0,tokens=0,maxBlocks=64,maxTokens=1800;
-      while(pending.length){const next=pending[0],size=next.block.segments.reduce((n,s)=>n+s.text.length,0);
+      while(pending.length){const next=pending.at(-1)!,size=next.block.segments.reduce((n,s)=>n+s.text.length,0);
         const nextMaxBlocks=next.failures>=2?1:next.failures===1?4:64,nextMaxTokens=next.failures>=1?600:1800;
         const limitBlocks=Math.min(maxBlocks,nextMaxBlocks),limitTokens=Math.min(maxTokens,nextMaxTokens);
         if(batch.length&&(chars+size>9000||contexts+next.block.context.length>10000||count+next.block.segments.length>192||batch.length>=limitBlocks||tokens+next.tokens>limitTokens))break;
-        pending.shift();if(!next.records.some(r=>same(r,next.version)))continue;
+        pending.pop();if(!pruneWork(next))continue;
         batch.push(next);chars+=size;contexts+=next.block.context.length;count+=next.block.segments.length;tokens+=next.tokens;maxBlocks=limitBlocks;maxTokens=limitTokens;
       }
       if(batch.length)await requestBatch(batch,run);else await yieldThread();
@@ -189,13 +224,20 @@ function boot(){
     finally{if(run===generation){processing=false;status.state=active&&config?.dynamic?'watching':active?'done':'stopped';publish(true);}}
     if(run===generation&&pending.length&&active)void drain(run);
   }
-  async function processChanges(){
-    mutationTimer=undefined;if(!active)return;
-    const run=generation,nodes=new Set(changed);changed.clear();
+  async function processChanges(nodes:Set<Node>,removed:boolean,run:number){
+    const before=sequence,limited=status.limited;
     let cleanupStart=performance.now();
-    for(const [node,record] of records){
-      if(!node.isConnected){record.annotation?.remove();records.delete(node);}
-      else if(nodes.size&&node.data!==record.applied){mutedWrite(()=>record.annotation?.remove());record.version++;records.delete(node);}
+    // Text and attribute updates need no sweep of unrelated restore records.
+    if(removed)for(const [node,record] of records){
+      // The site may have changed text while detached, outside the observer's subtree.
+      if(!node.isConnected||node.ownerDocument!==document||node.data!==record.applied){record.annotation?.remove();records.delete(node);}
+      if(performance.now()-cleanupStart>6){await yieldThread();cleanupStart=performance.now();if(run!==generation||!active)return;}
+    }
+    for(const node of nodes){
+      if(node instanceof Text){
+        const record=records.get(node);
+        if(record&&node.data!==record.applied){record.annotation?.remove();records.delete(node);}
+      }
       if(performance.now()-cleanupStart>6){await yieldThread();cleanupStart=performance.now();if(run!==generation||!active)return;}
     }
     // Skip descendants if a changed ancestor is already scheduled.
@@ -207,13 +249,28 @@ function boot(){
       await collect(node,run);
       if(run!==generation||!active)return;
     }
-    if(run===generation)void drain(run);
+    if(sequence!==before)void drain(run);
+    else if(status.limited!==limited)publish();
   }
   function watch(){
+    const run=generation;
+    let changed=new Set<Node>(),removed=false;
+    // A continuously changing clock or progress bar must not starve other dynamic content.
+    // Coalesce mutations while scanning and never overlap two asynchronous walks.
+    function schedule(){
+      if(mutationTimer||(!changed.size&&!removed))return;
+      mutationTimer=setTimeout(async()=>{
+        if(run!==generation||!active)return;
+        try{
+          if(status.state==='scanning')return;
+          const nodes=changed,cleanup=removed;changed=new Set();removed=false;
+          await processChanges(nodes,cleanup,run);
+        }finally{if(run===generation){mutationTimer=undefined;schedule();}}
+      },350);
+    }
     observedShadows=new WeakSet();
     observer=new MutationObserver(events=>{
-      if(muted||!active)return;
-      let removed=false;
+      if(!active||run!==generation)return;
       for(const event of events){
         if(event.target instanceof Element&&event.target.closest('[data-si-owned]'))continue;
         if(!removed)for(const node of event.removedNodes){
@@ -223,13 +280,13 @@ function boot(){
         else if(event.type==='characterData'){const record=records.get(event.target as Text);if(record&&event.target.textContent===record.applied)continue;changed.add(event.target);}
         else for(const node of event.addedNodes)if(!(node instanceof Element&&node.hasAttribute('data-si-owned')))changed.add(node);
       }
-      if(changed.size||removed){if(mutationTimer)clearTimeout(mutationTimer);mutationTimer=setTimeout(()=>void processChanges(),350);}
+      schedule();
     });observer.observe(document.body,observeOptions);
   }
   function stop(invalidateStart=true,publishStatus=true){
     if(invalidateStart)startToken++;
     const oldTask=taskId;active=false;generation++;processing=false;observer?.disconnect();observer=undefined;
-    if(mutationTimer)clearTimeout(mutationTimer);mutationTimer=undefined;changed.clear();pending=[];
+    if(mutationTimer)clearTimeout(mutationTimer);mutationTimer=undefined;pending=[];
     if(oldTask)message({type:'task:cancel',taskId:oldTask}).catch(()=>{});
     status.state='stopped';if(publishStatus)publish(true);
   }
@@ -237,12 +294,14 @@ function boot(){
     stop(invalidateStart);const run=generation;let start=performance.now();
     for(const record of records.values()){
       if(run!==generation)return;
-      if(record.node.isConnected&&record.node.data===record.applied)record.node.data=record.source;
+      if(record.node.isConnected&&record.node.ownerDocument===document&&record.node.data===record.applied&&record.applied!==record.source)record.node.data=record.source;
       record.annotation?.remove();
+      // A concurrent display change must not repaint nodes that have already been restored.
+      records.delete(record.node);
       if(performance.now()-start>6){await yieldThread();start=performance.now();}
     }
     if(run!==generation)return;
-    records.clear();failed.length=0;status={...EMPTY_STATUS,display:config?.display??'replace'};publish(true);
+    failed.length=0;status={...EMPTY_STATUS,display:config?.display??'replace'};publish(true);
   }
   async function start(next:PublicConfig,id:string){
     const token=++startToken;await restore(false);if(token!==startToken)return;
@@ -254,16 +313,21 @@ function boot(){
     await collect(document.body,run);if(run===generation&&active)void drain(run);
   }
   async function display(mode:DisplayMode){
+    const run=generation;
     status.display=mode;let start=performance.now();
-    for(const record of records.values()){if(record.state==='translated')renderRecord(record,mode);if(performance.now()-start>6){await yieldThread();start=performance.now();}}
+    for(const record of records.values()){
+      if(run!==generation||status.display!==mode)return;
+      if(record.display!==mode)renderRecord(record,mode);
+      if(performance.now()-start>6){await yieldThread();start=performance.now();}
+    }
     publish(true);
   }
   function retry(id:string){
-    if(!taskId||!config)return;
+    if(!taskId||!config||!failed.length)return;
     taskId=id;
     if(!active){active=true;generation++;processing=false;if(config.dynamic)watch();}
-    let count=0;for(const work of failed.splice(0)){if(work.records.some(r=>same(r,work.version))){pending.push(work);count++;}}
-    status.failed=Math.max(0,status.failed-count);status.message='';void drain(generation);
+    for(const work of failed)pending.push(work);
+    failed.length=0;status.failed=0;status.message='';void drain(generation);
   }
 
   const panelCss=`:host{all:initial;color-scheme:light dark;position:fixed;z-index:2147483647;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;font-size:13px;color:#141518;line-height:1.5;-webkit-font-smoothing:antialiased}
@@ -361,6 +425,8 @@ function boot(){
   }
   function closePanel(){
     stopSelectionSmooth();selectionPacer.reset();
+    if(selectionTimer){clearTimeout(selectionTimer);selectionTimer=undefined;}
+    selectionText='';selectionContext=undefined;selectionRange=undefined;selectionAnchor=undefined;selectionRoots=[];selectionPoint=undefined;
     if(copyResetTimer){clearTimeout(copyResetTimer);copyResetTimer=undefined;}
     if(selectionTask)message({type:'task:cancel',taskId:selectionTask}).catch(()=>{});
     selectionTask='';selectionRequest='';selectionPhase='button';panelDragged=false;panelPinned=false;selectionTarget='';panelHost?.remove();panelHost=undefined;panelRoot=undefined;
@@ -397,7 +463,7 @@ function boot(){
     return `<span class="mini-mark" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 32 32" fill="none"><rect x="4" y="4" width="16" height="16" rx="4" fill="white" fill-opacity="0.34"/><rect x="12" y="12" width="16" height="16" rx="4" fill="white"/><path d="M20 14.5V17M16 17H24M22 17.8L16.5 24M19 19L23.5 24" stroke="#2b5ce0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
   }
   function trigger(){
-    closePanel();selectionPhase='button';createPanel();
+    selectionPhase='button';createPanel();
     const b=document.createElement('button');b.type='button';b.className='trigger';
     b.setAttribute('aria-label','翻译选中文字');b.title='翻译选中文字（思译）';
     b.innerHTML=`<svg width="18" height="18" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4" fill="white" fill-opacity="0.32"/><path d="M9 17L12 9L15 17M10 14.5H14" stroke="white" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><rect x="12" y="12" width="16" height="16" rx="4" fill="white"/><path d="M20 14.5V17M16 17H24M22 17.8L16.5 24M19 19L23.5 24" stroke="#2b5ce0" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -459,7 +525,7 @@ function boot(){
         actions.append(copyBtn);
         const saveBtn=button('☆ 收藏',()=>{
           saveBtn.disabled=true;
-          void message({type:'vocab:add',term:selectionText,translation:text,context:selectionContext,sourceUrl:location.href,sourceTitle:document.title})
+          void message({type:'vocab:add',term:selectionText,translation:text,context:paragraphContext(),sourceUrl:location.href,sourceTitle:document.title})
             .then(()=>{saveBtn.textContent='★ 已收藏';saveBtn.classList.add('copied');const hint=card.querySelector('.hint');if(hint)hint.textContent='已加入思译生词本';})
             .catch(()=>{saveBtn.disabled=false;const hint=card.querySelector('.hint');if(hint)hint.textContent='收藏失败，请重试。';});
         });
@@ -472,6 +538,20 @@ function boot(){
       const hint=document.createElement('div');hint.className='hint';hint.textContent=error?'原文未改动 · 可前往扩展设置检查配置':'';card.append(hint);
     }
     panelRoot.append(card);positionPanel();if(focused)closeBtn.focus({preventScroll:true});
+  }
+  // Read only on explicit translation with context enabled, or when saving vocabulary.
+  function paragraphContext(){
+    if(selectionContext!==undefined)return selectionContext;
+    const start=selectionRange?.startContainer,element=start instanceof Element?start:start?.parentElement;
+    if(!element?.isConnected||selectionRange?.collapsed)return '';
+    const walker=document.createTreeWalker(element.closest(blockSelector)??element,NodeFilter.SHOW_TEXT);
+    let text='';
+    for(let count=0;count<256&&text.length<2500;count++){
+      const node=walker.nextNode() as Text|null;if(!node)break;
+      const parent=node.parentElement;
+      if(parent&&!isBlocked(parent,blocked)&&visibleText(parent,node))text+=node.data.slice(0,2500-text.length);
+    }
+    return selectionContext=text;
   }
   async function translateSelection(next?:PublicConfig){
     if(selectionTask)message({type:'task:cancel',taskId:selectionTask}).catch(()=>{});
@@ -488,7 +568,7 @@ function boot(){
       const select=panelRoot?.querySelector<HTMLSelectElement>('.lang-select');if(select)select.value=target;
       heartbeat=setInterval(()=>message({type:'task:heartbeat'}).catch(()=>{}),15000);
       const response=await message<TranslationResult>({type:'translate',input:{kind:'selection',taskId:localTask,requestId,profileId:c.profileId,target,
-        blocks:[{id:'selection',context:c.includeContext?selectionContext.slice(0,2500):'',segments:[{id:'selection-text',text:selectionText}]}]}});
+        blocks:[{id:'selection',context:c.includeContext?paragraphContext():'',segments:[{id:'selection-text',text:selectionText}]}]}});
       if(selectionTask!==localTask)return;stopSelectionSmooth();selectionPacer.reset();selectionPhase='result';showResult(response.segments[0].text);
     }catch(error){if(selectionTask===localTask){stopSelectionSmooth();selectionPacer.reset();selectionPhase='result';showResult(error instanceof Error?error.message:'翻译失败，请重试。',true);}}
     finally{if(heartbeat)clearInterval(heartbeat);}
@@ -526,8 +606,8 @@ function boot(){
     else {if(roots.length)selectionRoots=roots;selectionPoint=undefined;}
   }
   function detectSelection(){
-    if(!selectionEnabled)return;
-    if(selectionPhase==='loading')return;
+    selectionTimer=undefined;
+    if(!selectionEnabled||panelPinned||selectionPhase==='loading')return;
     const selection=getSelection(),text=selection?.toString().trim()??'';
     if(!text||!selection){if(selectionPhase==='button')closePanel();return;}
     selectionBackward=selection.direction==='backward';const range=readSelectionRange(selection);
@@ -538,14 +618,19 @@ function boot(){
     // Inaccessible roots can use this pointer release; an unknown/zero range must never anchor at (0, 0).
     const anchor=range?selectionRect(range):selectionPoint?new DOMRect(selectionPoint.x,selectionPoint.y,0,0):undefined;
     if(!anchor){if(selectionPhase==='button')closePanel();return;}
-    selectionText=text;selectionContext=range?(element.closest(blockSelector)??element).textContent?.slice(0,2500)??'':'';
-    selectionRange=range;selectionAnchor=anchor;trigger();
+    // Keyboard extension of the same selection may not expose the original open shadow path.
+    const roots=selectionRoots;closePanel();selectionRoots=roots;
+    selectionText=text;selectionRange=range;selectionAnchor=anchor;trigger();
   }
   // No text leaves the page in these selection listeners; only an explicit click invokes translation.
-  document.addEventListener('pointerup',event=>{if(panelHost&&event.composedPath().includes(panelHost))return;rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,90);},{signal,passive:true});
-  document.addEventListener('keyup',event=>{if(event.key==='Escape'){if(selectionTimer)clearTimeout(selectionTimer);closePanel();return;}if(event.shiftKey||['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)){if(panelHost&&event.composedPath().includes(panelHost))return;rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,100);}},{signal});
+  function scheduleSelection(event:Event,delay:number){
+    if(!selectionEnabled||panelPinned||(panelHost&&event.composedPath().includes(panelHost)))return;
+    rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,delay);
+  }
+  document.addEventListener('pointerup',event=>scheduleSelection(event,90),{signal,passive:true});
+  document.addEventListener('keyup',event=>{if(event.key==='Escape'){closePanel();return;}if(event.shiftKey||event.key.startsWith('Arrow'))scheduleSelection(event,100);},{signal});
   document.addEventListener('pointerdown',event=>{if(panelHost&&!panelPinned&&!event.composedPath().includes(panelHost)&&selectionPhase!=='button')closePanel();},{signal,passive:true});
-  document.addEventListener('scroll',()=>{if(selectionPhase==='button')closePanel();},{signal,passive:true,capture:true});
+  document.addEventListener('scroll',()=>{if(selectionPhase==='button'&&(panelHost||selectionTimer))closePanel();},{signal,passive:true,capture:true});
   window.addEventListener('resize',positionPanel,{signal,passive:true});
   window.addEventListener('pagehide',()=>{
     stop(true,false);closePanel();
@@ -555,7 +640,7 @@ function boot(){
     if(value?.type==='selection:refresh'){void refreshSelection();respond(true);return;}
     if(value?.type==='selection:progress'&&value.requestId===selectionRequest&&selectionPhase==='loading'){const displayed=selectionPacer.setTarget(selectionRequest,value.text,performance.now(),{snap:reducedMotion()});showResult(displayed,false,true);if(selectionPacer.hasPending())ensureSelectionSmooth();respond(true);return;}
     if(value?.type==='selection:open'){
-      selectionText=String(value.text??'');selectionContext='';selectionRange=undefined;selectionAnchor=new DOMRect(Math.max(12,innerWidth-390),80,1,1);closePanel();createPanel();void translateSelection(value.config);respond(true);return;
+      closePanel();selectionText=String(value.text??'');selectionContext='';selectionAnchor=new DOMRect(Math.max(12,innerWidth-390),80,1,1);createPanel();void translateSelection(value.config);respond(true);return;
     }
     if(!value?.type?.startsWith('page:'))return;
     const operation=async()=>{switch(value.type){

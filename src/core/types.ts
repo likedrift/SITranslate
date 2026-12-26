@@ -86,10 +86,18 @@ export function videoStatusOrEmpty(value:unknown):VideoStatus{return isVideoStat
 export function isTarget(target: unknown): target is string {
   return typeof target === 'string' && LANGUAGES.some(([id]) => id === target);
 }
+export function profileReady(p: Profile | undefined): boolean {
+  if (!p?.model.trim()) return false;
+  if (p.apiKey.trim()) return true;
+  try {
+    const url = new URL(p.baseUrl);
+    return ['http:', 'https:'].includes(url.protocol) && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  } catch { return false; }
+}
 export function configFor(settings: Settings): PublicConfig {
   const p = settings.profiles.find(p => p.id === settings.activeProfileId);
   return { profileId: p?.id ?? '', profileName: p?.name ?? '', target: settings.target,
     display: settings.display, includeContext: settings.includeContext,
     maxPageChars: settings.maxPageChars, dynamic: settings.dynamic,
-    ready: !!(p?.apiKey && p?.model) };
+    ready: profileReady(p) };
 }

@@ -35,7 +35,7 @@ test('onboarding accepts keyless IPv6 loopback but requires a key on other hosts
     await new Promise<void>(resolve=>setImmediate(resolve));
   };
   await save('http://[::1]:11434/v1');
-  assert.equal(saved[0].profiles[0].apiKey,'ollama');
+  assert.equal(saved[0].profiles[0].apiKey,'','An empty local key must not invent a bearer credential');
   await save('https://localhost.example.test');
   assert.equal(saved.length,1);
   assert.deepEqual(permissions,['http://[::1]/*']);

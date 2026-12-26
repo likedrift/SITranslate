@@ -1,4 +1,4 @@
-import {type Settings,type Profile,type TranslationResult} from '../core/types';
+import {profileReady,type Settings,type Profile,type TranslationResult} from '../core/types';
 import type {CaptionLayout} from '../core/caption-layout';
 import type {ContextDraft,ContextStyle,GlossaryStore} from '../core/glossary';
 import type {LicenseStatus} from '../core/license';
@@ -103,15 +103,16 @@ document.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach(btn=>btn.a
   if(!settings)return;capture();
   const preset=PROVIDER_PRESETS[btn.dataset.preset??''];if(!preset)return;
   const current=settings.profiles.find(p=>p.id===editing);
-  if(current&&!current.apiKey.trim()&&settings.profiles.length===1){
+  const tip=btn.dataset.preset==='ollama'?'本机服务可留空 API Key，保存后使用。':'填写 API Key 后保存。';
+  if(current&&!current.apiKey.trim()&&!profileReady(current)&&settings.profiles.length===1){
     Object.assign(current,{...preset,apiKey:''});
     settings.activeProfileId=current.id;
-    fillProfile();markDirty(`已载入 ${preset.name} 预设，填写 API Key 后保存。`);
+    fillProfile();markDirty(`已载入 ${preset.name} 预设。${tip}`);
     return;
   }
   if(settings.profiles.length>=12){feedback('最多保存 12 个服务配置。','error');return;}
   const profile:Profile={id:crypto.randomUUID(),apiKey:'',...preset};
-  settings.profiles.push(profile);settings.activeProfileId=profile.id;editing=profile.id;fillProfile();markDirty(`已新增并设为默认：${preset.name}，填写 API Key 后保存。`);
+  settings.profiles.push(profile);settings.activeProfileId=profile.id;editing=profile.id;fillProfile();markDirty(`已新增并设为默认：${preset.name}。${tip}`);
 }));
 el('is-active').addEventListener('change',()=>{
   if(!settings)return;
@@ -214,7 +215,10 @@ chrome.storage.onChanged.addListener((changes,area)=>{
   if(area!=='local'||!settings)return;
   if(changes.captionLayout?.newValue&&typeof changes.captionLayout.newValue.showOriginal==='boolean')paintCaptionOriginal(changes.captionLayout.newValue.showOriginal);
   if(changes.selectionOrigins){origins=changes.selectionOrigins.newValue??[];void renderOrigins();}
-  if(changes.glossaryStore?.newValue&&!creatingGlossary){glossaryStore=changes.glossaryStore.newValue;renderGlossaries();}
+  if(changes.glossaryStore?.newValue){
+    glossaryStore=changes.glossaryStore.newValue;
+    renderGlossaries(true);
+  }
   if(changes.settings?.newValue&&!dirty){settings=changes.settings.newValue;if(!settings.profiles.some(profile=>profile.id===editing))editing=settings.activeProfileId;applyReading();fillProfile();}
 });
 chrome.permissions.onAdded.addListener(()=>void renderOrigins());
@@ -226,6 +230,8 @@ async function saveSpeech(test=false){
   el<HTMLButtonElement>('speech-save').disabled=true;el<HTMLButtonElement>('speech-test').disabled=true;
   const profileId=value('speech-profile').trim();
   const data:SpeechSettings={apiKey:value('speech-key').trim(),endpoint:value('speech-endpoint').trim(),model:value('speech-model').trim(),language:value('speech-language') as SpeechSettings['language'],context:value('speech-context').trim(),silenceDurationMs:Number(value('speech-vad')) as SpeechSettings['silenceDurationMs'],...(profileId?{profileId}:{})};
+  // A new draft has no saved id. Saving voice settings must not overwrite the active pack with its terms.
+  if(creatingGlossary)data.context=glossaryStore?.profiles.find(p=>p.id===glossaryStore?.activeId)?.terms??'';
   try{
     const next=normalizeSpeech({...data,context:clipSpeechContextForModel(data.context,data.model)});
     await rpc('speech:settings-save',{settings:{...next,context:data.context}});
@@ -286,9 +292,16 @@ requestAnimationFrame(()=>requestAnimationFrame(syncNav));
 
 // Multi-glossary scene context packs, encrypted config backup, and Ed25519 offline Pro license
 let glossaryStore:GlossaryStore|undefined;
-let creatingGlossary=false;
-function renderGlossaries(){
+let creatingGlossary=false,glossaryDirty=false;
+for(const id of ['glossary-name','glossary-background','glossary-style','speech-context']){
+  el(id).addEventListener('input',()=>{glossaryDirty=true;});
+}
+function renderGlossaries(preserveDraft=false){
   if(!glossaryStore)return;
+  el<HTMLInputElement>('context-enabled').checked=glossaryStore.enabled!==false;
+  el<HTMLInputElement>('context-wiki').checked=glossaryStore.wikiLookup===true;
+  if(preserveDraft&&(creatingGlossary||glossaryDirty))return;
+  glossaryDirty=false;
   const sel=el<HTMLSelectElement>('glossary-list');
   sel.replaceChildren();
   for(const p of glossaryStore.profiles){
@@ -296,8 +309,7 @@ function renderGlossaries(){
   }
   sel.value=glossaryStore.activeId;
   const current=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId)??glossaryStore.profiles[0];
-  el<HTMLInputElement>('context-enabled').checked=glossaryStore.enabled!==false;
-  el<HTMLInputElement>('context-wiki').checked=glossaryStore.wikiLookup===true;
+  el<HTMLTextAreaElement>('speech-context').value=current?.terms??'';
   el<HTMLInputElement>('glossary-name').value=current?.name??'';
   el<HTMLTextAreaElement>('glossary-background').value=current?.background??'';
   el<HTMLSelectElement>('glossary-style').value=current?.style??'natural';
@@ -306,8 +318,6 @@ function renderGlossaries(){
 async function refreshGlossaries(){
   const res=await rpc<{store:GlossaryStore}>('glossary:get');
   glossaryStore=res.store;
-  const active=glossaryStore.profiles.find(p=>p.id===glossaryStore!.activeId);
-  if(active)el<HTMLTextAreaElement>('speech-context').value=active.terms;
   creatingGlossary=false;
   renderGlossaries();
 }
@@ -320,7 +330,7 @@ el('context-enabled').addEventListener('change',async()=>{
   const enabled=el<HTMLInputElement>('context-enabled').checked;
   try{
     glossaryStore=await rpc<GlossaryStore>('glossary:toggle',{enabled});
-    renderGlossaries();
+    renderGlossaries(true);
     localStatus('glossary-feedback',enabled?'已启用背景记忆（作用于字幕、语音与网页翻译）。':'已暂停使用背景记忆。','success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换背景记忆失败。','error');}
 });
@@ -328,7 +338,7 @@ el('context-wiki').addEventListener('change',async()=>{
   const wikiLookup=el<HTMLInputElement>('context-wiki').checked;
   try{
     glossaryStore=await rpc<GlossaryStore>('glossary:toggle',{wikiLookup});
-    renderGlossaries();
+    renderGlossaries(true);
     localStatus('glossary-feedback',wikiLookup?'已开启维基百科检索（仅在点击 AI 提炼背景时查询）。':'已关闭维基百科检索。','success');
   }catch(err){localStatus('glossary-feedback',err instanceof Error?err.message:'切换维基百科检索失败。','error');}
 });
@@ -401,6 +411,7 @@ el('context-generate').addEventListener('click',async()=>{
     el<HTMLTextAreaElement>('glossary-background').value=res.draft.background;
     el<HTMLSelectElement>('glossary-style').value=res.draft.style;
     el<HTMLTextAreaElement>('speech-context').value=res.draft.terms;
+    glossaryDirty=true;
     const wikiNote=res.wiki?.title
       ?`已参考维基百科《${res.wiki.title}》`
       :res.wikiStatus==='not_found'
@@ -458,7 +469,7 @@ el('backup-file').addEventListener('change',async()=>{
 
 function paintLicense(status:LicenseStatus){
   const badge=el('pro-badge');
-  badge.textContent=status.active?(status.plan==='lifetime'?'Pro 永久':'Pro 已激活'):'免费版';
+  badge.textContent=status.active?(status.plan==='lifetime'&&status.exp===undefined?'Pro 永久':'Pro 已激活'):'免费版';
   badge.classList.toggle('live',status.active);
   el('pro-status-text').textContent=status.message;
   el('license-deactivate').hidden=!status.active;

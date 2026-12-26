@@ -46,6 +46,26 @@ test('Ed25519 offline license signs, verifies lifetime/annual/expired tokens, an
   const expired = await verifyLicenseToken(annualToken, { nowSec: nowSec + 4000, publicKeyB64 });
   assert.equal(expired.active, false);
   assert.equal(expired.state, 'expired');
+  assert.equal((await verifyLicenseToken(annualToken, { nowSec: nowSec + 3600, publicKeyB64 })).state,'expired');
+  const fixed = await signLicenseToken({v:1,id:'ord-fixed',plan:'lifetime',iat:nowSec,exp:nowSec+50},pair.privateKey);
+  const limited = await verifyLicenseToken(fixed, {nowSec,publicKeyB64});
+  assert.match(limited.message,/有效期/);
+  assert.equal(effectiveLicenseStatus(limited,nowSec+50).state,'expired');
+});
+
+test('backup import rejects broken collections and removes stale model references and keys from redacted data',async()=>{
+  const bundle={settings:structuredClone(DEFAULT_SETTINGS),speechSettings:{...DEFAULT_SPEECH,profileId:'missing',apiKey:'fixture'},
+    captionLayout:structuredClone(DEFAULT_CAPTION),glossaries:structuredClone(DEFAULT_GLOSSARIES),vocab:[]};
+  bundle.settings.profiles[0].apiKey='fixture';
+  const read=(changes:object)=>importBackup(JSON.stringify({format:'si-translate-backup',version:1,mode:'redacted',bundle:{...bundle,...changes}}));
+  const restored=(await read({})).bundle;
+  assert.equal(restored.speechSettings.profileId,undefined);
+  assert.equal(restored.speechSettings.apiKey,'');
+  assert.equal(restored.settings.profiles[0].apiKey,'');
+  await assert.rejects(read({vocab:{}}),/生词本/);
+  await assert.rejects(read({vocab:[{term:'no translation'}]}),/生词本/);
+  await assert.rejects(read({glossaries:{profiles:[{}]}}),/场景包/);
+  await assert.rejects(read({captionLayout:{fontSize:-2}}),/字幕/);
 });
 
 test('backup exports redacted without keys and AES-GCM encrypted round-trip with passphrase protection', async () => {

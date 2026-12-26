@@ -89,7 +89,7 @@ export async function signLicenseToken(payload: LicensePayload, privateKey: Cryp
 
 /** Re-evaluates expiry on a cached LicenseStatus so long-lived workers enforce annual expiry promptly. */
 export function effectiveLicenseStatus(status: LicenseStatus, nowSec = Math.floor(Date.now() / 1000)): LicenseStatus {
-  if (status.active && status.exp !== undefined && nowSec > status.exp) {
+  if (status.active && status.exp !== undefined && nowSec >= status.exp) {
     const dateText = new Date(Math.min(status.exp, MAX_LICENSE_EXP_SEC) * 1000).toISOString().slice(0, 10);
     return {
       ...status,
@@ -142,22 +142,9 @@ export async function verifyLicenseToken(
     return { active: false, state: 'invalid', message: '无法验证激活凭证签名。' };
   }
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
-  if (parsed.exp !== undefined && nowSec > parsed.exp) {
-    const dateText = new Date(parsed.exp * 1000).toISOString().slice(0, 10);
-    return {
-      active: false,
-      state: 'expired',
-      plan: parsed.plan,
-      id: parsed.id,
-      email: parsed.email,
-      iat: parsed.iat,
-      exp: parsed.exp,
-      seats: parsed.seats,
-      message: `思译 Pro 订阅已于 ${dateText} 到期，已平滑切回免费版。`
-    };
-  }
-  const planText = parsed.plan === 'lifetime' ? '买断永久版' : `年付版（有效期至 ${new Date(parsed.exp! * 1000).toISOString().slice(0, 10)}）`;
-  return {
+  const planText = parsed.exp === undefined ? '买断永久版'
+    : `${parsed.plan === 'annual' ? '年付版' : '买断版'}（有效期至 ${new Date(parsed.exp * 1000).toISOString().slice(0, 10)}）`;
+  return effectiveLicenseStatus({
     active: true,
     state: 'active',
     plan: parsed.plan,
@@ -167,7 +154,7 @@ export async function verifyLicenseToken(
     exp: parsed.exp,
     seats: parsed.seats,
     message: `思译 Pro 已激活 · ${planText}`
-  };
+  }, nowSec);
 }
 
 export function hasProFeature(status: LicenseStatus | undefined, _feature: ProFeature): boolean {

@@ -331,6 +331,43 @@ test('SSE retains length termination even when usage arrives in a separate frame
   const wire='data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":5}}\n\ndata: [DONE]\n\n';
   const result=await readSSE(new Response(wire),new AbortController().signal);assert.equal(result.finishReason,'length');assert.equal(result.usage.prompt_tokens,5);
 });
+test('SSE reads split data fields, handles CR-only streams and ignores bytes after DONE',async()=>{
+  const wire='data: {"choices":\rdata: [{"delta":{"content":"你好"}}]}\r\rdata: [DONE]\r\rdata: {"error":"trailing"}\r\r';
+  const result=await readSSE(new Response(wire,{headers:{'Content-Type':'application/json'}}),new AbortController().signal);
+  assert.equal(result.content,'你好');
+  const json=JSON.stringify({choices:[{message:{content:'无流式输出'}}]});
+  assert.equal((await readSSE(new Response(' '+json),new AbortController().signal)).content,'无流式输出');
+  const final='data: {"choices":[{"delta":{"content":"完"},"finish_reason":"stop"}]}';
+  assert.equal((await readSSE(new Response(final),new AbortController().signal)).content,'完');
+  await assert.rejects(readSSE(new Response('data: {"choices":[{"delta":{"content":"半"}}]}\n\n'),new AbortController().signal),/中途断开/);
+  await assert.rejects(readSSE(new Response('data: null\n\n'),new AbortController().signal),ProviderError);
+});
+test('SSE abort cancels the blocked reader before any more data arrives',async()=>{
+  let cancelled=false;
+  const controller=new AbortController();
+  const response=new Response(new ReadableStream({cancel(){cancelled=true;}}));
+  const pending=readSSE(response,controller.signal);
+  controller.abort();
+  await assert.rejects(pending,{name:'AbortError'});
+  assert.equal(cancelled,true);assert.equal(response.body!.locked,false);
+});
+test('compatible local provider can return JSON for a stream request without a dummy authorization header',async t=>{
+  const profile={...DEFAULT_SETTINGS.profiles[0],type:'compatible' as const,baseUrl:'http://127.0.0.1:11434/v1'};
+  const segments=input.blocks[0].segments.map(({id})=>({id,text:'译文'}));
+  const fetch=t.mock.method(globalThis,'fetch',async()=>Response.json({choices:[{message:{content:JSON.stringify({segments})}}]}));
+  const result=await new CompatibleAdapter().translate(profile,input,new AbortController().signal);
+  assert.deepEqual(result.segments,segments);
+  assert.equal(new Headers(fetch.mock.calls[0].arguments[1]?.headers).has('Authorization'),false);
+  assert.equal(fetch.mock.callCount(),1);
+});
+test('speech and site captions with identical text cannot share cached output from different prompts',async()=>{
+  const profile=DEFAULT_SETTINGS.profiles[0];
+  const site={...input,kind:'subtitle' as const,taskId:'subtitle-site'};
+  const live={...site,taskId:'subtitle-live-a'};
+  assert.notEqual(await cacheKey(profile,site),await cacheKey(profile,live));
+  assert.notEqual(await cacheKey(profile,live),await cacheKey({...profile,stream:false},live));
+  assert.equal(await cacheKey(profile,live),await cacheKey(profile,{...live,taskId:'subtitle-live-b'}));
+});
 test('default DeepSeek profile uses valid deepseek-chat model and upgrades untouched legacy placeholder',()=>{
   assert.equal(DEFAULT_SETTINGS.profiles[0].model,'deepseek-chat');
   const legacy=structuredClone(DEFAULT_SETTINGS);

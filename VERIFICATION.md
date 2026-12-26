@@ -1,5 +1,23 @@
 # 版本验证记录
 
+## 0.12.2 网页、字幕与会话回归（2026-12-26）
+
+使用 Windows、Node.js 24.22.1 和仓库已安装的依赖，直接执行脚本。浏览器均使用独立配置和 `--mute-audio`，模型、语音服务和站点页面均在本地模拟。
+
+| 检查 | 结果 |
+| --- | --- |
+| `node node_modules/typescript/bin/tsc --noEmit` | 通过 |
+| `node --import tsx --test tests/*.test.ts` | 224 项通过，0 失败，0 跳过 |
+| `node scripts/build.mjs --edition=pro --zip` 和 `node scripts/build.mjs --zip` | 两个生产包各 29 个文件，Pro 155,880 字节，OSS 155,877 字节 |
+| `node scripts/verify-release.mjs --check-dist` | 两种构建的版本与生产权限均通过校验，最终 dist 与 OSS 包逐文件一致 |
+| `node tests/browser.mjs` | 58 项通过，含长页恢复期间切换双语、隐藏段落重现、节点重挂和背景草稿保留 |
+| `node tests/speech-browser.mjs` | 37 项通过，采集 407 帧数字静音，共 1,302,400 字节 |
+| `node scripts/smoke-sites.mjs` | YouTube、B 站和 Twitch 三组离线页面通过 |
+
+- 最后一轮长页载入 115,890 个字符，翻译 99,965 个字符，34 次本地请求。首段出现用时 45 ms，总耗时 219 ms。未观察到超过 50 ms 的主线程长任务。生产 `content.js` 为 34,428 字节，gzip 后 12,628 字节。
+- 在同一台机器上单独测量时间轴记录函数。预填 2,670 条，再连续追加 100 条，每条含 116 个 ASCII 字符和 50 个汉字。最后 100 次调用耗时从约 321 ms 降至约 5 ms，最终 JSON 均为 1,059,372 字节。回归测试另用乱序插入、修改、转义字符和字节边界核对淘汰结果。此项测量不含 DOM、磁盘或网络。
+- 非零混音和重采样通过不连接扬声器的 `OfflineAudioContext` 验证。没有进行非零实时采集、公网站点探测、付费模型调用或实际直播延迟测量。
+
 ## 0.12.0 成段顺译与字幕阅读（2026-12-20）
 
 在 Windows 上按下表顺序执行。最终一轮十条命令退出码均为 0。

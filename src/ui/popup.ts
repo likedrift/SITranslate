@@ -1,4 +1,4 @@
-import {EMPTY_STATUS,EMPTY_VIDEO_STATUS,isPageStatus,isVideoStatus,type Settings,type PageStatus,type VideoStatus} from '../core/types';
+import {EMPTY_STATUS,EMPTY_VIDEO_STATUS,isPageStatus,isVideoStatus,profileReady,type Settings,type PageStatus,type VideoStatus} from '../core/types';
 import {rpc,el,value,languageOptions,sitePattern,openSidePanelDirect} from './client';
 import {speechStatusOrIdle,type SpeechStatus} from '../core/speech';
 import type {CaptionLayout} from '../core/caption-layout';
@@ -6,7 +6,7 @@ import {activeGlossary,hasSceneContent,resolveEffectiveContext,type ContextDraft
 import {PAUSE_SCROLL_POPUP_NOTE,STREAM_OFF_WARNING} from '../core/live-hints';
 el('caption-pause-note').textContent=PAUSE_SCROLL_POPUP_NOTE;
 let speechProfileId:string|undefined;
-let settings:Settings;let busy=false;let currentTab:chrome.tabs.Tab|undefined;
+let settings:Settings;let busy=false,pageRunning=false,pageRefresh=0;let currentTab:chrome.tabs.Tab|undefined;
 const IDLE_VIDEO_COPY='有字幕的视频可开启翻译。';
 function setBadge(id:string,text:string,live=false){
   const node=el(id);node.textContent=text;node.hidden=!text;node.classList.toggle('live',live);
@@ -47,9 +47,18 @@ function paint(s:PageStatus){
   el('progress-card').hidden=s.state==='idle'&&!detail&&!s.failed&&!s.total;
   el<HTMLButtonElement>('stop').disabled=!['scanning','translating','watching'].includes(s.state);
   el<HTMLButtonElement>('restore').disabled=s.state==='idle'&&!s.completed&&!s.total;
-  el('retry').hidden=!s.failed;el<HTMLButtonElement>('translate').disabled=busy||['scanning','translating'].includes(s.state);
+  pageRunning=['scanning','translating'].includes(s.state);
+  el('retry').hidden=!s.failed;
+  syncPageButtons();
 }
-async function refresh(){try{paint(await rpc<PageStatus>('tab:status'));}catch(err){error(err instanceof Error?err.message:'无法访问当前页面。');}}
+function syncPageButtons(){
+  for(const id of ['translate','retry'])el<HTMLButtonElement>(id).disabled=busy||pageRunning;
+}
+async function refresh(){
+  const token=++pageRefresh;
+  try{const status=await rpc<PageStatus>('tab:status');if(token===pageRefresh)paint(status);}
+  catch(err){if(token===pageRefresh)error(err instanceof Error?err.message:'无法访问当前页面。');}
+}
 function trimDot(text:string){return text.replace(/[。.]+\s*$/,'').trim();}
 function paintVideo(s:VideoStatus){
   if(!isVideoStatus(s))s={...EMPTY_VIDEO_STATUS};
@@ -72,10 +81,18 @@ function paintVideoUnavailable(message:string){
   el('video-start').textContent='当前页面不可用';
 }
 async function refreshVideo(){try{paintVideo(await rpc<VideoStatus>('video:status'));}catch(err){paintVideoUnavailable(err instanceof Error?err.message:'无法读取字幕状态。');}}
-async function videoAction(action:string){try{error('');await preferences();paintVideo(await rpc<VideoStatus>('video:action',{action,bilingual:el<HTMLInputElement>('video-bilingual').checked}));}catch(err){error(err instanceof Error?err.message:'无法操作视频字幕。');}}
+async function videoAction(action:string){try{error('');if(action==='start')await preferences();paintVideo(await rpc<VideoStatus>('video:action',{action,bilingual:el<HTMLInputElement>('video-bilingual').checked}));}catch(err){error(err instanceof Error?err.message:'无法操作视频字幕。');}}
 for(const [id,action] of [['video-start','start'],['video-stop','stop'],['video-retry','retry']])el(id).addEventListener('click',()=>void videoAction(action));
 el('video-bilingual').addEventListener('change',()=>void rpc('caption:save',{patch:{showOriginal:el<HTMLInputElement>('video-bilingual').checked}}).catch(err=>error(err instanceof Error?err.message:'无法保存字幕显示设置。')));
-async function action(action:string){busy=true;error('');el<HTMLButtonElement>('translate').disabled=true;try{await preferences();await rpc('tab:action',{action});await refresh();}catch(err){error(err instanceof Error?err.message:'操作失败。');}finally{busy=false;el<HTMLButtonElement>('translate').disabled=false;}}
+async function action(action:string){
+  busy=true;error('');syncPageButtons();
+  try{
+    if(action==='start')await preferences();
+    await rpc('tab:action',{action});
+    await refresh();
+  }catch(err){error(err instanceof Error?err.message:'操作失败。');}
+  finally{busy=false;syncPageButtons();}
+}
 el('settings').addEventListener('click',()=>chrome.runtime.openOptionsPage());
 el('open-sidepanel').addEventListener('click',()=>{
   const target=currentTab?.id!==undefined?{tabId:currentTab.id}:currentTab?.windowId!==undefined?{windowId:currentTab.windowId}:undefined;
@@ -128,7 +145,7 @@ async function init(){
   speechProfileId=localFlags.speechSettings?.profileId;
   syncSettingsUI(loadedSettings);
   const active=settings.profiles.find(p=>p.id===settings.activeProfileId);
-  if(!active?.apiKey){
+  if(!profileReady(active)){
     error(localFlags.onboardingPending?'首次使用请先配置 API Key，或点击下方 30 秒新手引导。':'请先在设置中填写 API Key 和模型。');
   }else if(localFlags.onboardingPending){
     void chrome.storage.local.set({onboardingPending:false});

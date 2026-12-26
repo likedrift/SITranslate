@@ -14,6 +14,9 @@ let summarizingSessionId = '';
 
 // Incremental DOM cache for timeline entries so live speech updates never destroy scroll or text selection.
 const entryNodes = new Map<string, HTMLElement>();
+// Keep only row values. Capturing a session in a click handler would retain a whole
+// historical snapshot for every row appended while the panel stays open.
+const rowData = new WeakMap<HTMLElement, {entry: TranscriptEntry; url: string; title: string}>();
 let renderedSessionId = '';
 let renderedQuery = '';
 let renderedEmpty = true;
@@ -52,7 +55,7 @@ function showNotice(id: string, text: string, showProCta = false) {
 function paintLicense() {
   const badge = el('sp-plan-badge');
   if (license?.active) {
-    badge.textContent = license.plan === 'lifetime' ? 'Pro 永久' : 'Pro';
+    badge.textContent = license.plan === 'lifetime' && license.exp === undefined ? 'Pro 永久' : 'Pro';
     badge.classList.add('live');
   } else {
     badge.textContent = '免费版';
@@ -65,7 +68,7 @@ function activeSession(): TranscriptSession | undefined {
 }
 
 function entryStarTerm(entry: TranscriptEntry): string {
-  return (entry.source || entry.translation).trim().toLowerCase();
+  return (entry.source || entry.translation).trim().slice(0, 300).toLowerCase();
 }
 
 function isEntryStarred(entry: TranscriptEntry): boolean {
@@ -74,14 +77,16 @@ function isEntryStarred(entry: TranscriptEntry): boolean {
 }
 
 function applyStarState(btn: HTMLButtonElement, starred: boolean) {
-  btn.textContent = starred ? '★ 已藏' : '☆ 收藏';
+  const label = starred ? '★ 已藏' : '☆ 收藏';
+  if (btn.textContent === label) return;
+  btn.textContent = label;
   btn.classList.toggle('is-starred', starred);
 }
 
 function syncTimelineStars() {
   for (const row of entryNodes.values()) {
     const btn = row.querySelector<HTMLButtonElement>('[data-role="star"]');
-    const term = row.dataset.term ?? '';
+    const term = entryStarTerm(rowData.get(row)!.entry);
     if (btn) applyStarState(btn, !!term && vocabTermSet.has(term));
   }
 }
@@ -123,7 +128,6 @@ function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTM
   const row = document.createElement('article');
   row.className = 'sp-entry';
   row.dataset.entryId = entry.id;
-  row.dataset.term = entryStarTerm(entry);
 
   const meta = document.createElement('div');
   meta.className = 'sp-entry-meta';
@@ -135,8 +139,9 @@ function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTM
   timeBtn.textContent = formatClock(entry.startMs);
   timeBtn.title = '点击跳转到视频对应时间';
   timeBtn.addEventListener('click', () => {
-    const startMs = Number(row.dataset.startMs ?? entry.startMs);
-    void rpc('transcript:seek', { timeMs: startMs, url: row.dataset.sessionUrl ?? session.url })
+    const {entry, url} = rowData.get(row)!;
+    void rpc('transcript:seek', { timeMs: entry.startMs, url })
+      .then(() => showNotice('sp-notice', ''))
       .catch(err => showNotice('sp-notice', err instanceof Error ? err.message : '无法跳转播放进度。'));
   });
 
@@ -148,7 +153,8 @@ function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTM
   copyBtn.className = 'sp-ghost';
   copyBtn.textContent = '复制';
   copyBtn.addEventListener('click', () => {
-    const text = row.dataset.copyText ?? (entry.translation || entry.source);
+    const {entry} = rowData.get(row)!;
+    const text = entry.translation || entry.source;
     void navigator.clipboard.writeText(text).then(() => {
       copyBtn.textContent = '已复制';
       setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
@@ -159,21 +165,18 @@ function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTM
   starBtn.type = 'button';
   starBtn.className = 'sp-ghost';
   starBtn.dataset.role = 'star';
-  applyStarState(starBtn, isEntryStarred(entry));
   starBtn.addEventListener('click', () => {
-    const srcText = row.dataset.sourceText ?? entry.source;
-    const transText = row.dataset.transText ?? entry.translation;
-    const startMs = Number(row.dataset.startMs ?? entry.startMs);
+    const {entry, url, title} = rowData.get(row)!;
+    const {source: srcText, translation: transText, startMs} = entry;
     void rpc('vocab:add', {
       term: srcText || transText,
       translation: transText || srcText,
       context: srcText,
-      sourceUrl: row.dataset.sessionUrl ?? session.url,
-      sourceTitle: row.dataset.sessionTitle ?? session.title,
+      sourceUrl: url,
+      sourceTitle: title,
       timestampMs: startMs
     }).then(() => {
       applyStarState(starBtn, true);
-      void refreshVocab();
     }).catch(err => showNotice('sp-notice', err instanceof Error ? err.message : '收藏失败。'));
   });
 
@@ -195,13 +198,11 @@ function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTM
 }
 
 function updateEntryRow(row: HTMLElement, entry: TranscriptEntry, session: TranscriptSession) {
-  row.dataset.startMs = String(entry.startMs);
-  row.dataset.sessionUrl = session.url;
-  row.dataset.sessionTitle = session.title;
-  row.dataset.sourceText = entry.source;
-  row.dataset.transText = entry.translation;
-  row.dataset.copyText = entry.translation || entry.source;
-  row.dataset.term = entryStarTerm(entry);
+  const previous = rowData.get(row);
+  if (previous && previous.url === session.url && previous.title === session.title &&
+      previous.entry.startMs === entry.startMs && previous.entry.source === entry.source &&
+      previous.entry.translation === entry.translation) return;
+  rowData.set(row, {entry, url: session.url, title: session.title});
 
   const timeBtn = row.querySelector<HTMLButtonElement>('[data-role="time"]')!;
   const nextTime = formatClock(entry.startMs);
@@ -212,7 +213,7 @@ function updateEntryRow(row: HTMLElement, entry: TranscriptEntry, session: Trans
   if (trans.textContent !== nextTrans) trans.textContent = nextTrans;
 
   const src = row.querySelector<HTMLElement>('[data-role="source"]')!;
-  const showSrc = !!entry.source && entry.source !== entry.translation;
+  const showSrc = !!entry.source && !!entry.translation && entry.source !== entry.translation;
   src.hidden = !showSrc;
   if (showSrc && src.textContent !== entry.source) src.textContent = entry.source;
 
@@ -380,19 +381,22 @@ async function refreshVocab() {
   syncTimelineStars();
 }
 
-function wireTwoClickConfirm(btnId: string, idleText: string, confirmText: string, onConfirm: () => Promise<void>) {
-  let armed = false;
+function wireTwoClickConfirm(btnId: string, idleText: string, confirmText: string, onConfirm: () => Promise<void>, target = () => btnId) {
+  let armedFor = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
   const reset = () => {
-    armed = false;
+    armedFor = '';
     if (timer) clearTimeout(timer);
     const btn = el<HTMLButtonElement>(btnId);
     btn.textContent = idleText;
     btn.classList.remove('danger-soft');
   };
   el(btnId).addEventListener('click', async () => {
-    if (!armed) {
-      armed = true;
+    const id = target();
+    if (!id) return reset();
+    if (armedFor !== id) {
+      reset();
+      armedFor = id;
       const btn = el<HTMLButtonElement>(btnId);
       btn.textContent = confirmText;
       btn.classList.add('danger-soft');
@@ -438,7 +442,7 @@ wireTwoClickConfirm('delete-session', '删除', '确认删除？', async () => {
   } catch (err) {
     showNotice('sp-notice', err instanceof Error ? err.message : '删除记录失败。');
   }
-});
+}, () => selectedSessionId);
 
 wireTwoClickConfirm('vocab-clear', '清空', '确认清空？', async () => {
   if (!vocabItems.length) return;
