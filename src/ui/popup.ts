@@ -6,7 +6,7 @@ import {activeGlossary,hasSceneContent,resolveEffectiveContext,type ContextDraft
 import {PAUSE_SCROLL_POPUP_NOTE,STREAM_OFF_WARNING} from '../core/live-hints';
 el('caption-pause-note').textContent=PAUSE_SCROLL_POPUP_NOTE;
 let speechProfileId:string|undefined;
-let settings:Settings;let busy=false,pageRunning=false,pageRefresh=0;let currentTab:chrome.tabs.Tab|undefined;
+let settings:Settings;let busy=false,pageRunning=false,pageRefresh=0,speechConnecting=false;let currentTab:chrome.tabs.Tab|undefined;
 const IDLE_VIDEO_COPY='有字幕的视频可开启翻译。';
 function setBadge(id:string,text:string,live=false){
   const node=el(id);node.textContent=text;node.hidden=!text;node.classList.toggle('live',live);
@@ -103,7 +103,14 @@ el('open-welcome').addEventListener('click',()=>void rpc('onboarding:open').catc
 el('shortcut-key').addEventListener('click',()=>void chrome.tabs.create({url:'chrome://extensions/shortcuts'}));
 for(const [id,act]of [['translate','start'],['stop','stop'],['restore','restore'],['retry','retry']])el(id).addEventListener('click',()=>void action(act));
 document.querySelectorAll('input[name="display"]').forEach(input=>input.addEventListener('change',async()=>{try{await preferences();await rpc('tab:action',{action:'display'});}catch(err){error(err instanceof Error?err.message:'无法切换显示。');}}));
-for(const id of ['target','profile'])el(id).addEventListener('change',()=>{if(id==='profile')paintStreamWarning();preferences().catch(err=>error(err.message));});
+for(const id of ['target','profile'])el(id).addEventListener('change',()=>{
+  if(id==='profile'){
+    paintStreamWarning();
+    const chosen=settings?.profiles.find(p=>p.id===value('profile'));
+    if(profileReady(chosen)&&/API Key/.test(el('error').textContent??''))error('');
+  }
+  preferences().catch(err=>error(err.message));
+});
 el('grant-site').addEventListener('click',()=>{
   if(el('grant-site').dataset.enabled==='true'){void chrome.runtime.openOptionsPage();return;}
   // The origin is loaded on opening the popup, so request() is directly inside the user gesture.
@@ -135,6 +142,8 @@ function syncSettingsUI(s:Settings){
   profileSelect.value=settings.activeProfileId;
   const radio=document.querySelector(`input[name="display"][value="${settings.display}"]`) as HTMLInputElement|null;
   if(radio)radio.checked=true;
+  const active=settings.profiles.find(p=>p.id===settings.activeProfileId);
+  if(profileReady(active)&&/API Key/.test(el('error').textContent??''))error('');
   paintStreamWarning();
 }
 async function init(){
@@ -162,9 +171,16 @@ chrome.storage.onChanged.addListener((changes,area)=>{
 chrome.permissions.onAdded.addListener(()=>void refreshSelection());
 chrome.permissions.onRemoved.addListener(()=>void refreshSelection());
 void init().catch(err=>error(err.message));
-async function refreshSpeech(){try{const s=speechStatusOrIdle(await rpc<SpeechStatus>('speech:status'));const base=s.state==='idle'?'未开始':trimDot(s.message);const restart=/开始实时翻译/.test(s.message)&&['stopped','error'].includes(s.state);el('speech-state').hidden=s.state==='idle';el('speech-state').textContent=restart?s.message:base+(s.seconds?` · ${Math.floor(s.seconds/60)}分${String(s.seconds%60).padStart(2,'0')}秒 · 已译 ${s.completed} 段`:'');el('speech-state').className=restart?'status attention':'status';setBadge('speech-badge',s.state==='active'?'运行中':s.state==='connecting'?'连接中':'',s.state==='active'||s.state==='connecting');if(s.state!=='idle')openFold('speech-fold');el<HTMLButtonElement>('speech-stop').disabled=!['active','connecting'].includes(s.state);el<HTMLButtonElement>('speech-start').disabled=s.state==='connecting';el('speech-start').textContent=s.state==='active'?'重新开始':'开始实时翻译';el('speech-usage').hidden=!s.asrUsage;if(s.asrUsage)el('speech-usage').textContent=`已收到语音用量：输入 ${s.asrUsage.inputTokens.toLocaleString()} / 输出 ${s.asrUsage.outputTokens.toLocaleString()} Token（非最终账单）`;el('speech-timing').hidden=!s.timing;if(s.timing)el('speech-timing').textContent=`最近一段：排队 ${s.timing.queueMs}ms · 翻译 ${s.timing.translationMs}ms（从识别文本确认后计时）`;}catch{}}
-el('speech-start').addEventListener('click',async()=>{el<HTMLButtonElement>('speech-start').disabled=true;try{await preferences();settings=await rpc<Settings>('settings:get');paintStreamWarning();await rpc('speech:start');await refreshSpeech();}catch(e){error(e instanceof Error?e.message:'无法开启实时翻译。');}finally{el<HTMLButtonElement>('speech-start').disabled=false;}});
-el('speech-stop').addEventListener('click',()=>void rpc('speech:stop').then(refreshSpeech).catch(e=>error(e.message)));
+async function refreshSpeech(){try{const s=speechStatusOrIdle(await rpc<SpeechStatus>('speech:status'));const base=s.state==='idle'?'未开始':trimDot(s.message);const restart=/开始实时翻译/.test(s.message)&&['stopped','error'].includes(s.state);el('speech-state').hidden=s.state==='idle';el('speech-state').textContent=restart?s.message:base+(s.seconds?` · ${Math.floor(s.seconds/60)}分${String(s.seconds%60).padStart(2,'0')}秒 · 已译 ${s.completed} 段`:'');el('speech-state').className=restart?'status attention':'status';setBadge('speech-badge',s.state==='active'?'运行中':s.state==='connecting'?'连接中':'',s.state==='active'||s.state==='connecting');if(s.state!=='idle')openFold('speech-fold');speechConnecting=s.state==='connecting';el<HTMLButtonElement>('speech-stop').disabled=!['active','connecting'].includes(s.state);el<HTMLButtonElement>('speech-start').disabled=speechConnecting;el('speech-start').textContent=s.state==='active'?'重新开始':'开始实时翻译';el('speech-usage').hidden=!s.asrUsage;if(s.asrUsage)el('speech-usage').textContent=`已收到语音用量：输入 ${s.asrUsage.inputTokens.toLocaleString()} / 输出 ${s.asrUsage.outputTokens.toLocaleString()} Token（非最终账单）`;el('speech-timing').hidden=!s.timing;if(s.timing)el('speech-timing').textContent=`最近一段：排队 ${s.timing.queueMs}ms · 翻译 ${s.timing.translationMs}ms（从识别文本确认后计时）`;}catch{}}
+el('speech-start').addEventListener('click',async()=>{
+  const btn=el<HTMLButtonElement>('speech-start');
+  if(btn.disabled)return;
+  btn.disabled=true;error('');
+  try{await preferences();settings=await rpc<Settings>('settings:get');paintStreamWarning();await rpc('speech:start');await refreshSpeech();}
+  catch(e){speechConnecting=false;error(e instanceof Error?e.message:'无法开启实时翻译。');}
+  finally{btn.disabled=speechConnecting;}
+});
+el('speech-stop').addEventListener('click',()=>{error('');void rpc('speech:stop').then(refreshSpeech).catch(e=>error(e.message));});
 el('speech-settings').addEventListener('click',event=>{event.preventDefault();event.stopPropagation();void chrome.tabs.create({url:chrome.runtime.getURL('options.html#speech')});});
 void refreshSpeech();
 function paintCaption(s:CaptionLayout){if(!s)return;for(const [id,n,unit] of [['font',s.fontSize,'px'],['width',s.width,'%'],['opacity',Math.round(s.opacity*100),'%']] as const){if(document.activeElement!==el(`caption-${id}`))el<HTMLInputElement>(`caption-${id}`).value=String(n);el(`caption-${id}-label`).textContent=n+unit;}el<HTMLSelectElement>('caption-style').value=s.style??'glass';el<HTMLSelectElement>('caption-mode').value=s.mode;el<HTMLSelectElement>('caption-reading').value=s.readingMode??'sentence';el<HTMLInputElement>('caption-lock').checked=s.locked;el<HTMLInputElement>('video-bilingual').checked=s.showOriginal;}

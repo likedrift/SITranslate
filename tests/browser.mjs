@@ -1161,7 +1161,85 @@ try{
       await select.selectOption('beta');
       await sp.locator('#delete-session').click();
       assert.equal(await sp.evaluate(()=>globalThis.deletedSession),undefined);
+      // Cancelling an active summary keeps the Chinese notice even if the promise rejects with AbortError.
+      await sp.evaluate(()=>{
+        const orig=chrome.runtime.sendMessage;
+        chrome.runtime.sendMessage=async m=>{
+          if(m.type==='transcript:summarize')return new Promise((_res,rej)=>{globalThis.abortSummary=()=>rej(new DOMException('The user aborted a request.','AbortError'));});
+          if(m.type==='transcript:summarize-cancel'){queueMicrotask(()=>globalThis.abortSummary?.());return {ok:true};}
+          return orig(m);
+        };
+      });
+      await sp.locator('#ai-summary-btn').click();
+      await until(async()=>await sp.locator('#ai-summary-cancel').isVisible());
+      await sp.locator('#ai-summary-cancel').click();
+      await until(async()=>await sp.locator('#ai-summary-btn').isEnabled());
+      assert.equal(await sp.locator('#sp-notice').textContent(),'已取消生成纪要。');
     }finally{await sp.close();}
+  });
+  await step('Player menu detaches cleanly, preserves rapid font steps, and UI resets stale errors and dirty state',async()=>{
+    // 1. Removing the player control bar while the popover is open must not throw InvalidStateError,
+    // and rapid font + clicks must not roll back when an earlier save settles late.
+    const ytUrl='https://www.youtube.com/watch?v=popover-race';
+    await page.route(ytUrl,r=>r.fulfill({contentType:'text/html',body:`<div id="movie_player"><video muted width="640" height="360"></video><div class="ytp-right-controls"><div class="ytp-right-controls-left"><button>CC</button></div></div></div>`}));
+    const pageErrors=[];
+    const onErr=e=>pageErrors.push(e.message);
+    page.on('pageerror',onErr);
+    try{
+      await page.goto(ytUrl);
+      const ctrl=page.locator('#si-player-controls');
+      await ctrl.waitFor();
+      await ctrl.locator('#toggle').click();
+      await until(async()=>await ctrl.locator('#font-inc').isEnabled());
+      const startFont=parseInt(await ctrl.locator('#font-size-val').textContent(),10);
+      await ctrl.locator('#font-inc').click();
+      await ctrl.locator('#font-inc').click();
+      await until(async()=>await ctrl.locator('#font-size-val').textContent()===`${startFont+4}px`);
+      await page.evaluate(()=>document.querySelector('.ytp-right-controls').remove());
+      await until(async()=>await ctrl.count()===0);
+      assert.deepEqual(pageErrors,[]);
+      await rpc('caption:reset');
+    }finally{page.off('pageerror',onErr);await page.unroute(ytUrl);}
+
+    // 2. Popup clears stale missing-key error on switching to a ready profile and keeps speech-start disabled while connecting.
+    const pop=await context.newPage();
+    try{
+      await pop.addInitScript(()=>{
+        const send=chrome.runtime.sendMessage.bind(chrome.runtime);
+        let speechState='idle';
+        chrome.runtime.sendMessage=async m=>{
+          if(m?.type==='settings:get'){
+            const r=await send(m);
+            const ready=r.data.profiles[0];
+            const empty={...ready,id:'empty-profile',name:'未配置',baseUrl:'https://api.deepseek.com',apiKey:''};
+            return {ok:true,data:{...r.data,activeProfileId:empty.id,profiles:[empty,ready]}};
+          }
+          if(m?.type==='tab:status')return {ok:true,data:{state:'idle',total:0,completed:0,failed:0,limited:false,display:'replace',message:''}};
+          if(m?.type==='preferences:save')return {ok:true,data:true};
+          if(m?.type==='speech:start'){speechState='connecting';return {ok:true,data:{state:'connecting',message:'正在连接语音服务…'}};}
+          if(m?.type==='speech:status'){const r=await send(m);return {ok:true,data:{...r.data,state:speechState,message:speechState==='connecting'?'正在连接语音服务…':'未开始'}};}
+          return send(m);
+        };
+      });
+      await pop.goto(`chrome-extension://${extensionId}/popup.html`);
+      await until(async()=>/API Key/.test(await pop.locator('#error').textContent()??''));
+      const readyId=await pop.locator('#profile option').nth(1).getAttribute('value');
+      await pop.locator('#profile').selectOption(readyId);
+      await until(async()=>await pop.locator('#error').isHidden());
+      await pop.locator('#speech-fold > summary').click();
+      await pop.locator('#speech-start').click();
+      await until(async()=>await pop.locator('#speech-badge').textContent()==='连接中');
+      assert.equal(await pop.locator('#speech-start').isDisabled(),true);
+    }finally{await pop.close();}
+
+    // 3. Importing a backup with no missing origins clears unsaved dirty state in options.
+    await ui.reload();
+    await until(async()=>await ui.locator('#profile-name').inputValue()!=='');
+    const exported=await rpc('backup:export',{mode:'redacted'});
+    await ui.locator('#profile-name').fill('未保存的临时名称');
+    assert.equal(await ui.locator('#save-bar').evaluate(el=>el.classList.contains('is-dirty')),true);
+    await ui.locator('#backup-file').setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(exported.json,'utf8')});
+    await until(async()=>await ui.locator('#save-bar').evaluate(el=>!el.classList.contains('is-dirty')));
   });
   assert.deepEqual(browserErrors,[]);await writeFile('artifacts/browser-tests.json',JSON.stringify({passed:results.length,tests:results},null,2));
   console.log(`${results.length} browser tests passed. Screenshots and performance report: artifacts/`);

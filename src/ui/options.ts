@@ -12,6 +12,7 @@ function setNavDirty(hash:string,on:boolean){
   if(link)link.classList.toggle('has-dirty',on);
 }
 function feedback(text:string,state=''){const node=el('feedback');node.textContent=text;node.className=state;}
+function clearDirty(){dirty=false;setNavDirty('#providers',false);el('save-bar').classList.remove('is-dirty');}
 function markDirty(text='有未保存的修改。'){dirty=true;setNavDirty('#providers',true);el('save-bar').classList.add('is-dirty');feedback(text,'dirty');}
 function localStatus(id:string,text:string,state=''){const node=el(id);node.textContent=text;node.className=state?`field-status ${state}`:'field-status';}
 function speechStatus(text:string,state=''){setNavDirty('#speech',state==='dirty');localStatus('speech-feedback',text,state);}
@@ -70,7 +71,7 @@ async function persist(candidate:Settings,grant:Promise<boolean>){
   await rpc('settings:save',{settings:candidate});
   settings=await rpc<Settings>('settings:get');
   if(!settings.profiles.some(profile=>profile.id===editing))editing=settings.activeProfileId;
-  dirty=false;setNavDirty('#providers',false);el('save-bar').classList.remove('is-dirty');applyReading();fillProfile();feedback('设置已保存。','success');
+  clearDirty();applyReading();fillProfile();feedback('设置已保存。','success');
 }
 // Permission requests are invoked synchronously from the submit/click handlers.
 function save(){const candidate=gather();const required=[...new Set(candidate.profiles.map(profile=>endpointFor(profile.baseUrl).permission))];const grant=chrome.permissions.request({origins:required});return persist(candidate,grant);}
@@ -296,6 +297,7 @@ let creatingGlossary=false,glossaryDirty=false;
 for(const id of ['glossary-name','glossary-background','glossary-style','speech-context']){
   el(id).addEventListener('input',()=>{glossaryDirty=true;});
 }
+el('glossary-style').addEventListener('change',()=>{glossaryDirty=true;});
 function renderGlossaries(preserveDraft=false){
   if(!glossaryStore)return;
   el<HTMLInputElement>('context-enabled').checked=glossaryStore.enabled!==false;
@@ -458,10 +460,12 @@ el('backup-file').addEventListener('change',async()=>{
     const rawJson=await file.text();
     const res=await rpc<{mode:string;profiles:number;vocabCount:number;missingOrigins?:string[]}>('backup:import',{rawJson,passphrase:value('backup-passphrase')});
     await init();
+    clearDirty();
     if(res.missingOrigins?.length){
       localStatus('data-feedback',`已导入${res.mode==='encrypted'?'加密':'脱敏'}备份（${res.profiles} 个配置，${res.vocabCount} 条生词）。有 ${res.missingOrigins.length} 个接口域名尚未授权，请点击底部「保存设置」授权。`,'dirty');
       markDirty('导入的接口域名需要点击「保存设置」授予访问权限。');
     }else{
+      feedback('');
       localStatus('data-feedback',`已导入${res.mode==='encrypted'?'加密':'脱敏'}备份（${res.profiles} 个模型配置，${res.vocabCount} 条生词）。`,'success');
     }
   }catch(err){localStatus('data-feedback',err instanceof Error?err.message:'导入失败。','error');}

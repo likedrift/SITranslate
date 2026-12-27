@@ -12,6 +12,7 @@ let license: LicenseStatus | undefined;
 let autoScroll = true;
 let lastSummaryMarkdown = '', summarySessionId = '';
 let summarizingSessionId = '';
+let summaryCancelRequested = false;
 
 // Incremental DOM cache for timeline entries so live speech updates never destroy scroll or text selection.
 const entryNodes = new Map<string, HTMLElement>();
@@ -490,6 +491,7 @@ el('ai-summary-btn').addEventListener('click', async () => {
   const btn = el<HTMLButtonElement>('ai-summary-btn');
   const cancelBtn = el<HTMLButtonElement>('ai-summary-cancel');
   summarizingSessionId = session.id;
+  summaryCancelRequested = false;
   btn.disabled = true;
   cancelBtn.hidden = false;
   showNotice('sp-notice', '正在调用你的模型生成章节纪要…');
@@ -503,10 +505,12 @@ el('ai-summary-btn').addEventListener('click', async () => {
     el('summary-text').textContent = res.markdown;
     el('summary-box').hidden = false;
   } catch (err) {
-    showNotice('sp-notice', err instanceof Error ? err.message : '生成纪要失败。');
+    const aborted = summaryCancelRequested || (err instanceof Error && (err.name === 'AbortError' || /已取消|abort/i.test(err.message)));
+    showNotice('sp-notice', aborted ? '已取消生成纪要。' : (err instanceof Error ? err.message : '生成纪要失败。'));
   } finally {
     clearInterval(heartbeat);
     summarizingSessionId = '';
+    summaryCancelRequested = false;
     btn.disabled = false;
     cancelBtn.hidden = true;
   }
@@ -517,6 +521,7 @@ window.addEventListener('pagehide', () => {
 });
 el('ai-summary-cancel').addEventListener('click', () => {
   if (!summarizingSessionId) return;
+  summaryCancelRequested = true;
   void rpc('transcript:summarize-cancel', { sessionId: summarizingSessionId })
     .then(() => showNotice('sp-notice', '已取消生成纪要。'))
     .catch(() => {});

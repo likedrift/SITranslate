@@ -1,5 +1,13 @@
 # 版本验证记录
 
+## 0.12.8 播放器浮层、弹窗状态与设置/侧栏竞态修复（2026-12-28）
+
+在 Windows 独立静音无头 Chromium（保留 `--mute-audio`）中验证，模型与页面均由本机模拟。
+
+- TypeScript 检查与 `node --import tsx --test tests/*.test.ts` 通过：265 项单测通过，0 失败、0 跳过。
+- `node tests/browser.mjs` 59 项通过：新增覆盖播放器控制栏移除时不抛 `InvalidStateError`、连续点击字号 `+` 保持最新值、弹窗切换至已就绪模型后自动清除旧缺 Key 错误条且 `connecting` 期间保持「开始实时翻译」禁用、设置页导入无需补授权的备份后清除未保存脏标记，以及侧栏主动取消 AI 纪要时保留「已取消生成纪要。」提示。
+- Pro 与 OSS 生产构建及 `node scripts/verify-release.mjs --check-dist` 均通过（各 29 个文件，OSS 包 161,659 字节，Pro 包 161,662 字节，最终 `dist/` 为 OSS 生产构建）。语音与三站冒烟回归由对应提交的 GitHub Actions CI 完整执行。
+
 ## 0.12.7 划词浮层与侧栏取消收藏（2026-12-28）
 
 在 Windows 独立静音无头 Chromium（保留 `--mute-audio`）中验证，模型与页面均由本机模拟。

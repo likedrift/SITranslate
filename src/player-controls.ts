@@ -151,6 +151,7 @@ function boot(){
   const reloadBtn=get<HTMLButtonElement>('reload-page');
   // A failed capture can outlive the menu that requested it, even across reloads.
   let speechStartRequested=false;
+  let captionPatchEpoch=0,captionPatchPending=0;
   let state:PlayerState|undefined,busy=false,aiBusy=false,invalidated=false,opened=false,refreshing=false,again=false,frame=0,notice='',noticeTone:'info'|'warn'|'error'='error',poll:ReturnType<typeof setInterval>|undefined;
   const INVALIDATED_NOTICE='扩展已更新或重新加载，原实时翻译已自动停止。请刷新当前页面以恢复控制。';
   const active=(value:string|undefined)=>value==='active'||value==='connecting'||value==='loading';
@@ -224,13 +225,18 @@ function boot(){
   async function refresh(){
     if(invalidated){render();return;}
     if(refreshing){again=true;return;}refreshing=true;
-    try{do{again=false;const next=await rpc<PlayerState>({type:'player:status'});if((!active(state?.speech.state)&&active(next.speech.state))||(!active(state?.captions.state)&&active(next.captions.state)))notice='';state=next;render();}while(again&&!invalidated);}catch(error){if(!invalidated){noticeTone='error';notice=error instanceof Error?error.message:'无法读取翻译状态。';render();}}finally{refreshing=false;}
+    try{do{again=false;const beforeEpoch=captionPatchEpoch;const next=await rpc<PlayerState>({type:'player:status'});if((!active(state?.speech.state)&&active(next.speech.state))||(!active(state?.captions.state)&&active(next.captions.state)))notice='';if(state&&(captionPatchPending>0||beforeEpoch!==captionPatchEpoch)){state={...next,showOriginal:state.showOriginal,captionStyle:state.captionStyle,fontSize:state.fontSize};}else state=next;render();}while(again&&!invalidated);}catch(error){if(!invalidated){noticeTone='error';notice=error instanceof Error?error.message:'无法读取翻译状态。';render();}}finally{refreshing=false;}
   }
   function open(value:boolean){
     opened=value;panel.hidden=!value;toggle.setAttribute('aria-expanded',String(value));
     if(!value&&speechStartRequested){speechStartRequested=false;render();}
     // The browser top layer keeps this menu above draggable captions and outside player clipping.
-    if(value){panel.showPopover();positionPanel();}else panel.hidePopover();
+    if(value){
+      if(panel.isConnected&&!panel.matches(':popover-open')){try{panel.showPopover();}catch{}}
+      positionPanel();
+    }else if(panel.isConnected&&panel.matches(':popover-open')){
+      try{panel.hidePopover();}catch{}
+    }
     if(poll)clearInterval(poll);poll=undefined;
     if(value){
       if(invalidated||!chrome.runtime?.id){handleInvalidated();return;}
@@ -255,11 +261,14 @@ function boot(){
   function patchCaption(patch:Record<string,unknown>,errText:string){
     if(!state)return;
     notice='';noticeTone='error';
+    const epoch=++captionPatchEpoch;
+    captionPatchPending++;
     state={...state,...('showOriginal' in patch?{showOriginal:Boolean(patch.showOriginal)}:{}),...('style' in patch?{captionStyle:patch.style as CaptionStyle}:{}),...('fontSize' in patch?{fontSize:Number(patch.fontSize)}:{})};
     render();
     void rpc<PlayerState>({type:'player:caption',patch})
-      .then(updated=>{state=updated;render();})
-      .catch(error=>{noticeTone='error';notice=error instanceof Error?error.message:errText;render();});
+      .then(updated=>{if(epoch===captionPatchEpoch){state=updated;render();}})
+      .catch(error=>{if(epoch===captionPatchEpoch){noticeTone='error';notice=error instanceof Error?error.message:errText;render();void refresh();}})
+      .finally(()=>{captionPatchPending=Math.max(0,captionPatchPending-1);});
   }
   speech.addEventListener('click',event=>{if(event.isTrusted)void action('speech');});
   captions.addEventListener('click',event=>{if(event.isTrusted)void action('captions');});
@@ -425,7 +434,7 @@ function boot(){
       if(ro&&observedBar!==bar){ro.disconnect();ro.observe(bar);observedBar=bar;}
       void refresh();
     }
-    else if(!bar&&host.isConnected){ro?.disconnect();observedBar=undefined;host.remove();open(false);}
+    else if(!bar&&host.isConnected){open(false);ro?.disconnect();observedBar=undefined;host.remove();}
   }
   const schedule=()=>{if(!tornDown&&!frame)frame=requestAnimationFrame(mount);};
   const mo=new MutationObserver(mutations=>{
