@@ -523,14 +523,40 @@ function boot(){
           }).catch(()=>{const hint=card.querySelector('.hint');if(hint)hint.textContent='浏览器未允许复制，请选中译文手动复制。';});
         });
         actions.append(copyBtn);
+        const term=selectionText;
+        let saved=false,saveBusy=false,saveOp=0;
         const saveBtn=button('☆ 收藏',()=>{
-          saveBtn.disabled=true;
-          void message({type:'vocab:add',term:selectionText,translation:text,context:paragraphContext(),sourceUrl:location.href,sourceTitle:document.title})
-            .then(()=>{saveBtn.textContent='★ 已收藏';saveBtn.classList.add('copied');const hint=card.querySelector('.hint');if(hint)hint.textContent='已加入思译生词本';})
-            .catch(()=>{saveBtn.disabled=false;const hint=card.querySelector('.hint');if(hint)hint.textContent='收藏失败，请重试。';});
+          if(saveBusy)return;
+          saveBusy=true;saveBtn.disabled=true;
+          const op=++saveOp,removing=saved;
+          const req=removing
+            ?message<{removed:boolean}>({type:'vocab:remove-term',term})
+            :message({type:'vocab:add',term,translation:text,context:paragraphContext(),sourceUrl:location.href,sourceTitle:document.title});
+          void req.then(()=>{
+            if(!saveBtn.isConnected||op!==saveOp)return;
+            paintSave(!removing);
+            const hint=card.querySelector('.hint');
+            if(hint)hint.textContent=removing?'已从思译生词本移除':'已加入思译生词本';
+          }).catch(()=>{
+            if(!saveBtn.isConnected||op!==saveOp)return;
+            const hint=card.querySelector('.hint');
+            if(hint)hint.textContent=removing?'取消收藏失败，请重试。':'收藏失败，请重试。';
+          }).finally(()=>{
+            saveBusy=false;
+            if(saveBtn.isConnected)saveBtn.disabled=false;
+          });
         });
+        const paintSave=(next:boolean)=>{
+          saved=next;
+          saveBtn.textContent=next?'★ 已收藏':'☆ 收藏';
+          saveBtn.classList.toggle('copied',next);
+          saveBtn.setAttribute('aria-pressed',String(next));
+          saveBtn.title=next?'点击取消收藏':'收藏到思译生词本';
+        };
+        paintSave(false);
         actions.append(saveBtn);
-        void message<boolean>({type:'vocab:has',term:selectionText}).then(exists=>{if(exists&&saveBtn.isConnected){saveBtn.textContent='★ 已收藏';saveBtn.classList.add('copied');saveBtn.disabled=true;}}).catch(()=>{});
+        const initOp=saveOp;
+        void message<boolean>({type:'vocab:has',term}).then(exists=>{if(exists&&saveBtn.isConnected&&initOp===saveOp)paintSave(true);}).catch(()=>{});
       }
       actions.append(button('重试',()=>void translateSelection()));
       if(error)actions.append(button('打开设置',event=>{if(event.isTrusted)void message({type:'selection:settings'}).catch(()=>{});}));

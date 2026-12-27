@@ -14,7 +14,7 @@ import {DEFAULT_SPEECH,clipSpeechContextForModel,normalizeSpeech,type SpeechSett
 import {FREE_LICENSE_STATUS,effectiveLicenseStatus,hasProFeature,verifyLicenseToken,type LicenseStatus} from './core/license';
 import {DEFAULT_GLOSSARIES,MAX_GLOSSARY_PROFILES,activeGlossary,buildContextDraftPrompt,buildTranslationContext,clearGlossaryContent,deleteGlossary,hasSceneContent,normalizeGlossaries,normalizePageContextKey,normalizeStyle,parseContextDraft,resolveEffectiveContext,upsertGlossary,type ContextBriefSource,type ContextDraft,type GlossaryStore,type PageContextEntry} from './core/glossary';
 import {lookupWikiReference,type WikiLookupResult,type WikiReference} from './core/wiki';
-import {addVocabItem,normalizeVocab,removeVocabItem,type VocabItem} from './core/vocab';
+import {addVocabItem,normalizeVocab,removeVocabByTerm,removeVocabItem,vocabTermKey,type VocabItem} from './core/vocab';
 import {exportBackup,importBackup} from './core/backup';
 import {buildSummaryChunks,buildSummaryPrompt,createSession,createTranscriptRecorder,type TranscriptSession,type TranscriptSourceType} from './core/transcript';
 
@@ -667,10 +667,10 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     return res?.[0]?.result??{videoId:'',tracks:[]};
   }
   if(message.type==='vocab:has'&&(ui||pageSender(sender))){
-    const term=String(message.term??'').trim().toLowerCase();
-    if(!term)return false;
+    const key=vocabTermKey(message.term);
+    if(!key)return false;
     const list=normalizeVocab((await chrome.storage.local.get('vocabItems')).vocabItems);
-    return list.some(i=>i.term.toLowerCase()===term);
+    return list.some(i=>vocabTermKey(i.term)===key);
   }
   if(message.type==='vocab:add'&&(ui||pageSender(sender))){
     let result:{added:VocabItem;updated:boolean;total:number}|undefined;
@@ -680,6 +680,17 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
       const out=addVocabItem(list,{term:String(message.term??''),translation:String(message.translation??''),context:String(message.context??''),sourceUrl:String(message.sourceUrl??sender.url??''),sourceTitle:String(message.sourceTitle??sender.tab?.title??''),timestampMs:Number.isFinite(message.timestampMs)?Number(message.timestampMs):undefined});
       await chrome.storage.local.set({vocabItems:out.items});
       result={added:out.added,updated:out.updated,total:out.items.length};
+    });
+    await vocabWrites;
+    return result;
+  }
+  if(message.type==='vocab:remove-term'&&(ui||pageSender(sender))){
+    let result:{removed:boolean;total:number}={removed:false,total:0};
+    vocabWrites=vocabWrites.catch(()=>{}).then(async()=>{
+      const list=normalizeVocab((await chrome.storage.local.get('vocabItems')).vocabItems);
+      const out=removeVocabByTerm(list,message.term);
+      if(out.removed)await chrome.storage.local.set({vocabItems:out.items});
+      result={removed:out.removed,total:out.items.length};
     });
     await vocabWrites;
     return result;

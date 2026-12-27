@@ -10,7 +10,7 @@ import { DEFAULT_GLOSSARIES, activeGlossary, buildContextDraftPrompt, buildTrans
 import { extractWikiQueries, isRelevantWikiMatch, lookupWikiReference, preferredWikiLangs } from '../src/core/wiki.ts';
 import { systemPrompt } from '../src/core/provider.ts';
 import { cacheKey } from '../src/core/cache.ts';
-import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabItem } from '../src/core/vocab.ts';
+import { addVocabItem, exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, removeVocabByTerm, removeVocabItem, vocabTermKey } from '../src/core/vocab.ts';
 import { buildSummaryChunks, buildSummaryPrompt, createSession, enforceTranscriptBudget, exportMarkdown, exportSRT, exportText, exportVTT, formatClock, formatSrtTime, recordTranscriptEntry, upsertTranscriptSession } from '../src/core/transcript.ts';
 import { computeAdaptiveControlLayout, detectPlayerSite, isSupportedPlayerPage, isYouTubePage } from '../src/core/player.ts';
 import { isValidYouTubeTimedTextUrl, parseYouTubeTimedText, selectYouTubeTrack, withJson3Format } from '../src/core/youtube-subtitles.ts';
@@ -144,6 +144,14 @@ test('multi-glossary profiles and vocabulary book support deduplication and Anki
   assert.match(exportVocabAnkiTSV(vocab), /#separator:tab[\s\S]*serendipity\t机缘巧合/);
   assert.ok(exportVocabCSV(vocab).startsWith('\uFEFFTerm,Translation,Context,Source,CreatedAt'));
   assert.match(exportVocabMarkdown(vocab), /\*\*serendipity\*\* — 机缘巧合/);
+  const byTerm = removeVocabByTerm(vocab, '  SERENDIPITY\r\n');
+  assert.equal(byTerm.removed, true);
+  assert.equal(byTerm.items.length, 0);
+  const longTerm = 'a'.repeat(320) + '\r\nline2';
+  const longSaved = addVocabItem([], { term: longTerm, translation: '长译文', context: '', sourceUrl: 'https://a.test', sourceTitle: 'A' }).items;
+  assert.equal(vocabTermKey(longTerm), vocabTermKey(longSaved[0].term));
+  assert.equal(removeVocabByTerm(longSaved, longTerm).items.length, 0);
+  assert.equal(removeVocabByTerm(longSaved, 'absent').removed, false);
   assert.equal(removeVocabItem(vocab, vocab[0].id).length, 0);
 });
 

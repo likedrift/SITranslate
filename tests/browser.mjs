@@ -266,7 +266,25 @@ try{
     const box=await page.locator('[data-si-owned=panel]').boundingBox();await page.mouse.click(box.x+box.width/2,box.y+box.height/2);
     await until(()=>requests.length===before+1);assert.equal(requests.at(-1).blocks[0].context,'');assert.equal(requests.at(-1).blocks[0].segments[0].text,'This is the selected sentence.');
     const cdp=await context.newCDPSession(page);await until(async()=>{const tree=await cdp.send('Accessibility.getFullAXTree');return tree.nodes.some(n=>n.name?.value==='这是选中的句子。');});await cdp.detach();
-    await page.screenshot({path:'artifacts/selection-result.png'});await page.keyboard.press('Escape');assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
+    await page.screenshot({path:'artifacts/selection-result.png'});
+    // Favorite button toggles cleanly between saved and unsaved, including on a reopened card.
+    const save=await captionButton('☆ 收藏');assert.ok(save);await page.mouse.click(save.x,save.y);
+    await until(async()=>!!await captionButton('★ 已收藏'));
+    assert.deepEqual((await rpc('vocab:list')).items.map(i=>i.term),['This is the selected sentence.']);
+    const unsave=await captionButton('★ 已收藏');assert.ok(unsave);await page.mouse.click(unsave.x,unsave.y);
+    await until(async()=>!!await captionButton('☆ 收藏'));
+    assert.equal((await rpc('vocab:list')).items.length,0);
+    const saveAgain=await captionButton('☆ 收藏');await page.mouse.click(saveAgain.x,saveAgain.y);
+    await until(async()=>!!await captionButton('★ 已收藏'));
+    await page.keyboard.press('Escape');assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
+    await page.locator('#selection').evaluate(el=>{const range=document.createRange();range.selectNodeContents(el);const selection=getSelection();selection.removeAllRanges();selection.addRange(range);el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));});
+    await page.locator('[data-si-owned=panel]').waitFor();
+    const box2=await page.locator('[data-si-owned=panel]').boundingBox();await page.mouse.click(box2.x+box2.width/2,box2.y+box2.height/2);
+    await until(async()=>!!await captionButton('★ 已收藏'));
+    const unsaveReopened=await captionButton('★ 已收藏');await page.mouse.click(unsaveReopened.x,unsaveReopened.y);
+    await until(async()=>!!await captionButton('☆ 收藏'));
+    assert.equal((await rpc('vocab:list')).items.length,0);
+    await page.keyboard.press('Escape');assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
   });
   await step('Opt-in selection context excludes protected text and a pinned card survives another selection',async()=>{
     const settings=await rpc('settings:get'),before=requests.length;
@@ -814,9 +832,10 @@ try{
     const {items}=await rpc('vocab:list');
     assert.deepEqual(items.map(item=>item.term),saved.terms);
     assert.deepEqual(await vocabState(),saved,'a late empty snapshot must not undo a newer save');
-    await rpc('vocab:remove',{id:items[0].id});
+    await star.click();
     await until(async()=>await star.textContent()==='☆ 收藏');
     assert.deepEqual(await vocabState(),{label:'☆ 收藏',count:0,terms:[]});
+    assert.equal((await rpc('vocab:list')).items.length,0);
     await sp.close();
     await videoAct('stop');await context.unroute('https://www.bilibili.com/video/*');
   });

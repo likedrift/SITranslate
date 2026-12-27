@@ -14,6 +14,10 @@ export const MAX_VOCAB_ITEMS = 2000;
 const cleanField = (value: unknown, max: number) =>
   typeof value === 'string' ? value.replace(/\r\n?/g, '\n').trim().slice(0, max) : '';
 
+export function vocabTermKey(term: unknown): string {
+  return cleanField(term, 300).toLowerCase();
+}
+
 export function normalizeVocab(raw: unknown): VocabItem[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -72,6 +76,13 @@ export function addVocabItem(
 
 export function removeVocabItem(list: VocabItem[], id: string): VocabItem[] {
   return list.filter(item => item.id !== id);
+}
+
+export function removeVocabByTerm(list: VocabItem[], term: unknown): { items: VocabItem[]; removed: boolean } {
+  const key = vocabTermKey(term);
+  if (!key) return { items: list, removed: false };
+  const items = list.filter(item => vocabTermKey(item.term) !== key);
+  return { items, removed: items.length !== list.length };
 }
 
 function escapeTSV(text: string): string {

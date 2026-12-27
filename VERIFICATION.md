@@ -1,5 +1,13 @@
 # 版本验证记录
 
+## 0.12.7 划词浮层与侧栏取消收藏（2026-12-28）
+
+在 Windows 独立静音无头 Chromium（保留 `--mute-audio`）中验证，模型与页面均由本机模拟。
+
+- TypeScript 检查与 `node --import tsx --test tests/*.test.ts` 通过：265 项单测通过，0 失败、0 跳过；新增 `vocabTermKey` 与 `removeVocabByTerm` 断言（覆盖大小写、CRLF 与超 300 字符词条一致性）。
+- `node tests/browser.mjs` 58 项通过：覆盖划词浮层「☆ 收藏 → ★ 已收藏 → 取消恢复 ☆ 收藏 → 重开浮层仍可直接取消」完整闭环及后台生词本核对，同时验证侧栏时间轴再次点击「★ 已藏」取消收藏并同步计数与列表。
+- Pro 与 OSS 生产构建及 `node scripts/verify-release.mjs --check-dist` 均通过（各 29 个文件，OSS 包 161,418 字节，Pro 包 161,421 字节，生产 `content.js` 35.01 KB / gzip 12.87 KB，最终 `dist/` 为 OSS 生产构建）。语音与三站冒烟回归由对应提交的 GitHub Actions CI 完整执行。
+
 ## 0.12.6 纯汉字短答、带状对齐与 CI 冒烟（2026-12-27）
 
 在 Windows 独立静音无头 Chromium（保留 `--mute-audio`）中串行验证，识别、翻译和站点页面均由本机模拟，未使用真实云端接口或用户浏览器配置。

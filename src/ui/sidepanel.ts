@@ -1,5 +1,5 @@
 import { exportMarkdown, exportSRT, exportText, exportVTT, formatClock, type TranscriptEntry, type TranscriptExportMode, type TranscriptSession } from '../core/transcript';
-import { exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, normalizeVocab, type VocabItem } from '../core/vocab';
+import { exportVocabAnkiTSV, exportVocabCSV, exportVocabMarkdown, normalizeVocab, vocabTermKey, type VocabItem } from '../core/vocab';
 import { hasProFeature, type LicenseStatus } from '../core/license';
 import { rpc, el, value } from './client';
 
@@ -69,7 +69,7 @@ function activeSession(): TranscriptSession | undefined {
 }
 
 function entryStarTerm(entry: TranscriptEntry): string {
-  return (entry.source || entry.translation).trim().slice(0, 300).toLowerCase();
+  return vocabTermKey(entry.source || entry.translation);
 }
 
 function isEntryStarred(entry: TranscriptEntry): boolean {
@@ -79,6 +79,8 @@ function isEntryStarred(entry: TranscriptEntry): boolean {
 
 function applyStarState(btn: HTMLButtonElement, starred: boolean) {
   const label = starred ? '★ 已藏' : '☆ 收藏';
+  btn.setAttribute('aria-pressed', String(starred));
+  btn.title = starred ? '点击取消收藏' : '收藏到生词本';
   if (btn.textContent === label) return;
   btn.textContent = label;
   btn.classList.toggle('is-starred', starred);
@@ -169,8 +171,14 @@ function createEntryRow(entry: TranscriptEntry, session: TranscriptSession): HTM
   starBtn.addEventListener('click', () => {
     const {entry, url, title} = rowData.get(row)!;
     const {source: srcText, translation: transText, startMs} = entry;
+    const term = srcText || transText;
+    if (isEntryStarred(entry)) {
+      void rpc('vocab:remove-term', { term })
+        .catch(err => showNotice('sp-notice', err instanceof Error ? err.message : '取消收藏失败。'));
+      return;
+    }
     void rpc('vocab:add', {
-      term: srcText || transText,
+      term,
       translation: transText || srcText,
       context: srcText,
       sourceUrl: url,
@@ -368,7 +376,7 @@ async function refreshTimeline() {
 function applyVocab(items: VocabItem[]) {
   vocabRevision++;
   vocabItems = items;
-  vocabTermSet = new Set(vocabItems.map(v => v.term.trim().toLowerCase()));
+  vocabTermSet = new Set(vocabItems.map(v => vocabTermKey(v.term)));
   renderVocab();
   syncTimelineStars();
 }
