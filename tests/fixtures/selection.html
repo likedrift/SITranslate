@@ -18,7 +18,7 @@
 <p id="edge">屏幕右下角的选中文字。</p>
 <script>
   const outer=document.querySelector('#comments').attachShadow({mode:'open'});
-  outer.innerHTML='<bili-comment-renderer></bili-comment-renderer>';
+  outer.innerHTML='<bili-comment-renderer></bili-comment-renderer><bili-comment-reply-renderer></bili-comment-reply-renderer>';
   outer.firstElementChild.attachShadow({mode:'open'}).innerHTML=`
     <style>p{margin:0 0 24px;line-height:28px}.multi{width:220px}input{display:block;margin-top:12px}</style>
     <p id="shadow-sentence">你长得像打舞萌的！这是一条评论。</p>
@@ -26,6 +26,15 @@
     <div id="shadow-editable" contenteditable="true">可编辑的评论内容。</div>
     <input id="shadow-input" value="不应触发划词的输入内容">
   `;
+  const replyRoot=outer.lastElementChild.attachShadow({mode:'open'});
+  replyRoot.innerHTML=`
+    <style>#main{display:block;margin-top:16px}#user{display:inline-flex;user-select:none;margin-right:6px}#rich{display:inline}#reply-footer{display:block;margin-top:4px;font-size:13px}</style>
+    <div id="main"><span id="user">二员惩罚者 LV5</span><span id="rich"></span></div>
+    <div id="reply-footer"></div>
+  `;
+  replyRoot.getElementById('rich').attachShadow({mode:'open'}).innerHTML=
+    '<p id="contents" style="display:inline;margin:0;line-height:28px"><span id="shadow-inline-reply">Ask grok is currently available to subscribers only.</span></p>';
+  replyRoot.getElementById('reply-footer').attachShadow({mode:'open'}).innerHTML='<span>1小时前</span> <button>回复</button>';
   document.querySelector('#closed').attachShadow({mode:'closed'}).innerHTML='<p style="margin:0;line-height:28px">封闭评论区的选中文字。</p>';
 </script>
 </body></html>

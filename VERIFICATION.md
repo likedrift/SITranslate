@@ -1,5 +1,13 @@
 # 版本验证记录
 
+## 0.12.9 跨 Shadow DOM 双击/三击全选定位修复（2026-12-28）
+
+在 Windows 独立静音无头 Chromium（保留 `--mute-audio`）中验证，模型与页面均由本机模拟。
+
+- TypeScript 检查与 `node --import tsx --test tests/*.test.ts` 通过：265 项单测通过，0 失败、0 跳过。
+- `node tests/browser.mjs` 60 项通过：在 `tests/fixtures/selection.html` 构造 B 站子评论嵌套开放 Shadow DOM（不可选用户名 + 行内正文 ShadowRoot + 底部回复区 ShadowRoot），验证真实三击自动选中整行时（此时 `getSelection().toString()` 与各层 `shadowRoot.getSelection()` 均为空/折叠），翻译按钮准确停靠在正文末行右侧 8 px，点击前零模型请求，点击后精确翻译正文；同时确认封闭 Shadow DOM 仍走鼠标坐标兜底。
+- Pro 与 OSS 生产构建及 `node scripts/verify-release.mjs --check-dist` 均通过（各 29 个文件，OSS 包 162,346 字节，Pro 包 162,349 字节，生产 `content.js` 37.23 KB / gzip 13.55 KB，最终 `dist/` 为 OSS 生产构建）。语音与三站冒烟回归由对应提交的 GitHub Actions CI 完整执行。
+
 ## 0.12.8 播放器浮层、弹窗状态与设置/侧栏竞态修复（2026-12-28）
 
 在 Windows 独立静音无头 Chromium（保留 `--mute-audio`）中验证，模型与页面均由本机模拟。

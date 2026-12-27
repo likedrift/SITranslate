@@ -316,6 +316,24 @@ try{
     await until(async()=>{const cdp=await context.newCDPSession(page);try{return (await cdp.send('Accessibility.getFullAXTree')).nodes.some(n=>n.name?.value==='译：'+text);}finally{await cdp.detach();}});
     await page.keyboard.press('Escape');
   });
+  await step('Triple-click full-line selection across nested Shadow DOM boundaries still shows and translates the button',async()=>{
+    const before=requests.length;
+    const target=page.locator('#shadow-inline-reply');
+    await target.scrollIntoViewIfNeeded();
+    const spanBox=await target.boundingBox();
+    await page.mouse.click(spanBox.x+120,spanBox.y+spanBox.height/2,{clickCount:3});
+    await until(async()=>await page.locator('[data-si-owned=panel]').count()===1);
+    assert.equal(requests.length,before);
+    const lastRect=await target.evaluate(el=>{const r=document.createRange();r.selectNodeContents(el);const rect=[...r.getClientRects()].at(-1);return {left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom};});
+    const panelBox=await page.locator('[data-si-owned=panel]').boundingBox();
+    assert.ok(Math.abs(panelBox.x-(lastRect.right+8))<8,`expected button beside reply end, got ${panelBox.x} vs ${lastRect.right+8}`);
+    await page.mouse.click(panelBox.x+17,panelBox.y+17);
+    await until(()=>requests.length===before+1);
+    const expected='Ask grok is currently available to subscribers only.';
+    assert.equal(requests.at(-1).blocks[0].segments[0].text,expected);
+    await until(async()=>{const cdp=await context.newCDPSession(page);try{return (await cdp.send('Accessibility.getFullAXTree')).nodes.some(n=>n.name?.value==='译：'+expected);}finally{await cdp.detach();}});
+    await page.keyboard.press('Escape');
+  });
   await step('Closing a loading selection allows another selection and cancelled late results do not reopen it',async()=>{
     const before=requests.length;delay=600;
     try{
