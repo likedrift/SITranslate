@@ -7,7 +7,8 @@ import {TranslationCache,cacheKey} from './core/cache';
 import {SharedWork,pruneTabState} from './core/shared';
 import {createSpeechController} from './speech-background';
 import {detectPlayerSite,isSupportedPlayerPage,playerVideoKey,type PlayerState} from './core/player';
-import {DEFAULT_CAPTION,captionGeometryPatch,migrateCaption,normalizeCaption,validateCaption,type CaptionLayout} from './core/caption-layout';
+import {CAPTION_PRESETS} from './core/caption-style';
+import {CAPTION_APPEARANCE_KEYS,DEFAULT_CAPTION,captionGeometryPatch,migrateCaption,normalizeCaption,validateCaption,type CaptionLayout} from './core/caption-layout';
 import {streamLiveText,streamSegment} from './core/stream-text';
 import {isLiveContextLeak,isLiveSubtitle,isPlainLiveRequest,liveMaxTranslationChars,LIVE_LEAK_CONTEXT_MIN_CHARS} from './core/live-translate';
 import {DEFAULT_SPEECH,clipSpeechContextForModel,normalizeSpeech,type SpeechSettings} from './core/speech';
@@ -294,6 +295,23 @@ function promoteDraftToPersistent(draft:ContextDraft):Promise<GlossaryStore>{
   });
 }
 const trusted=(sender:chrome.runtime.MessageSender)=> sender.id===chrome.runtime.id && !!sender.url?.startsWith(chrome.runtime.getURL(''));
+async function openSettings(hash?:unknown){
+  if(hash===undefined)return chrome.runtime.openOptionsPage();
+  if(hash!=='captions'&&hash!=='speech')throw new Error('无效的设置页位置。');
+  const base=chrome.runtime.getURL('options.html'),url=base+'#'+hash;
+  // Read only our extension's own documents. tabs.query cannot see these URLs without tabs permission.
+  const tabs=await chrome.runtime.getContexts({contextTypes:[chrome.runtime.ContextType.TAB]});
+  const tab=tabs.find(t=>t.frameId===0&&t.documentUrl?.split('#')[0]===base);
+  if(!tab){await chrome.tabs.create({url});return;}
+  await chrome.tabs.update(tab.tabId,{active:true,url});
+  await chrome.windows.update(tab.windowId,{focused:true});
+}
+
+const playerCaptionKeys=['showOriginal','style','fontSize',...CAPTION_APPEARANCE_KEYS] as const;
+function captionPatch(input:Record<string,unknown>={},keys:readonly (keyof CaptionLayout)[]){
+  return Object.fromEntries(keys.filter(key=>Object.hasOwn(input,key)).map(key=>[key,input[key]])) as Partial<CaptionLayout>;
+}
+
 let captionWrites=Promise.resolve<unknown>(undefined);
 async function captionLayout():Promise<CaptionLayout>{return normalizeCaption((await chrome.storage.local.get('captionLayout')).captionLayout);}
 async function broadcastLayout(layout:CaptionLayout){
@@ -544,14 +562,15 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
     const tabId=sender.tab!.id!;
     if(message.type==='player:status')return playerStatus(tabId);
     if(message.type==='player:changed'){void chrome.tabs.sendMessage(tabId,{type:'player:refresh'},{frameId:0}).catch(()=>{});return;}
-    if(message.type==='player:settings')return chrome.runtime.openOptionsPage();
+    if(message.type==='player:settings')return openSettings(message.hash);
     if(message.type==='player:shortcuts'){await chrome.tabs.create({url:'chrome://extensions/shortcuts'});return;}
     if(message.type==='player:sidepanel'){if(chrome.sidePanel?.open)await chrome.sidePanel.open({tabId});else await chrome.tabs.create({url:chrome.runtime.getURL('sidepanel.html')});return true;}
     if(message.type==='player:bilingual'){await saveCaption({showOriginal:message.showOriginal!==false});return playerStatus(tabId);}
     if(message.type==='player:caption'){
-      const patch:Partial<CaptionLayout>={};
-      for(const key of ['showOriginal','style','fontSize'] as const)if(key in (message.patch??{}))(patch as any)[key]=message.patch[key];
-      await saveCaption(patch);
+      const id=message.patch?.preset??message.preset;
+      const preset=CAPTION_PRESETS.find(p=>p.id===id);
+      if(id!==undefined&&!preset)throw new Error('无效的字幕预设。');
+      await saveCaption({...preset?.patch,...captionPatch(message.patch,playerCaptionKeys)});
       return playerStatus(tabId);
     }
     if(message.type==='player:context-cycle'){
@@ -711,7 +730,12 @@ async function route(message:any,sender:chrome.runtime.MessageSender){
   }
   if(!ui)throw new Error('此操作仅允许在扩展界面中执行。');
   switch(message.type){
-    case 'caption:save':{const patch:Partial<CaptionLayout>={};for(const key of ['fontSize','width','opacity','mode','locked','showOriginal','readingMode','style'] as const)if(key in (message.patch??{}))(patch as any)[key]=message.patch[key];if('width' in patch){patch.normalSize=undefined;patch.fullscreenSize=undefined;}return saveCaption(patch);}
+    case 'caption:settings':return openSettings('captions');
+    case 'caption:save':{
+      const patch=captionPatch(message.patch,[...playerCaptionKeys,'width','opacity','mode','locked','readingMode']);
+      if('width' in patch){patch.normalSize=undefined;patch.fullscreenSize=undefined;}
+      return saveCaption(patch);
+    }
     case 'caption:reset':return saveCaption({},true);
     case 'settings:get':return settings;
     case 'settings:save':return serializeGlossary(async()=>{

@@ -1,8 +1,115 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
-import {DEFAULT_CAPTION,migrateCaption,normalizeCaption,validateCaption,captionBounds,captionChrome,captionGeometryPatch,captionGestureLayout,captionPages,resizeCaptionBox,scaleCaptionFont,type CaptionCorner} from '../src/core/caption-layout.ts';
+import {CAPTION_FONT_STACKS,CAPTION_PRESETS,computeCaptionPresentation,evaluateCaptionReadability,matchCaptionPreset,resolveCaptionFontFamily} from '../src/core/caption-style.ts';
+import {exportBackup,importBackup} from '../src/core/backup.ts';
+import {DEFAULT_SPEECH} from '../src/core/speech.ts';
+import {DEFAULT_SETTINGS} from '../src/core/types.ts';
+import {CAPTION_APPEARANCE_KEYS,CAPTION_FONT_MIN,CAPTION_FONT_MAX,resolveCaption,type CaptionLayout,DEFAULT_CAPTION,migrateCaption,normalizeCaption,validateCaption,captionBounds,captionChrome,captionGeometryPatch,captionGestureLayout,captionPages,resizeCaptionBox,scaleCaptionFont,type CaptionCorner} from '../src/core/caption-layout.ts';
 import {NO_VIDEO_CAPTION_MESSAGE} from '../src/core/types.ts';
 import {Utterances,UTTERANCE_TAIL_CHARS,UTTERANCE_TAIL_HOLD_MS,enqueuePiece,type SpeechPiece} from '../src/core/utterances.ts';
 import {YouTubeCaptionTracker} from '../src/core/subtitles.ts';
+const legacyLayout:CaptionLayout={fontSize:22,width:68,opacity:.78,mode:'video',locked:false,showOriginal:true};
+const customLayout:CaptionLayout={
+  ...legacyLayout,fontSize:48,opacity:.4,style:'solid',fontFamily:'custom',customFont:'霞鹜文楷, Test_2-Bold, カナ, 한글',
+  fontWeight:700,sourceScale:.92,lineHeight:1.65,textColor:'#FFD54F',sourceColor:'#93c5fd',textEdge:'heavy-outline',
+  edgeColor:'#020617',bgColor:'#123456',bgShape:'line',textAlign:'left',bilingualOrder:'target-first',normal:{x:.1,y:.4}
+};
+test('Legacy layouts stay intact and every optional appearance field has a validated default',()=>{
+  assert.equal(CAPTION_FONT_MIN,14);assert.equal(CAPTION_FONT_MAX,48);
+  assert.equal(scaleCaptionFont(24,200,400),48);assert.equal(scaleCaptionFont(40,400,460),46);
+  validateCaption(legacyLayout);validateCaption(customLayout);
+  const absent=Object.fromEntries(CAPTION_APPEARANCE_KEYS.map(key=>[key,undefined]));
+  validateCaption({...legacyLayout,...absent});
+  assert.equal(CAPTION_APPEARANCE_KEYS.length,13);
+  assert.deepEqual(resolveCaption({...legacyLayout,...absent}),DEFAULT_CAPTION);
+  assert.deepEqual(normalizeCaption(legacyLayout),legacyLayout);
+  assert.deepEqual(computeCaptionPresentation(legacyLayout),computeCaptionPresentation(DEFAULT_CAPTION));
+  assert.equal(resolveCaption(customLayout).normal?.y,.4);
+  for(const patch of [{sourceScale:.6,lineHeight:1.2,fontWeight:400,opacity:.1},{sourceScale:1,lineHeight:1.8,fontWeight:500,opacity:1},{customFont:'a'.repeat(80)}] as const)
+    validateCaption({...customLayout,...patch});
+});
+test('Appearance validation rejects non-finite values, coercion, unknown enums and unsafe font tokens',()=>{
+  const invalid:Record<string,unknown[]>={
+    fontSize:[13,49],fontFamily:['url','Sans',null],fontWeight:['600',300,800,NaN],textEdge:['stroke',null],
+    bgShape:['full',1],textAlign:['right',''],bilingualOrder:['target',false],
+    sourceScale:[.59,1.01,NaN,Infinity,'0.8',null],lineHeight:[1.19,1.81,NaN,-Infinity,'1.5',null],
+    customFont:[null,42,'a'.repeat(81),'a,,b','a, ','A; color:red','url(x)','<style>','A{B}','a/b','a\\b','a"b',"a'b",'a\nb','foo, @import','A\tB','😀']
+  };
+  for(const key of ['textColor','sourceColor','bgColor','edgeColor'])invalid[key]=['#fff','#00000000','fff000','#gg0000','#000000;',' #123456',['#123456'],null];
+  for(const [key,values] of Object.entries(invalid))for(const value of values)
+    assert.throws(()=>validateCaption({...legacyLayout,[key]:value}),key+'='+String(value));
+});
+test('Fonts resolve to quoted local names only, falling back to the system stack',()=>{
+  for(const [fontFamily,stack] of Object.entries(CAPTION_FONT_STACKS)){
+    const layout={...legacyLayout,fontFamily} as CaptionLayout;
+    validateCaption(layout);assert.equal(resolveCaptionFontFamily(layout),stack.css);assert.doesNotMatch(stack.css,/url\(|https?:/);
+  }
+  const system=CAPTION_FONT_STACKS.system.css;
+  assert.equal(resolveCaptionFontFamily(customLayout),'"霞鹜文楷", "Test_2-Bold", "カナ", "한글", '+system);
+  for(const customFont of ['','  ','a;bad','Valid, url(evil)','foo\\bar'])assert.equal(resolveCaptionFontFamily({...customLayout,customFont}),system);
+});
+test('Only preset-owned fields determine the active chip, including the exact preset line height',()=>{
+  assert.deepEqual(CAPTION_PRESETS.map(p=>p.id),['cinema-glass','netflix-outline','youtube-classic','bilingual-focus','high-contrast']);
+  assert.equal(matchCaptionPreset(legacyLayout),'cinema-glass');
+  for(const {id,patch} of CAPTION_PRESETS){
+    const layout={...customLayout,...patch};
+    validateCaption(layout);assert.equal(matchCaptionPreset(layout),id);
+    assert.equal(matchCaptionPreset({...layout,fontWeight:400}),undefined);
+    assert.equal(matchCaptionPreset({...layout,lineHeight:1.8}),undefined);
+    assert.equal(layout.fontSize,48);assert.equal(layout.bilingualOrder,'target-first');
+  }
+});
+test('Presentation matrix preserves linear opacity, edges and typography independently of background shape',()=>{
+  for(const style of ['glass','solid','minimal'] as const)for(const bgShape of ['fit','bar','line'] as const)
+    for(const textEdge of ['outline','heavy-outline','shadow','raised','none'] as const){
+      const layout={...customLayout,style,bgShape,textEdge};
+      validateCaption(layout);
+      const p=computeCaptionPresentation(layout);
+      assert.equal(p.style,style);assert.equal(p.bgShape,bgShape);assert.equal(p.textEdge,textEdge);
+      assert.equal(p.fontSizePx,48);assert.equal(p.sourceScale,.92);assert.equal(p.sourceWeight,500);assert.equal(p.lineHeight,1.65);
+      assert.equal(p.bilingualOrder,'target-first');assert.equal(p.textAlign,'left');
+      assert.equal(p.background,style==='minimal'?'transparent':'rgba(18,52,86,0.4)');
+      if(style==='glass'){
+        assert.match(p.backdropFilter,/blur/);assert.match(p.borderColor,/255,255,255/);assert.notEqual(p.boxShadow,'none');
+        assert.match(computeCaptionPresentation({...layout,bgColor:'#ffffff'}).borderColor,/0,0,0/);
+      }else{assert.equal(p.backdropFilter,'none');assert.equal(p.boxShadow,'none');}
+      if(textEdge==='outline')assert.equal(p.webkitTextStroke,'max(1.6px, 0.09em) #020617');
+      else if(textEdge==='heavy-outline')assert.equal(p.webkitTextStroke,'max(2.8px, 0.15em) #020617');
+      else assert.match(p.webkitTextStroke,/^0px/);
+      assert.equal(p.textShadow==='none',textEdge==='none');
+    }
+  assert.equal(computeCaptionPresentation({...legacyLayout,fontWeight:400}).sourceWeight,400);
+});
+test('WCAG contrast uses linearized sRGB, worst-case composition and an outline estimate on transparent video',()=>{
+  const white={...legacyLayout,textColor:'#ffffff',bgColor:'#000000',opacity:1};
+  assert.equal(evaluateCaptionReadability(white).ratio,21);
+  assert.equal(evaluateCaptionReadability(white).level,'AAA');
+  const aa=evaluateCaptionReadability({...white,bgColor:'#767676'});
+  assert.equal(aa.level,'AA');assert.ok(Math.abs(aa.ratio-4.542)<.002);
+  assert.equal(evaluateCaptionReadability({...white,textColor:'#000000'}).ratio,1);
+  assert.equal(evaluateCaptionReadability({...white,opacity:.5}).level,'low');
+  assert.equal(evaluateCaptionReadability({...white,opacity:.2,textColor:'#777777'}).ratio,1);
+  assert.equal(evaluateCaptionReadability({...white,style:'minimal',textEdge:'none'}).level,'low');
+  assert.match(evaluateCaptionReadability({...white,style:'minimal',textEdge:'heavy-outline'}).summary,/描边/);
+});
+test('Redacted and encrypted backups preserve custom and legacy captions and reject invalid appearance',async()=>{
+  const bundle={settings:DEFAULT_SETTINGS,speechSettings:DEFAULT_SPEECH,captionLayout:customLayout};
+  const passphrase='test-caption-roundtrip';
+  for(const mode of ['redacted','encrypted'] as const){
+    const output=await exportBackup(bundle,{mode,passphrase});
+    const restored=await importBackup(output,passphrase);
+    assert.deepEqual(restored.bundle.captionLayout,customLayout);
+    for(const patch of [{textColor:'#bad'},{customFont:'Bad; url(x)'}])
+      await assert.rejects(exportBackup({...bundle,captionLayout:{...customLayout,...patch}},{mode,passphrase}));
+  }
+  const old=await exportBackup({...bundle,captionLayout:legacyLayout},{mode:'redacted'});
+  assert.deepEqual((await importBackup(old)).bundle.captionLayout,legacyLayout);
+  for(const patch of [{edgeColor:'red'},{customFont:'Font, "injection"'}]){
+    const edited=JSON.parse(old);
+    Object.assign(edited.bundle.captionLayout,patch);
+    await assert.rejects(importBackup(JSON.stringify(edited)),/字幕颜色|本地字体/);
+  }
+});
+
 test('Caption original display migrates once onto showOriginal',()=>{
   const legacy={...DEFAULT_CAPTION,fontSize:30,showOriginal:undefined,bilingual:false};
   const migrated=migrateCaption(legacy);
@@ -57,7 +164,7 @@ test('Manual dimensions scale within bounds, fullscreen size stays independent, 
 test('Corner resize scales font with width, dragging only moves, and fullscreen geometry stays independent',()=>{
   const area={left:0,top:0,width:1000,height:600},box={left:100,top:120,width:400,height:80};
   const base={...DEFAULT_CAPTION,fontSize:22,normal:{x:.2,y:.3},normalSize:{width:.4,height:.2},fullscreen:{x:.1,y:.2},fullscreenSize:{width:.5,height:.25}};
-  assert.equal(scaleCaptionFont(22,400,600),33);assert.equal(scaleCaptionFont(22,400,80),14);assert.equal(scaleCaptionFont(36,200,900),40);assert.equal(scaleCaptionFont(22,400,400),22);
+  assert.equal(scaleCaptionFont(22,400,600),33);assert.equal(scaleCaptionFont(22,400,80),14);assert.equal(scaleCaptionFont(36,200,900),48);assert.equal(scaleCaptionFont(22,400,400),22);
   const moved=captionGestureLayout(base,{full:false,box,area,dx:80,dy:-40,minHeight:48});
   assert.equal(moved.fontSize,22);assert.deepEqual(moved.normalSize,base.normalSize);assert.deepEqual(moved.fullscreen,base.fullscreen);assert.deepEqual(moved.fullscreenSize,base.fullscreenSize);
   assert.notDeepEqual(moved.normal,base.normal);assert.equal(base.fontSize,22);

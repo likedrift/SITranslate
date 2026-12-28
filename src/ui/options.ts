@@ -1,5 +1,5 @@
 import {profileReady,type Settings,type Profile,type TranslationResult} from '../core/types';
-import type {CaptionLayout} from '../core/caption-layout';
+import {initCaptionStudio} from './caption-studio';
 import type {ContextDraft,ContextStyle,GlossaryStore} from '../core/glossary';
 import type {LicenseStatus} from '../core/license';
 import {endpointFor,validateSettings} from '../core/validation';
@@ -16,11 +16,7 @@ function clearDirty(){dirty=false;setNavDirty('#providers',false);el('save-bar')
 function markDirty(text='有未保存的修改。'){dirty=true;setNavDirty('#providers',true);el('save-bar').classList.add('is-dirty');feedback(text,'dirty');}
 function localStatus(id:string,text:string,state=''){const node=el(id);node.textContent=text;node.className=state?`field-status ${state}`:'field-status';}
 function speechStatus(text:string,state=''){setNavDirty('#speech',state==='dirty');localStatus('speech-feedback',text,state);}
-function paintCaptionOriginal(showOriginal:boolean){el<HTMLInputElement>('caption-original').checked=showOriginal;}
-el('caption-original').addEventListener('change',()=>{
-  const showOriginal=el<HTMLInputElement>('caption-original').checked;
-  void rpc('caption:save',{patch:{showOriginal}}).then(()=>localStatus('reading-feedback','字幕原文显示已更新。','success')).catch(err=>localStatus('reading-feedback',err instanceof Error?err.message:'字幕设置保存失败。','error'));
-});
+initCaptionStudio(localStatus);
 function capture(){
   const profile=settings?.profiles.find(item=>item.id===editing);if(!profile)return;
   Object.assign(profile,{name:value('profile-name').trim(),type:value('profile-type'),baseUrl:value('base-url').trim(),apiKey:value('api-key').trim(),model:value('model').trim(),
@@ -207,14 +203,12 @@ async function init(){
     try{paintSpeech(await rpc<SpeechSettings>('speech:settings-get'));}catch(error){speechStatus(error instanceof Error?error.message:'无法读取语音配置。','error');}
     try{origins=await rpc<string[]>('selection:origins');await renderOrigins();}catch(error){localStatus('selection-feedback',error instanceof Error?error.message:'无法读取划词范围。','error');}
     try{await refreshUsage();}catch(error){localStatus('data-feedback',error instanceof Error?error.message:'无法读取用量。','error');}
-    try{paintCaptionOriginal((await rpc<CaptionLayout>('caption:get')).showOriginal);}catch(error){localStatus('reading-feedback',error instanceof Error?error.message:'无法读取字幕设置。','error');}
     try{await refreshGlossaries();}catch{}
     try{await refreshLicense();}catch{}
   }finally{speechReady=true;}
 }
 chrome.storage.onChanged.addListener((changes,area)=>{
   if(area!=='local'||!settings)return;
-  if(changes.captionLayout?.newValue&&typeof changes.captionLayout.newValue.showOriginal==='boolean')paintCaptionOriginal(changes.captionLayout.newValue.showOriginal);
   if(changes.selectionOrigins){origins=changes.selectionOrigins.newValue??[];void renderOrigins();}
   if(changes.glossaryStore?.newValue){
     glossaryStore=changes.glossaryStore.newValue;

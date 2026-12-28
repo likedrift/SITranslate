@@ -4,9 +4,45 @@ export interface CaptionBox {left:number;top:number;width:number;height:number}
 export type CaptionCorner='nw'|'ne'|'sw'|'se';
 export type CaptionStyle='glass'|'minimal'|'solid';
 export type CaptionReadingMode='sentence'|'balanced'|'live';
-export interface CaptionLayout {fontSize:number;width:number;opacity:number;mode:'video'|'screen';locked:boolean;showOriginal:boolean;readingMode?:CaptionReadingMode;style?:CaptionStyle;normal?:CaptionPosition;fullscreen?:CaptionPosition;normalSize?:CaptionSize;fullscreenSize?:CaptionSize}
-export const DEFAULT_CAPTION:CaptionLayout={fontSize:22,width:68,opacity:.78,mode:'video',locked:false,showOriginal:true,readingMode:'sentence',style:'glass'};
-export const CAPTION_FONT_MIN=14,CAPTION_FONT_MAX=40;
+export type CaptionFontFamily='system'|'sans'|'rounded'|'serif'|'kai'|'mono'|'custom';
+export type CaptionFontWeight=400|500|600|700;
+export type CaptionTextEdge='none'|'shadow'|'outline'|'heavy-outline'|'raised';
+export type CaptionBgShape='fit'|'bar'|'line';
+export type CaptionBilingualOrder='source-first'|'target-first';
+export type CaptionTextAlign='auto'|'center'|'left';
+
+export interface CaptionLayout {
+  fontSize:number;width:number;opacity:number;mode:'video'|'screen';locked:boolean;showOriginal:boolean;
+  readingMode?:CaptionReadingMode;style?:CaptionStyle;
+  normal?:CaptionPosition;fullscreen?:CaptionPosition;normalSize?:CaptionSize;fullscreenSize?:CaptionSize;
+  fontFamily?:CaptionFontFamily;customFont?:string;sourceScale?:number;fontWeight?:CaptionFontWeight;
+  textColor?:string;sourceColor?:string;textEdge?:CaptionTextEdge;edgeColor?:string;
+  bgShape?:CaptionBgShape;bgColor?:string;bilingualOrder?:CaptionBilingualOrder;textAlign?:CaptionTextAlign;lineHeight?:number;
+}
+export const CAPTION_APPEARANCE_KEYS=[
+  'fontFamily','customFont','sourceScale','fontWeight','textColor','sourceColor','textEdge','edgeColor',
+  'bgShape','bgColor','bilingualOrder','textAlign','lineHeight'
+] as const satisfies readonly (keyof CaptionLayout)[];
+type ResolvedCaption=CaptionLayout & Required<Pick<CaptionLayout,typeof CAPTION_APPEARANCE_KEYS[number]|'style'|'readingMode'>>;
+export const DEFAULT_CAPTION:ResolvedCaption={
+  fontSize:22,width:68,opacity:.78,mode:'video',locked:false,showOriginal:true,readingMode:'sentence',style:'glass',
+  fontFamily:'system',customFont:'',sourceScale:.78,fontWeight:600,textColor:'#f8fafc',sourceColor:'#d4d9e2',
+  textEdge:'outline',edgeColor:'#000000',bgShape:'fit',bgColor:'#101114',bilingualOrder:'source-first',textAlign:'auto',lineHeight:1.48
+};
+export const CAPTION_FONT_MIN=14,CAPTION_FONT_MAX=48;
+
+// Resolve legacy and explicitly undefined optional fields without rewriting storage.
+export function resolveCaption(layout:CaptionLayout):ResolvedCaption{
+  const result={...DEFAULT_CAPTION,...layout};
+  for(const key of [...CAPTION_APPEARANCE_KEYS,'style','readingMode'] as const){
+    if(layout[key]===undefined)Object.assign(result,{[key]:DEFAULT_CAPTION[key]});
+  }
+  return result;
+}
+export function validCustomFont(value:unknown):value is string{
+  return typeof value==='string'&&value.length<=80&&(value===''||value.split(',').every(name=>
+    name.trim().length>0&&/^[\p{L}\p{Nd}〇 _-]+$/u.test(name)));
+}
 // Old captionLayout rows may omit showOriginal or store the overlay flag as bilingual. Map once; leave unrelated invalid rows untouched.
 export function migrateCaption(raw:unknown):CaptionLayout|undefined{
   if(!raw||typeof raw!=='object')return;
@@ -26,6 +62,18 @@ export function normalizeCaption(raw:unknown):CaptionLayout{
 export function validateCaption(s:CaptionLayout){
   if(s?.readingMode!==undefined&&!['sentence','balanced','live'].includes(s.readingMode))throw new Error('字幕阅读模式无效。');
   if(s?.style!==undefined&&!['glass','minimal','solid'].includes(s.style))throw new Error('字幕外观风格无效。');
+  if(s?.fontFamily!==undefined&&!['system','sans','rounded','serif','kai','mono','custom'].includes(s.fontFamily))throw new Error('字幕字体无效。');
+  if(s?.customFont!==undefined&&!validCustomFont(s.customFont))throw new Error('请用英文逗号分隔本地字体名，仅支持文字、数字、空格、连字符和下划线，最多 80 个字符。');
+  if(s?.fontWeight!==undefined&&![400,500,600,700].includes(s.fontWeight))throw new Error('字幕字重无效。');
+  if(s?.sourceScale!==undefined&&(!Number.isFinite(s.sourceScale)||s.sourceScale<.6||s.sourceScale>1))throw new Error('字幕原文比例无效。');
+  if(s?.lineHeight!==undefined&&(!Number.isFinite(s.lineHeight)||s.lineHeight<1.2||s.lineHeight>1.8))throw new Error('字幕行距无效。');
+  if(s?.textEdge!==undefined&&!['none','shadow','outline','heavy-outline','raised'].includes(s.textEdge))throw new Error('字幕描边无效。');
+  if(s?.bgShape!==undefined&&!['fit','bar','line'].includes(s.bgShape))throw new Error('字幕背景形态无效。');
+  if(s?.bilingualOrder!==undefined&&!['source-first','target-first'].includes(s.bilingualOrder))throw new Error('字幕双语顺序无效。');
+  if(s?.textAlign!==undefined&&!['auto','center','left'].includes(s.textAlign))throw new Error('字幕对齐方式无效。');
+  for(const color of [s?.textColor,s?.sourceColor,s?.edgeColor,s?.bgColor]){
+    if(color!==undefined&&(typeof color!=='string'||!/^#[0-9a-fA-F]{6}$/.test(color)))throw new Error('字幕颜色必须是六位十六进制色值。');
+  }
   if(!s||!Number.isFinite(s.fontSize)||s.fontSize<CAPTION_FONT_MIN||s.fontSize>CAPTION_FONT_MAX||!Number.isFinite(s.width)||s.width<35||s.width>95||!Number.isFinite(s.opacity)||s.opacity<.1||s.opacity>1||!['video','screen'].includes(s.mode)||typeof s.locked!=='boolean'||typeof s.showOriginal!=='boolean')throw new Error('字幕显示设置无效。');
   for(const p of [s.normal,s.fullscreen])if(p!==undefined&&(!p||!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.x>1||p.y<0||p.y>1))throw new Error('字幕位置无效。');
   for(const size of [s.normalSize,s.fullscreenSize])if(size!==undefined&&(!size||!Number.isFinite(size.width)||!Number.isFinite(size.height)||size.width<=0||size.width>1||size.height<=0||size.height>1))throw new Error('字幕尺寸无效。');

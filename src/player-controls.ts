@@ -1,6 +1,6 @@
 import {extractPageMetadata} from './core/page-metadata';
 import {computeAdaptiveControlLayout,detectPlayerSite,isYouTubeControlBar,PLAYER_CONTROL_BARS,YOUTUBE_DELHI_BAR,type ControlSiblingSample,type PlayerState} from './core/player';
-import type {CaptionStyle} from './core/caption-layout';
+import {CAPTION_FONT_MIN,CAPTION_FONT_MAX,type CaptionStyle} from './core/caption-layout';
 
 // Only supported top-level documents load this entry point. Mounting never starts a task.
 const scope=globalThis as typeof globalThis&{__siPlayerControls?:boolean};
@@ -118,6 +118,12 @@ function boot(){
           <button id="font-inc" class="step-btn" type="button" aria-label="增大字号">+</button>
         </span>
       </div>
+      <button id="caption-customize" class="menu-row" type="button">
+        <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M12 5v14M9 19h6"/><circle cx="19" cy="16" r="3"/></svg></span>
+        <span class="row-label">自定义字体与颜色</span>
+        <span class="row-value">外观</span>
+        <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
       <button id="scene-context" class="menu-row" type="button" title="点击切换或关闭翻译场景背景">
         <span class="row-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span>
         <span class="row-label">场景背景</span>
@@ -209,9 +215,9 @@ function boot(){
     speech.disabled=captions.disabled=bilingual.disabled=styleBtn.disabled=ctxBtn.disabled=disabled;
     ctxAiBtn.disabled=disabled||aiBusy;
     get<HTMLButtonElement>('open-sidepanel').disabled=invalidated;
-    get<HTMLButtonElement>('settings').disabled=invalidated;
-    fontDec.disabled=disabled||currentFont<=14;
-    fontInc.disabled=disabled||currentFont>=40;
+    get<HTMLButtonElement>('settings').disabled=get<HTMLButtonElement>('caption-customize').disabled=invalidated;
+    fontDec.disabled=disabled||currentFont<=CAPTION_FONT_MIN;
+    fontInc.disabled=disabled||currentFont>=CAPTION_FONT_MAX;
     const activation=speechStartRequested&&!busy&&!notice&&state?.speech.needsActivation
       ?(state.shortcut?`按 ${state.shortcut} 授权并开始实时翻译。`:'请从工具栏的「思译」授权并启动，或先设置快捷键。'):'';
     const errMsg=[state?.speech.needsActivation?undefined:state?.speech,state?.captions].find(s=>s?.state==='error')?.message||'';
@@ -284,11 +290,14 @@ function boot(){
   });
   fontDec.addEventListener('click',event=>{
     if(!event.isTrusted||!state)return;
-    patchCaption({fontSize:Math.max(14,(state.fontSize??22)-2)},'无法调整字号。');
+    patchCaption({fontSize:Math.max(CAPTION_FONT_MIN,(state.fontSize??22)-2)},'无法调整字号。');
   });
   fontInc.addEventListener('click',event=>{
     if(!event.isTrusted||!state)return;
-    patchCaption({fontSize:Math.min(40,(state.fontSize??22)+2)},'无法调整字号。');
+    patchCaption({fontSize:Math.min(CAPTION_FONT_MAX,(state.fontSize??22)+2)},'无法调整字号。');
+  });
+  get('caption-customize').addEventListener('click',event=>{
+    if(event.isTrusted)void rpc({type:'player:settings',hash:'captions'}).catch(error=>{noticeTone='error';notice=String(error.message);render();});
   });
   for(const id of ['settings','shortcuts'])get(id).addEventListener('click',event=>{if(event.isTrusted)void rpc({type:`player:${id}`}).catch(error=>{noticeTone='error';notice=String(error.message);render();});});
   ctxBtn.addEventListener('click',event=>{

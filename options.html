@@ -23,6 +23,7 @@
     <nav aria-label="设置导航">
       <a href="#providers" class="nav-link">模型服务</a>
       <a href="#speech" class="nav-link">实时语音</a>
+      <a href="#captions" class="nav-link">字幕外观</a>
       <a href="#reading" class="nav-link">阅读偏好</a>
       <a href="#selection" class="nav-link">划词与网站</a>
       <a href="#data" class="nav-link">用量与备份</a>
@@ -30,7 +31,7 @@
     </nav>
     <div class="aside-foot">
       <button type="button" id="open-welcome" class="text-button compact">打开新手引导</button>
-      <p class="version" id="app-version">VERSION 0.12.9</p>
+      <p class="version" id="app-version">VERSION 0.13.0</p>
     </div>
   </aside>
   <main>
@@ -145,20 +146,22 @@
               <label for="glossary-background">背景记忆与术语（可选）</label>
               <span class="section-tag">手动保存后记住</span>
             </div>
-            <label class="switch-row">
-              <span class="switch-text">翻译时启用背景记忆<small class="inline-note">（单页 AI 识别仅对当前页生效，不会覆盖这里）</small></span>
-              <span class="switch">
-                <input id="context-enabled" type="checkbox" role="switch" checked>
-                <span class="switch-ui" aria-hidden="true"></span>
-              </span>
-            </label>
-            <label class="switch-row">
-              <span class="switch-text">提炼背景时优先查维基百科（Wiki）<small class="inline-note">（仅点提炼时查 zh/en/ja Wiki，减少误判）</small></span>
-              <span class="switch">
-                <input id="context-wiki" type="checkbox" role="switch">
-                <span class="switch-ui" aria-hidden="true"></span>
-              </span>
-            </label>
+            <div class="switch-list">
+              <label class="switch-row">
+                <span class="switch-text">翻译时启用背景记忆<small class="inline-note">（单页 AI 识别仅对当前页生效，不会覆盖这里）</small></span>
+                <span class="switch">
+                  <input id="context-enabled" type="checkbox" role="switch" checked>
+                  <span class="switch-ui" aria-hidden="true"></span>
+                </span>
+              </label>
+              <label class="switch-row">
+                <span class="switch-text">提炼背景时优先查维基百科（Wiki）<small class="inline-note">（仅点提炼时查 zh/en/ja Wiki，减少误判）</small></span>
+                <span class="switch">
+                  <input id="context-wiki" type="checkbox" role="switch">
+                  <span class="switch-ui" aria-hidden="true"></span>
+                </span>
+              </label>
+            </div>
             <div class="glossary-bar">
               <select id="glossary-list" aria-label="背景记忆"></select>
               <input id="glossary-name" maxlength="60" placeholder="记忆名称（如：某乐队纪录片 / 课程）">
@@ -185,9 +188,10 @@
                 </select>
               </label>
             </div>
-            <label for="speech-context">专词与译名对照（实时语音识别也会同步使用）</label>
-            <textarea id="speech-context" rows="3" maxlength="2000" placeholder="每行或逗号分隔，如：Kessoku Band=结束乐队、山田太郎、歌名/专词"></textarea>
-            <small id="speech-context-help">原版最多 2000 字；3.1 Streaming 最多 400 字。直播翻译会附上精简后的同一段。</small>
+            <label>专词与译名对照（实时语音识别也会同步使用）
+              <textarea id="speech-context" rows="3" maxlength="2000" placeholder="每行或逗号分隔，如：Kessoku Band=结束乐队、山田太郎、歌名/专词"></textarea>
+              <small id="speech-context-help">原版最多 2000 字；3.1 Streaming 最多 400 字。直播翻译会附上精简后的同一段。</small>
+            </label>
             <span id="glossary-feedback" class="field-status" role="status"></span>
           </div>
         </div>
@@ -213,6 +217,78 @@
         <p id="speech-feedback" class="field-status" role="status"></p>
         <p class="field-status">开始后才采集标签页声音，不使用麦克风。暂停视频不会断开连接。</p>
       </form>
+    </section>
+
+    <section class="card" id="captions" aria-labelledby="caption-heading">
+      <div class="section-heading"><h2 id="caption-heading">字幕外观</h2><span class="caption-live">实时生效</span></div>
+      <div class="caption-preview">
+        <div class="row caption-toolbar">
+          <div class="caption-scenes" role="group" aria-label="预览画面">
+            <button type="button" data-scene="dark" aria-pressed="true">暗景</button>
+            <button type="button" data-scene="light" aria-pressed="false">亮底白屏</button>
+            <button type="button" data-scene="color" aria-pressed="false">多彩画面</button>
+            <button type="button" data-scene="split" aria-pressed="false">明暗分屏</button>
+          </div>
+          <output id="caption-readability" title="按黑白画面混合后的最差对比度估算。无背景时参考译文与描边的对比度。"></output>
+          <label class="switch-row">同时显示原文<span class="switch"><input id="opt-caption-show-original" type="checkbox" role="switch"><span class="switch-ui" aria-hidden="true"></span></span></label>
+        </div>
+        <div id="caption-stage" data-scene="dark" aria-label="双语字幕预览"></div>
+      </div>
+      <div class="preset-bar caption-presets" id="opt-caption-presets" role="group" aria-label="字幕外观预设"><span class="preset-label">一键预设</span></div>
+      <div class="caption-group">
+        <h3>字体与排版</h3>
+        <div class="form-grid caption-typography">
+          <label>字体<select id="opt-caption-font-family"></select></label>
+          <label>译文字重<select id="opt-caption-font-weight">
+            <option value="400">常规 400</option><option value="500">中等 500</option>
+            <option value="600">半粗 600</option><option value="700">粗体 700</option>
+          </select></label>
+          <label class="wide" id="caption-custom-row" hidden>本地字体名
+            <input type="text" id="opt-caption-custom-font" aria-describedby="caption-font-hint" maxlength="80" autocomplete="off" placeholder="例如 LXGW WenKai, HarmonyOS Sans SC">
+            <small id="caption-font-hint">用英文逗号分隔本机字体名。未安装或与网页字体重名时，会按顺序回退。</small>
+          </label>
+          <label class="slider-field"><span>译文字号 <output id="opt-caption-font-size-label"></output></span><input id="opt-caption-font-size" type="range" min="14" max="48"></label>
+          <label class="slider-field"><span>原文比例 <output id="opt-caption-source-scale-label"></output></span><input id="opt-caption-source-scale" type="range" min="60" max="100"></label>
+          <label>行距<select id="opt-caption-line-height">
+            <option value="1.32">紧凑 1.32</option><option value="1.48">舒适 1.48</option><option value="1.65">宽松 1.65</option>
+          </select></label>
+          <label>双语顺序<select id="opt-caption-order">
+            <option value="source-first">原文在上，译文在下</option><option value="target-first">译文在上，原文在下</option>
+          </select></label>
+          <label>对齐方式<select id="opt-caption-align">
+            <option value="auto">智能自动</option><option value="center">居中</option><option value="left">左对齐</option>
+          </select></label>
+        </div>
+      </div>
+      <div class="caption-group">
+        <h3>颜色与描边</h3>
+        <div class="form-grid">
+          <div class="caption-color"><label for="opt-caption-text-color">译文颜色</label><div><input type="color" id="opt-caption-text-color"><output></output></div></div>
+          <div class="caption-color"><label for="opt-caption-source-color">原文颜色</label><div><input type="color" id="opt-caption-source-color"><output></output></div></div>
+          <label>边缘效果<select id="opt-caption-edge"></select></label>
+          <div class="caption-color"><label for="opt-caption-edge-color">描边颜色</label><div><input type="color" id="opt-caption-edge-color"><output></output></div></div>
+        </div>
+      </div>
+      <div class="caption-group">
+        <h3>背景与显示范围</h3>
+        <div class="form-grid">
+          <label>背景风格<select id="opt-caption-style">
+            <option value="glass">轻磨砂玻璃</option><option value="minimal">极简无框描边</option><option value="solid">高对比纯底</option>
+          </select></label>
+          <label>背景形态<select id="opt-caption-bg-shape"></select></label>
+          <div class="caption-color"><label for="opt-caption-bg-color">背景颜色</label><div><input type="color" id="opt-caption-bg-color"><output></output></div></div>
+          <label class="slider-field"><span>背景不透明度 <output id="opt-caption-opacity-label"></output></span><input id="opt-caption-opacity" type="range" min="10" max="100">
+            <small id="caption-transparent" hidden>当前为无框透明背景，切换背景风格后生效。</small>
+          </label>
+          <label class="slider-field"><span>宽度上限 <output id="opt-caption-width-label"></output></span><input id="opt-caption-width" type="range" min="35" max="95"></label>
+          <label>显示范围<select id="opt-caption-mode"><option value="video">视频内</option><option value="screen">整个页面</option></select></label>
+          <label class="switch-row wide">锁定位置和尺寸<span class="switch"><input id="opt-caption-locked" type="checkbox" role="switch"><span class="switch-ui" aria-hidden="true"></span></span></label>
+        </div>
+      </div>
+      <div class="row caption-actions">
+        <button type="button" class="secondary" id="opt-caption-reset">恢复默认字幕外观</button>
+        <p id="caption-feedback" class="field-status" role="status"></p>
+      </div>
     </section>
 
     <section class="card" id="reading">

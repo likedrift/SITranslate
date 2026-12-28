@@ -1,6 +1,6 @@
 {
   "name": "si-translate",
-  "version": "0.12.9",
+  "version": "0.13.0",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",

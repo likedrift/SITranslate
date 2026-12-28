@@ -1,6 +1,7 @@
 import {EMPTY_STATUS,EMPTY_VIDEO_STATUS,isPageStatus,isVideoStatus,profileReady,type Settings,type PageStatus,type VideoStatus} from '../core/types';
 import {rpc,el,value,languageOptions,sitePattern,openSidePanelDirect} from './client';
 import {speechStatusOrIdle,type SpeechStatus} from '../core/speech';
+import {captionControls} from './caption-controls';
 import type {CaptionLayout} from '../core/caption-layout';
 import {activeGlossary,hasSceneContent,resolveEffectiveContext,type ContextDraft,type GlossaryStore,type PageContextEntry} from '../core/glossary';
 import {PAUSE_SCROLL_POPUP_NOTE,STREAM_OFF_WARNING} from '../core/live-hints';
@@ -183,7 +184,12 @@ el('speech-start').addEventListener('click',async()=>{
 el('speech-stop').addEventListener('click',()=>{error('');void rpc('speech:stop').then(refreshSpeech).catch(e=>error(e.message));});
 el('speech-settings').addEventListener('click',event=>{event.preventDefault();event.stopPropagation();void chrome.tabs.create({url:chrome.runtime.getURL('options.html#speech')});});
 void refreshSpeech();
-function paintCaption(s:CaptionLayout){if(!s)return;for(const [id,n,unit] of [['font',s.fontSize,'px'],['width',s.width,'%'],['opacity',Math.round(s.opacity*100),'%']] as const){if(document.activeElement!==el(`caption-${id}`))el<HTMLInputElement>(`caption-${id}`).value=String(n);el(`caption-${id}-label`).textContent=n+unit;}el<HTMLSelectElement>('caption-style').value=s.style??'glass';el<HTMLSelectElement>('caption-mode').value=s.mode;el<HTMLSelectElement>('caption-reading').value=s.readingMode??'sentence';el<HTMLInputElement>('caption-lock').checked=s.locked;el<HTMLInputElement>('video-bilingual').checked=s.showOriginal;}
+const paintCaptionControls=captionControls('caption-',patch=>void rpc('caption:save',{patch}).catch(e=>error(e.message)));
+el('caption-open-studio').addEventListener('click',()=>void rpc('caption:settings').catch(e=>error(e.message)));
+function paintCaption(s:CaptionLayout){
+  if(!s)return;
+  paintCaptionControls(s);
+  for(const [id,n,unit] of [['font',s.fontSize,'px'],['width',s.width,'%'],['opacity',Math.round(s.opacity*100),'%']] as const){if(document.activeElement!==el(`caption-${id}`))el<HTMLInputElement>(`caption-${id}`).value=String(n);el(`caption-${id}-label`).textContent=n+unit;}el<HTMLSelectElement>('caption-style').value=s.style??'glass';el<HTMLSelectElement>('caption-mode').value=s.mode;el<HTMLSelectElement>('caption-reading').value=s.readingMode??'sentence';el<HTMLInputElement>('caption-lock').checked=s.locked;el<HTMLInputElement>('video-bilingual').checked=s.showOriginal;}
 for(const [id,key] of [['font','fontSize'],['width','width'],['opacity','opacity']] as const){const input=el<HTMLInputElement>(`caption-${id}`);input.addEventListener('input',()=>{el(`caption-${id}-label`).textContent=input.value+(id==='font'?'px':'%');});input.addEventListener('change',()=>void rpc('caption:save',{patch:{[key]:Number(input.value)/(id==='opacity'?100:1)}}).catch(e=>error(e.message)));}
 el('caption-style').addEventListener('change',()=>void rpc('caption:save',{patch:{style:value('caption-style')}}).catch(e=>error(e.message)));
 el('caption-mode').addEventListener('change',()=>void rpc('caption:save',{patch:{mode:value('caption-mode')}}).catch(e=>error(e.message)));

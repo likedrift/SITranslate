@@ -529,6 +529,147 @@ try{
     await activate();await popup.reload();await until(async()=>await popup.locator('#video-start').textContent()==='重新开始');
     await page.screenshot({path:'artifacts/video-bilingual.png'});
   });
+  await step('Caption studio synchronizes preview, popup and closed video shadow without model or font requests',async()=>{
+    // Use a freshly loaded form so earlier provider edits cannot mask a spurious dirty transition.
+    await ui.reload();
+    await until(async()=>await ui.locator('#model').inputValue()==='mock-translator');
+    assert.equal(await ui.locator('#save-bar.is-dirty').count(),0);
+    const before=requests.length,fontRequests=[];
+    const track=request=>{if(request.resourceType()==='font')fontRequests.push(request.url());};
+    context.on('request',track);
+    const control=id=>ui.locator('#opt-caption-'+id);
+    const change=async(id,value)=>control(id).evaluate((input,value)=>{
+      input.value=String(value);
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      input.dispatchEvent(new Event('change',{bubbles:true}));
+    },value);
+    async function compare(){
+      const {preview,video}=await ui.evaluate(async tabId=>{
+        function snapshot(){
+          const host=document.querySelector('[data-si-owned=video]');
+          const root=host?chrome.dom.openOrClosedShadowRoot(host):document.getElementById('caption-stage');
+          const card=root.querySelector('.caption'),surface=card.querySelector('.surface');
+          const source=card.querySelector('.source'),target=card.querySelector('.target'),chip=target.querySelector('.line-chip');
+          const s=getComputedStyle(source),t=getComputedStyle(target);
+          return {style:{
+            family:t.fontFamily,weight:t.fontWeight,size:t.fontSize,sourceSize:s.fontSize,sourceWeight:s.fontWeight,
+            color:t.color,sourceColor:s.color,stroke:t.webkitTextStrokeWidth,strokeColor:t.webkitTextStrokeColor,
+            shadow:t.textShadow,paint:t.paintOrder,lineHeight:t.lineHeight,align:t.textAlign,
+            order:card.dataset.order,sourceOrder:s.order,shape:card.dataset.bgShape,edge:card.dataset.edge,
+            background:getComputedStyle(card).backgroundColor,surface:getComputedStyle(surface).backgroundColor,
+            blur:getComputedStyle(surface).backdropFilter,line:getComputedStyle(chip).backgroundColor,
+            clone:getComputedStyle(chip).webkitBoxDecorationBreak
+          },target:target.textContent,source:source.textContent,first:target.offsetTop<source.offsetTop,
+            fit:surface.offsetWidth<card.offsetWidth-8};
+        }
+        const [result]=await chrome.scripting.executeScript({target:{tabId},func:snapshot});
+        return {preview:snapshot(),video:result.result};
+      },tabId);
+      assert.deepEqual(video.style,preview.style);
+      assert.equal(video.source,'Hello world.');assert.equal(video.target,'你好，世界。');
+      assert.equal(preview.source,'今日は新しい字幕スタイルを試してみましょう。');
+      assert.equal(preview.target,'今天我们来试试全新的字幕外观样式。');
+      return video;
+    }
+    const waitLayout=async fields=>until(async()=>{
+      const saved=await rpc('caption:get');
+      return Object.entries(fields).every(([key,value])=>saved[key]===value);
+    });
+    await popup.getByText('字幕位置与显示',{exact:true}).click();
+    await popup.locator('details:has(#caption-open-studio)').screenshot({path:'artifacts/caption-popup.png',animations:'disabled'});
+    await popup.locator('#caption-open-studio').click();
+    await until(()=>ui.url().endsWith('options.html#captions'));
+    await until(async()=>await ui.locator('a[href="#captions"]').getAttribute('aria-current')==='true');
+    const studioScreenshot=async scheme=>{
+      const viewport=ui.viewportSize();
+      await ui.emulateMedia({colorScheme:scheme});
+      await ui.setViewportSize({width:1280,height:1560});
+      await ui.locator('#captions').evaluate(card=>card.scrollIntoView({block:'start'}));
+      await ui.locator('#captions').screenshot({path:'artifacts/caption-studio-'+scheme+'.png',animations:'disabled'});
+      await ui.setViewportSize(viewport);
+    };
+    await studioScreenshot('dark');
+    assert.equal(await ui.locator('#opt-caption-presets [aria-pressed=true]').textContent(),'通透磨砂');
+    const initial=await compare();
+    assert.ok(initial.fit);assert.equal(initial.style.shape,'fit');assert.match(initial.style.blur,/blur/);
+    assert.equal(initial.style.background,'rgba(0, 0, 0, 0)');
+    assert.ok(parseFloat(initial.style.stroke)>=1.6);
+    for(const scene of ['light','color','split','dark']){
+      await ui.locator('.caption-scenes [data-scene='+scene+']').click();
+      assert.equal(await ui.locator('#caption-stage').getAttribute('data-scene'),scene);
+    }
+    await ui.locator('#opt-caption-presets [data-caption-preset=netflix-outline]').click();
+    await waitLayout({style:'minimal',textEdge:'heavy-outline'});
+    assert.equal(await ui.locator('#save-bar.is-dirty').count(),0);
+    assert.equal(await control('line-height').inputValue(),'1.45');
+    assert.match(await ui.locator('#caption-readability').textContent(),/描边增强可读/);
+    await control('font-family').selectOption('custom');
+    await control('custom-font').fill('Bad;url(test)');
+    assert.equal(await control('custom-font').getAttribute('aria-invalid'),'true');
+    // A host document can register the same family as a local font. Using this
+    // face inside even a closed shadow would start a request to the fixture server.
+    await page.evaluate(()=>{
+      const face=new FontFace('Site Alias','url(/unused-caption-font.woff2)');
+      document.fonts.add(face);
+      window.siteFont=face;
+    });
+    await control('custom-font').fill('Site Alias, Consolas');
+    await waitLayout({customFont:'Site Alias, Consolas'});
+    await until(async()=>await worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:()=>{
+      const host=document.querySelector('[data-si-owned=video]');
+      return getComputedStyle(chrome.dom.openOrClosedShadowRoot(host).querySelector('.target')).fontFamily.startsWith('Consolas');
+    }}))[0].result,tabId));
+    assert.equal(await page.evaluate(()=>window.siteFont.status),'unloaded');
+    await control('custom-font').fill('Consolas, Microsoft YaHei');
+    await change('font-size',32);await change('source-scale',80);
+    await change('text-color','#ffe879');
+    await ui.locator('.caption-color:has(#opt-caption-source-color) [data-color="#93c5fd"]').click();
+    await change('edge-color','#101114');
+    await control('order').selectOption('target-first');
+    await waitLayout({fontSize:32,sourceScale:.8,textColor:'#ffe879',sourceColor:'#93c5fd',edgeColor:'#101114',bilingualOrder:'target-first'});
+    const outline=await compare();
+    assert.ok(outline.first);assert.match(outline.style.family,/^Consolas/);
+    assert.equal(outline.style.size,'32px');assert.equal(outline.style.sourceSize,'25.6px');
+    assert.equal(outline.style.color,'rgb(255, 232, 121)');assert.equal(outline.style.sourceColor,'rgb(147, 197, 253)');
+    assert.equal(outline.style.strokeColor,'rgb(16, 17, 20)');assert.ok(parseFloat(outline.style.stroke)>=4.79);
+    assert.match(outline.style.paint,/stroke/);assert.equal(outline.style.surface,'rgba(0, 0, 0, 0)');
+    assert.equal(await ui.locator('#opt-caption-presets [aria-pressed=true]').count(),0);
+    await page.locator('#movie_player').screenshot({path:'artifacts/video-custom-outline.png'});
+    await control('style').selectOption('solid');await control('bg-shape').selectOption('line');
+    await control('edge').selectOption('shadow');
+    await control('align').selectOption('left');await change('opacity',40);await change('bg-color','#000000');
+    await waitLayout({style:'solid',bgShape:'line',textEdge:'shadow',textAlign:'left',opacity:.4,bgColor:'#000000'});
+    const line=await compare();
+    assert.equal(line.style.align,'left');assert.equal(line.style.stroke,'0px');assert.notEqual(line.style.shadow,'none');
+    assert.equal(line.style.line,'rgba(0, 0, 0, 0.4)');assert.equal(line.style.clone,'clone');
+    assert.equal(line.style.surface,'rgba(0, 0, 0, 0)');assert.equal(line.style.background,line.style.surface);
+    assert.ok((await captionText()).split('\n').includes('你好，世界。'));
+    await change('opacity',84);await waitLayout({opacity:.84});
+    await page.locator('#movie_player').screenshot({path:'artifacts/video-custom-line.png'});
+    await control('bg-shape').selectOption('bar');await control('font-family').selectOption('serif');
+    await control('font-weight').selectOption('500');await control('line-height').selectOption('1.65');
+    await waitLayout({bgShape:'bar',fontFamily:'serif',fontWeight:500,lineHeight:1.65});
+    const bar=await compare();
+    assert.equal(bar.style.background,'rgba(0, 0, 0, 0.84)');assert.match(bar.style.family,/Source Han Serif SC/);
+    assert.equal(bar.style.weight,'500');assert.equal(bar.style.sourceWeight,'400');
+    assert.equal(bar.style.line,'rgba(0, 0, 0, 0)');
+    await control('show-original').setChecked(false);
+    await until(async()=>!(await ui.locator('#caption-original').isChecked())&&!(await popup.locator('#video-bilingual').isChecked()));
+    await ui.locator('#caption-original').setChecked(true);await waitLayout({showOriginal:true});
+    assert.ok(await control('show-original').isChecked());
+    await popup.locator('#caption-presets [data-caption-preset=bilingual-focus]').click();
+    await until(async()=>await control('line-height').inputValue()==='1.52');
+    assert.equal(await control('bg-shape').inputValue(),'fit');
+    await popup.locator('#caption-edge').selectOption('raised');
+    await until(async()=>await control('edge').inputValue()==='raised');
+    await control('reset').click();await waitLayout({fontSize:22,textEdge:'outline',bilingualOrder:'source-first',customFont:''});
+    assert.equal(await ui.locator('#save-bar.is-dirty').count(),0);
+    await ui.emulateMedia({colorScheme:'light'});
+    await ui.locator('.caption-scenes [data-scene=split]').click();
+    await studioScreenshot('light');
+    await activate();
+    context.off('request',track);assert.deepEqual(fontRequests,[]);assert.equal(requests.length,before);
+  });
   await step('Video timeline and layout still operate after a real MV3 worker restart',async()=>{
     await until(async()=>(await rpc('transcript:list')).sessions.some(s=>s.entries.length));
     await new Promise(r=>setTimeout(r,1300));
@@ -642,6 +783,22 @@ try{
     const liveText=await captionText();assert.ok(!liveText.includes('原文不应出现'));assert.ok(!liveText.includes('识别草稿不应出现'));assert.ok(!liveText.split('\n').some(line=>line.startsWith('识别中')));
     await send({type:'video:stop'});await rpc('caption:reset');assert.equal(requests.length,before);
   });
+  await step('Line backgrounds keep confirmed text and provisional ASR drafts separate at 48px',async()=>{
+    const before=requests.length;
+    await rpc('caption:save',{patch:{readingMode:'live',bgShape:'line',style:'solid',fontSize:48}});
+    const send=data=>worker.evaluate(async({id,data})=>chrome.tabs.sendMessage(id,data),{id:tabId,data});
+    const sessionId='line-draft-test';
+    await send({type:'video:live-start',sessionId});
+    await send({type:'video:live-caption',sessionId,preview:true,source:'原文草稿',fixed:'原文',draft:'草稿'});
+    await until(async()=>await worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:()=>{
+      const host=document.querySelector('[data-si-owned=video]');
+      const chip=host&&chrome.dom.openOrClosedShadowRoot(host).querySelector('.source .line-chip');
+      return chip?.textContent==='原文草稿'&&chip.querySelector('.draft')?.textContent==='草稿';
+    }}))[0].result,tabId));
+    await send({type:'video:live-caption',sessionId,preview:true,source:'原文已确认',fixed:'原文已确认',draft:''});
+    await until(async()=>(await captionText()).split('\n').includes('原文已确认'));
+    await send({type:'video:stop'});await rpc('caption:reset');assert.equal(requests.length,before);
+  });
   await step('Unsupported videos explain missing captions and dynamic player removal releases overlays',async()=>{
     await page.locator('video').evaluate(v=>v.querySelector('track').remove());const unsupported=await videoAct('start');assert.equal(unsupported.state,'error');assert.match(unsupported.message,/没有可读取的字幕/);assert.match(unsupported.message,/开始实时翻译/);assert.doesNotMatch(unsupported.message,/后续版本/);assert.equal(await page.locator('[data-si-owned=video]').count(),0);
     await page.goto(`${origin}/video`);await until(async()=>await page.locator('video').evaluate(v=>Number.isFinite(v.duration)));await videoAct('start');await until(async()=>await page.locator('[data-si-owned=video]').count()===1);
@@ -688,6 +845,28 @@ try{
     await controls.locator('#font-inc').click();await until(async()=>await controls.locator('#font-size-val').textContent()==='24px');
     await controls.locator('#font-dec').click();await until(async()=>await controls.locator('#font-size-val').textContent()==='22px');
     await page.screenshot({path:'artifacts/player-controls.png'});
+    const fromPlayer=message=>worker.evaluate(async({tabId,message})=>(await chrome.scripting.executeScript({
+      target:{tabId},func:payload=>chrome.runtime.sendMessage(payload),args:[message]
+    }))[0].result,{tabId,message});
+    const savedLayout=await rpc('caption:get'),count=requests.length;
+    for(const patch of [{preset:'unknown'},{textColor:'#bad'},{customFont:'unsafe;url()'},{fontSize:49}]){
+      assert.equal((await fromPlayer({type:'player:caption',patch})).ok,false);
+    }
+    assert.equal((await fromPlayer({type:'player:settings',hash:'../popup.html'})).ok,false);
+    assert.deepEqual(await rpc('caption:get'),savedLayout);
+    assert.ok((await fromPlayer({type:'player:caption',patch:{preset:'high-contrast',fontSize:46,textAlign:'center'}})).ok);
+    await until(async()=>await controls.locator('#font-size-val').textContent()==='46px');
+    await controls.locator('#font-inc').click();
+    await until(async()=>await controls.locator('#font-inc').isDisabled()&&(await rpc('caption:get')).fontSize===48);
+    assert.equal(await ui.locator('#opt-caption-font-size').inputValue(),'48');
+    assert.equal(await ui.locator('#opt-caption-align').inputValue(),'center');
+    assert.equal(await ui.locator('#opt-caption-presets [aria-pressed=true]').textContent(),'高对比');
+    await rpc('caption:reset');assert.equal(requests.length,count);
+    await ui.locator('a[href="#reading"]').click();
+    await controls.locator('#caption-customize').click();
+    await until(()=>ui.url().endsWith('options.html#captions'));
+    await until(async()=>await ui.locator('a[href="#captions"]').getAttribute('aria-current')==='true');
+    await activate();
     const sp=await context.newPage();await sp.setViewportSize({width:380,height:680});await sp.emulateMedia({colorScheme:'dark'});await sp.goto(`chrome-extension://${extensionId}/sidepanel.html`);
     await until(async()=>(await sp.locator('#timeline-list').textContent()??'').includes('你好，世界。'));
     await sp.screenshot({path:'artifacts/sidepanel-dark.png'});await sp.close();
