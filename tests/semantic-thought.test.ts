@@ -199,3 +199,20 @@ test('silent, late and oversized continuations flush independently at the time a
   buffer.update(a,0);assert.deepEqual(buffer.update([],1101,{itemId:'late',active:true,final:false}),a);
   buffer.reset();assert.equal(buffer.nextFlushAt(),undefined);
 });
+
+test('2400ms soft boundary uses fixed, complete speech only and keeps late Japanese predicate, negative and quote intact',()=>{
+  for(const [first,reply] of [['行きたくないわけでは','ありません'],['今のうちに準備しないと','いけません'],['「なんで？」って','聞かれました'],['次回の配信は','土曜日です。']]){
+    const u=new Utterances('paragraph'),b=new SemanticThoughtBuffer();
+    b.update(u.update('a',first,true,0),0);
+    b.update([],600,{itemId:'b',final:false,active:true,stableText:''});
+    assert.deepEqual(b.update([],2500),[]);
+    assert.deepEqual(b.update(u.update('b',reply,true,2600),2600,{itemId:'b',final:true,active:false}).map(p=>p.text),[first+reply]);
+  }
+  const u=new Utterances('paragraph'),b=new SemanticThoughtBuffer();
+  b.update(u.update('a','次回の配信は',true,0),0);
+  const stableText='土曜日です今日は';
+  b.update(u.update('b',stableText,false,800),800,{itemId:'b',active:true,final:false,stableText});
+  assert.equal(b.nextFlushAt(),2400);
+  assert.deepEqual(b.update([],2399),[]);
+  assert.deepEqual(b.update([],2400).map(p=>p.text),['次回の配信は土曜日です']);
+});

@@ -27,7 +27,7 @@ type ResolvedCaption=CaptionLayout & Required<Pick<CaptionLayout,typeof CAPTION_
 export const DEFAULT_CAPTION:ResolvedCaption={
   fontSize:22,width:68,opacity:.78,mode:'video',locked:false,showOriginal:true,readingMode:'sentence',style:'glass',
   fontFamily:'system',customFont:'',sourceScale:.78,fontWeight:600,textColor:'#f8fafc',sourceColor:'#d4d9e2',
-  textEdge:'outline',edgeColor:'#000000',bgShape:'fit',bgColor:'#101114',bilingualOrder:'source-first',textAlign:'auto',lineHeight:1.48
+  textEdge:'outline',edgeColor:'#000000',bgShape:'fit',bgColor:'#101114',bilingualOrder:'source-first',textAlign:'center',lineHeight:1.48
 };
 export const CAPTION_FONT_MIN=14,CAPTION_FONT_MAX=48;
 
@@ -121,12 +121,67 @@ export function captionChrome(open:boolean,live:boolean,pageCount:number){
   const pager=pageCount>1,tools=live,toggle=pager||tools;
   return {toggle,menu:open&&toggle,pager,tools};
 }
-export function captionPages(text:string,max=44){
-  max=Math.max(1,Math.floor(max));
-  const chars=Array.from(text.trim()),pages:string[]=[];let from=0;
-  while(from<chars.length){let end=Math.min(chars.length,from+max);
-    if(end<chars.length){for(let i=end;i>from+max*.5;i--)if(/[。！？!?、，,；;\s]/.test(chars[i-1])){end=i;break;}}
-    pages.push(chars.slice(from,end).join('').trim());from=end;
+export const captionParagraph=(text:string)=>text.includes('\n')||Array.from(text).length>24;
+// Estimate wrapped rows in ems. Explicit line breaks consume a whole row.
+// Keep original text boundaries, so manual review can always reach the end.
+export function captionPages(text:string,columns=44,rows=1){
+  columns=Math.max(1,Math.floor(columns));
+  const chars=Array.from(text.trim()),pages:string[]=[];
+  let start=0;
+  while(start<chars.length){
+    let end=start,used=0,line=1,stop=-1;
+    for(;end<chars.length;end++){
+      const c=chars[end],width=/^[\x00-\x7f]$/.test(c) ? .58 : 1;
+      if(c==='\n'||used+width>columns){
+        if(line===rows)break;
+        line++;used=0;
+      }
+      if(c!=='\n')used+=width;
+      if(line===rows&&used>=columns*.5&&/[。！？!?、，,；;\s]/.test(c))stop=end+1;
+    }
+    if(end<chars.length&&stop>start)end=stop;
+    const page=chars.slice(start,end).join('').trim();
+    if(page)pages.push(page);
+    start=end;
+    while(start<chars.length&&/\s/.test(chars[start]))start++;
   }
   return pages.length?pages:[''];
+}
+export function captionPlan(layout:CaptionLayout,width:number,height:number){
+  const {fontSize,sourceScale,showOriginal,lineHeight,bgShape}=resolveCaption(layout);
+  const inset=bgShape==='bar'?34:bgShape==='line'?30:40;
+  const columns=Math.max(1,Math.floor((width-inset)/fontSize));
+  const sourceColumns=Math.max(1,Math.floor((width-inset)/(fontSize*sourceScale)));
+  const row=fontSize*lineHeight;
+  const rows=clamp(Math.floor((height-32)/(row*(showOriginal?1+sourceScale:1))),1,4);
+  // Reuse line breaks for the current cue and its neighbours between paints.
+  const cache=new Map<string,string[]>();
+  const pages=(text:string,cols:number,height:number)=>{
+    const key=cols+'-'+height+'-'+text;
+    const known=cache.get(key);
+    if(known)return known;
+    const split=captionPages(text,cols,height);
+    cache.set(key,split);
+    if(cache.size>24)cache.delete(cache.keys().next().value!);
+    return split;
+  };
+  const target=(text:string)=>pages(text,columns,rows);
+  const source=(text:string)=>pages(text,sourceColumns,rows);
+  type Cue={source:string;text:string};
+  const count=(cue:Cue)=>Math.max(target(cue.text).length,showOriginal?source(cue.source).length:1);
+  const capacity=(main:Cue,older:Cue[])=>{
+    const lines=(text:string,cols:number)=>Math.min(rows,pages(text,cols,1).length);
+    let used=24+row*lines(main.text,columns);
+    if(showOriginal)used+=4+row*sourceScale*lines(main.source,sourceColumns);
+    const historyColumns=Math.max(1,Math.floor((width-inset)/(fontSize*.84)));
+    let n=0;
+    for(const cue of older){
+      if(count(cue)>1)break;
+      const extra=pages(cue.text,historyColumns,1).length;
+      if(extra>2||used+4+extra*row*.84>height)break;
+      used+=4+extra*row*.84;n++;
+    }
+    return n;
+  };
+  return {columns,rows,target,source,count,capacity};
 }

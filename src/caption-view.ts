@@ -4,7 +4,7 @@ import type {computeCaptionPresentation} from './core/caption-style';
 const captionCSS=`
 .caption{position:relative;display:flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:0;
   border:1px solid transparent;border-radius:12px;text-align:center;text-wrap:balance;white-space:pre-line;overflow-wrap:anywhere}
-.caption:is([data-align=left],[data-align=auto][data-paragraph=true]){text-align:left;justify-content:flex-start;text-wrap:pretty}
+.caption:is([data-align=left],[data-align=auto][data-paragraph=true]){text-align:left;text-wrap:pretty}
 .caption .surface{box-sizing:border-box;min-width:0;width:100%;max-width:100%}
 .caption[data-bg-shape=bar]{padding:10px 16px}
 .caption[data-bg-shape=fit] .surface{display:inline-block;width:fit-content;padding:10px 18px;border-radius:12px;border:1px solid transparent}
@@ -14,8 +14,7 @@ const captionCSS=`
 .caption .content{display:flex;flex-direction:column;gap:4px;min-width:0}
 .caption :is(.prev-line,.source,.target){paint-order:stroke fill;-webkit-text-stroke:var(--caption-stroke);text-shadow:var(--caption-shadow)}
 .caption :is(.prev-line,.source){font-size:var(--source-size);font-weight:var(--source-weight);color:var(--source-color)}
-.caption .prev-line{opacity:.6}
-.caption .prev-line.shared{opacity:.9;font-size:.88em;font-weight:500}
+.caption .prev-line{opacity:.84;font-size:.84em;font-weight:500}
 .caption .source .draft{opacity:.62}
 .caption :is(.source,.target):has(> .line-chip:empty){display:none}
 .caption[data-order=target-first] .source{order:1}
@@ -38,12 +37,12 @@ export function createCaptionView(){
     return row;
   }
   const card=div('caption'),surface=div('surface'),content=div('content');
-  const previous=line('prev-line'),source=line('source'),target=line('target');
-  previous.hidden=true;
-  content.append(previous,source,target);
+  const previous=line('prev-line'),older=line('prev-line older'),source=line('source'),target=line('target');
+  older.hidden=previous.hidden=true;
+  content.append(older,previous,source,target);
   surface.append(content);
   card.append(surface);
-  return {style,card,content,previous,source,target};
+  return {style,card,content,older,previous,source,target};
 }
 
 // Shadow DOM also sees @font-face registrations from the enclosing site. A matching

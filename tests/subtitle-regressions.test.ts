@@ -196,9 +196,13 @@ test('a short word inside another word is not a translated rolling prefix',()=>{
   tracker.update(['No way'],900);
   assert.equal(tracker.display().translation,'不');
   assert.deepEqual(tracker.readyToTranslate(1200),[]);
-  tracker.markDispatched('stream','No');
-  tracker.update(['Now'],1300);
-  assert.equal(tracker.progress('stream','不'),false);
+  for(const [word,next] of [['This','Thistle'],['Stop','Stopping']]){
+    tracker.update([word],1300);
+    tracker.applyTranslations([{source:word,translation:'旧'}],1500);
+    tracker.update([next],1700);
+    assert.equal(tracker.display().translation,'');
+    assert.equal(tracker.readyToTranslate(2000)[0].text,next);
+  }
 });
 
 test('a later cached line records once, without duplicating a redraw or a rewind',()=>{
@@ -217,29 +221,25 @@ test('a later cached line records once, without duplicating a redraw or a rewind
   assert.equal(rows.length,1);
 });
 
-test('visible captions use first appearance time, drop unrelated streams, and isolate seek context',()=>{
+test('visible captions use first appearance time, drop unrelated replies, and isolate seek context',()=>{
   const tracker=new YouTubeCaptionTracker();
   tracker.update(['We are running'],100,700);
   tracker.update(['We are running'],400,1000);
   assert.equal(tracker.mediaStart('We are running'),700);
-  tracker.markDispatched('request','We are running');
+  assert.equal(tracker.dispatch('request',400).length,1);
   tracker.update(['We are running late'],500,1100);
-  assert.equal(tracker.progress('request','正要'),true);
-  assert.equal(tracker.streamText,'正要');
+  assert.equal(tracker.display().translation,'');
   tracker.update(['We are here.'],600,1200);
-  assert.equal(tracker.streamText,'');
-  assert.equal(tracker.progress('request','旧译文'),false);
-  tracker.applyTranslations([{source:'We are running',translation:'正在跑'}],650);
+  assert.equal(tracker.finish('request',['正在跑'],650)[0].startMs,700);
   assert.equal(tracker.display().translation,'');
   tracker.applyTranslations([{source:'We are here.',translation:'我们到了。'}],680);
   const stable=tracker.display();
   tracker.update(['We are here.'],700,1300);
   assert.equal(tracker.display(),stable);
   tracker.update(['A new sentence.'],800,1400);
-  tracker.markDispatched('second','A new sentence.');
-  tracker.progress('second','新');
+  assert.equal(tracker.dispatch('second',999).length,1);
   tracker.seek();
-  assert.equal(tracker.progress('second','新内容'),false);
+  assert.deepEqual(tracker.finish('second',['新内容'],1000),[]);
   tracker.update(['Unrelated.'],900,10100);
   assert.deepEqual(tracker.readyToTranslate(1100),[{text:'Unrelated.',context:''}]);
   tracker.update(['We are here.'],1200,10400);
@@ -249,13 +249,13 @@ test('visible captions use first appearance time, drop unrelated streams, and is
   assert.equal(tracker.display().translation,'我们到了。');
 });
 
-test('a disappearing caption cannot display a delayed stream and batches stay within the subtitle limit',()=>{
+test('a disappearing caption cannot display a delayed result and batches stay within the subtitle limit',()=>{
   const tracker=new YouTubeCaptionTracker();
   tracker.update(['Visible.'],0);
-  tracker.markDispatched('id','Visible.');
+  assert.equal(tracker.dispatch('id',150).length,1);
   tracker.update([],200);
-  assert.equal(tracker.progress('id','将要消失'),false);
-  assert.equal(tracker.streamText,'');
+  assert.equal(tracker.finish('id',['将要消失'],210).length,1);
+  assert.equal(tracker.display().translation,'');
   const lines=Array.from({length:9},(_,i)=>String(i).repeat(1999)+'.');
   tracker.update([lines[0],lines[1],...lines],250);
   const batch=tracker.readyToTranslate(450);
@@ -387,4 +387,41 @@ test('long timelines reuse measured bytes and evict at the same boundary as full
     assert.deepEqual(list,enforceTranscriptBudget(expected,budget));
   }
   assert.equal(list.length,1);
+});
+
+test('two DOM slots retain scrolled-out lines with distinct occurrence IDs and reset failures on seek',()=>{
+  const t=new YouTubeCaptionTracker();
+  for(const [i,line] of ['First.','Second.','Third.','Fourth.'].entries()){
+    t.update([line],i*400,i*400);
+    const batch=t.dispatch('r'+i,i*400+160);
+    assert.equal(batch.length,i<2?1:0);
+  }
+  assert.equal(t.running,2);
+  assert.equal(t.finish('r1',['第二'],1500)[0].startMs,400);
+  const catchup=t.dispatch('rest',1600);
+  assert.deepEqual(catchup.map(c=>c.text).sort(),['Fourth.','Third.']);
+  assert.notEqual(catchup[0].id,catchup[1].id);
+  t.finish('rest',catchup.map(p=>'译'+p.text),1700);
+  t.finish('r0',['第一'],1750);
+  assert.equal(t.display().translation,'译Fourth.');
+  t.update(['Retry.'],1800);t.dispatch('failed',2000);t.finish('failed',[],2100);
+  assert.deepEqual(t.dispatch('again',2500),[]);
+  t.seek();t.update(['Retry.'],2600);
+  assert.equal(t.dispatch('new',2900).length,1);
+  t.seek();assert.deepEqual(t.finish('new',['旧内容'],3000),[]);
+  assert.equal(t.running,0);
+});
+test('rolling DOM revisions share identity and reject reverse completions, equal translations keep distinct sources',()=>{
+  const t=new YouTubeCaptionTracker();
+  t.update(['We are'],0,100);
+  const first=t.dispatch('a',400)[0];
+  t.update(['We are here.'],500,600);
+  const second=t.dispatch('b',700)[0];
+  assert.equal(first.id,second.id);assert.equal(second.startMs,100);
+  t.finish('b',['我们到了。'],800);
+  assert.deepEqual(t.finish('a',['我们'],900),[]);
+  assert.equal(t.display().translation,'我们到了。');
+  const session=createSession({sourceType:'youtube'});
+  for(const [i,source] of ['はい。','ええ。'].entries())recordTranscriptEntry(session,{startMs:i*700,source,translation:'是的。'});
+  assert.deepEqual(session.entries.map(e=>e.source),['はい。','ええ。']);
 });

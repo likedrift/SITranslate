@@ -66,7 +66,7 @@ async function settle(jobs:Promise<unknown>[]){
 type Foot={diagnostics:number;sourceMeta:number;latest:number;translatedPieces:number;finalItems:number;utterances:number;utteranceEmitted:number;queue:number;contextChars:number};
 function assertWithinCaps(foot:Foot){
   assert.ok(foot.diagnostics<=100);assert.ok(foot.sourceMeta<=32);assert.ok(foot.latest<=128);assert.ok(foot.translatedPieces<=128);
-  assert.ok(foot.finalItems<=64);assert.ok(foot.utterances<=32);assert.ok(foot.utteranceEmitted<=32);assert.ok(foot.queue<=3);assert.ok(foot.contextChars<=LIVE_CONTEXT_CHARS);
+  assert.ok(foot.finalItems<=64);assert.ok(foot.utterances<=32);assert.ok(foot.utteranceEmitted<=32);assert.ok(foot.queue<=8);assert.ok(foot.contextChars<=LIVE_CONTEXT_CHARS);
 }
 
 describe('long speech session soak',{concurrency:1},()=>{

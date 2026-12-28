@@ -154,7 +154,7 @@ export function recordTranscriptEntry(
     last && !input.id &&
     startMs >= last.startMs && startMs - last.startMs <= 4000 &&
     ((source && (source === last.source || (last.source.length >= 6 && source.startsWith(last.source)))) ||
-      (translation && translation === last.translation))
+      (!source && translation && translation === last.translation))
   ) {
     const oldBytes = entryBound(last);
     const measured = tracked?.measured !== undefined ? jsonBytes(last) : 0;

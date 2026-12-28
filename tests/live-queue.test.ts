@@ -6,7 +6,7 @@ const piece=(id:string,order:number,text:string,at=0,extra:Partial<SpeechPiece>=
 function legacyEnqueue(queue:SpeechPiece[],item:SpeechPiece){
   const next=[...queue];const index=next.findIndex(entry=>entry.id===item.id);
   if(index>=0)next[index]=item;else next.push(item);
-  next.sort((a,b)=>a.order-b.order);return next.slice(-LIVE_QUEUE_LIMIT);
+  next.sort((a,b)=>a.order-b.order);return next.slice(-3);
 }
 function push(queue:SpeechPiece[],item:SpeechPiece){return enqueuePiece(queue,item);}
 function retained(queue:SpeechPiece[]){return queue.flatMap(item=>pieceParts(item).map(part=>part.text)).join('');}
@@ -60,14 +60,14 @@ test('fragments more than 3s apart stay separate, and an exact 3s span still mer
 });
 
 test('queue overflow drops the oldest merged groups and keeps the newer text in order',()=>{
-  const items=Array.from({length:10},(_,i)=>piece(`p${i}`,i,`${i}${'あ'.repeat(LIVE_MERGE_CHARS-1)}`,i));
+  const items=Array.from({length:20},(_,i)=>piece(`p${i}`,i,`${String(i).padStart(2,'0')}${'あ'.repeat(LIVE_MERGE_CHARS-2)}`,i));
   let queue:SpeechPiece[]=[];
   for(const item of items)queue=push(queue,item);
   assert.equal(queue.length,LIVE_QUEUE_LIMIT);
   assert.equal(queue.every(item=>item.parts?.length===2),true);
   assert.equal(retained(queue),items.slice(4).map(item=>item.text).join(''));
   assert.equal(retained(queue).includes(items[0].text),false);assert.equal(retained(queue).includes(items[3].text),false);assert.equal(retained(queue).includes(items[4].text),true);
-  assert.deepEqual(queue.map(item=>item.order),[5,7,9]);
+  assert.deepEqual(queue.map(item=>item.order),[5,7,9,11,13,15,17,19]);
   const latin=push(push([],piece('en-a',1,'Hello')),piece('en-b',2,'world'));
   assert.equal(latin[0].text,'Hello world');
 });

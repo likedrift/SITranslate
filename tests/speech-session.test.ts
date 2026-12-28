@@ -123,16 +123,19 @@ describe('live translation session',{concurrency:1},()=>{
       assert.equal(report.outcomes.completed,3);assert.equal(report.outcomes.pending,0);
     }finally{slow.resolve();clock.restore();}
   });
-  test('one long Japanese final can use both free slots plus the three pending slots, with distinct media times',async()=>{
+  test('one long Japanese final can use both free slots plus eight pending slots, with distinct media times',async()=>{
     const entries:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
-    const lines=Array.from({length:5},(_,i)=>String(i+1)+'番の話題です'+'ね'.repeat(32)+'。');
+    const lines=Array.from({length:10},(_,i)=>String(i+1).padStart(2,'0')+'番の話題です'+'ね'.repeat(32)+'。');
     installChrome(activeSession(),{},[]);
     const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
       onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async()=>{})});
-    const ends=[2300,3910,4880,7400,9100];
+    const ends=[1100,1400,1900,2300,3100,3910,4880,6100,7400,9100];
     await speech.route({...transcript('story',lines.join('')),beginMs:800,endMs:9100,
       wordEnds:ends.map((end,i)=>[lines[0].length*(i+1),end])},offscreen);
     await drain(jobs);
+    // Ordered commits each await caption delivery and persistence, even after network work has settled.
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.deepEqual(seen,lines);
     assert.deepEqual(entries.map(e=>e.source),lines);
     assert.deepEqual(entries.map(e=>e.startMs),[800,...ends.slice(0,-1)]);
     assert.deepEqual(entries.map(e=>e.endMs),ends);
@@ -370,7 +373,7 @@ describe('live translation session',{concurrency:1},()=>{
     assert.equal(typeof report.rows.find(row=>row.sourceChars==='再来一句。'.length)?.asrMs,'number');
     assert.equal(report.outcomes.completed,2);
     assert.equal(report.settings.asrModel,'qwen3-asr-flash-realtime');assert.equal(report.settings.language,'ja');assert.equal(report.settings.textModel,'deepseek-flash');assert.equal(report.settings.textStream,true);assert.equal(report.settings.readingMode,'live');assert.equal(report.settings.target,'zh-Hans');assert.equal(report.settings.terms,true);
-    assert.deepEqual(report.policy,{maxQueue:3,skipAfterMs:12000,expireAfterMs:15000,translationTimeoutMs:12000,silenceDurationMs:600});
+    assert.deepEqual(report.policy,{maxQueue:8,skipAfterMs:12000,expireAfterMs:15000,translationTimeoutMs:12000,silenceDurationMs:600});
     const row=report.rows.find(item=>item.sourceChars==='短句。'.length)!;
     await speech.route({type:'speech:paint',sessionId:'sess',traceId:row.id,at:receivedAt+500,arrivedAt:receivedAt+20,sourceEndAt},page);
     const painted=await speech.route({type:'speech:diagnostics'},ui) as {metrics:{audioToPaintMs?:{samples:number;p50:number};asrMs?:{samples:number}}};
@@ -569,13 +572,13 @@ describe('live translation session',{concurrency:1},()=>{
     const line=(i:number)=>`${String(i).padStart(2,'0')}${'あ'.repeat(33)}。`;
     try{
       assert.equal(Array.from(line(0)).length,36);
-      for(let i=0;i<9;i++)await speech.route(transcript(`b${i}`,line(i)),offscreen);
+      for(let i=0;i<19;i++)await speech.route(transcript(`b${i}`,line(i)),offscreen);
       first.resolve();await drain(jobs);
       const pair=(left:number,right:number)=>line(left)+line(right);
-      assert.deepEqual(seen,[line(0),pair(3,4),pair(5,6),pair(7,8)]);
+      assert.deepEqual(seen,[line(0),pair(3,4),pair(5,6),pair(7,8),pair(9,10),pair(11,12),pair(13,14),pair(15,16),pair(17,18)]);
       assert.equal(seen.some(text=>text.includes(line(1))||text.includes(line(2))),false);
       const report=await speech.route({type:'speech:diagnostics'},ui) as {rows:{outcome?:string}[];outcomes:Record<string,number>};
-      assert.equal(report.outcomes.skipped,2);assert.equal(report.outcomes.completed,7);
+      assert.equal(report.outcomes.skipped,2);assert.equal(report.outcomes.completed,17);
       assert.deepEqual(report.rows.slice(1,3).map(row=>row.outcome),['skipped','skipped']);
       assert.deepEqual(captions.filter(message=>typeof message.translation==='string'&&!message.partial&&!message.preview).map(message=>message.source),seen);
     }finally{first.resolve();}
@@ -707,7 +710,8 @@ describe('live translation session',{concurrency:1},()=>{
       await speech.route(transcript('ready','已完成。'),offscreen);
       await speech.route(transcript('queued','新内容。'),offscreen);
       await drain([]);
-      assert.deepEqual(seen,['超时。','已完成。']);
+      assert.deepEqual(seen,['超时。','已完成。','新内容。']);
+      assert.ok(!captions.some(m=>m.translation&&!m.partial));
       clock.advance(3000);await drain([]);
       assert.deepEqual(controllers.map(c=>c.signal.aborted),[true,false,false]);
       first.resolve();await drain(jobs);
@@ -923,3 +927,100 @@ function installClock(start:number){
     restore(){Date.now=realNow;globalThis.setTimeout=realSetTimeout;globalThis.clearTimeout=realClearTimeout;}
   };
 }
+
+test('default mode suppresses partials including handoff, releases a network slot and retains ordered commits',async()=>{
+  const captions:any[]=[],seen:string[]=[],gates=[deferred(),deferred(),deferred()],jobs:Promise<unknown>[]=[];
+  installChrome(activeSession(),{},captions);
+  const c=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+    translate:(input,tab,observer)=>{
+      assert.equal(observer?.text,undefined);
+      return translating(seen,jobs,async()=>gates[seen.length-1].promise)(input,tab,observer);
+    }});
+  const lines=['一。','二。','三。'];
+  try{
+    for(const text of lines)await c.route(transcript(text,text),offscreen);
+    assert.deepEqual(seen,lines.slice(0,2));
+    gates[1].resolve();await drain([]);
+    assert.deepEqual(seen,lines);assert.ok(!captions.some(m=>m.translation));
+    gates[0].resolve();gates[2].resolve();await drain(jobs);
+    assert.deepEqual(captions.filter(m=>m.translation).map(m=>m.source),lines);
+    assert.ok(!captions.some(m=>m.partial||m.preview));
+  }finally{for(const gate of gates)gate.resolve();}
+});
+
+test('earlier preview finalized after a later commit backfills timeline and history without rewinding the reader',async()=>{
+  const captions:any[]=[],entries:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
+  installChrome(activeSession(),{},captions);
+  const c=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+    onTranscript:e=>entries.push(e),translate:translating(seen,jobs,async()=>{})});
+  await c.route({...transcript('a',''),preview:'先',final:false,beginMs:100},offscreen);
+  await c.route({...transcript('b','後です。'),beginMs:900,endMs:1500},offscreen);await drain(jobs);
+  await c.route({...transcript('a','先です。'),endMs:880},offscreen);await drain(jobs);
+  await c.route(transcript('a','先です。'),offscreen);await drain(jobs);
+  assert.deepEqual(entries.map(e=>[e.source,e.startMs]),[['後です。',900],['先です。',100]]);
+  const reader=new LiveReader();
+  for(const m of captions.filter(m=>m.translation))reader.receive({...m,id:m.pieceId,text:m.translation,final:true,arrivedAt:0},0,'sentence');
+  assert.equal(reader.current?.source,'後です。');assert.equal(reader.previous?.source,'先です。');
+  assert.equal((await c.route({type:'speech:diagnostics'},ui) as any).outcomes.stale,0);
+});
+test('an in-flight deletion retracts only the removed sibling',async()=>{
+  const captions:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[],gate=deferred();
+  installChrome(activeSession(),{},captions);const clock=installClock(1700000000000);
+  try{
+    const c=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+      translate:translating(seen,jobs,async i=>{if(i===1)await gate.promise;})});
+    await c.route({...transcript('a','九時です。始めます。'),final:false},offscreen);
+    await c.route(transcript('a','始めます。'),offscreen);clock.advance(120);gate.resolve();await drain(jobs);
+    assert.deepEqual(seen,['九時です。始めます。','始めます。']);
+    assert.deepEqual(captions.filter(m=>m.translation).map(m=>m.source),['始めます。']);
+  }finally{gate.resolve();clock.restore();}
+});
+test('429 pauses pending revisions as well as ordinary work and settled replacements retain their position',async()=>{
+  const captions:any[]=[],seen:string[]=[],gate=deferred();
+  installChrome(activeSession(),{},captions);const clock=installClock(1700000000000);
+  try{
+    const c=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+      translate:async input=>{
+        const text=input.blocks[0].segments[0].text;seen.push(text);
+        if(seen.length===1){await gate.promise;throw new RateLimitError();}
+        return {segments:[{id:'live',text:'译'+text}],cached:false,usage:{input:0,output:0,estimatedCost:0}};
+      }});
+    await c.route(transcript('a','限流。'),offscreen);
+    await c.route({...transcript('b','金曜日です。'),final:false},offscreen);await drain([]);
+    await c.route(transcript('b','土曜日です。'),offscreen);
+    gate.resolve();await drain([]);clock.advance(1999);await drain([]);
+    assert.deepEqual(seen,['限流。','金曜日です。']);
+    clock.advance(1);await drain([]);
+    assert.deepEqual(seen,['限流。','金曜日です。','土曜日です。']);
+    assert.deepEqual(captions.filter(m=>m.translation).map(m=>m.source),['土曜日です。']);
+  }finally{gate.resolve();clock.restore();}
+});
+test('129 fragments survive version pruning and every retained group member receives its first paint',async()=>{
+  const captions:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
+  installChrome(activeSession(),{},captions);
+  const c=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+    translate:translating(seen,jobs,async()=>{})});
+  const text='短。'.repeat(129);
+  await c.route(transcript('many',text),offscreen);await drain(jobs);
+  const finals=captions.filter(m=>m.translation);
+  assert.equal(finals.map(m=>m.source).join(''),text);
+  for(const m of finals)await c.route({type:'speech:paint',history:true,sessionId:'sess',traceId:m.traceId,at:Date.now()},{id:'ext',tab:{id:7}});
+  const report=await c.route({type:'speech:diagnostics'},ui) as any;
+  assert.equal(report.metrics.firstPaintMs.samples,100);
+  assert.ok(report.rows.every((r:any)=>r.firstRow==='history'&&r.outcome==='completed'));
+  assert.ok(c.footprint().latest<=128);
+});
+
+test('insertions into a pending group preserve the sibling order and reject the superseded reply',async()=>{
+  const captions:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[],gate=deferred();
+  installChrome(activeSession(),{},captions);
+  const clock=installClock(1700000000000);
+  try{
+    const c=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+      translate:translating(seen,jobs,async i=>{if(i===1)await gate.promise;})});
+    await c.route({...transcript('a','甲。丙。'),final:false},offscreen);
+    await c.route(transcript('a','甲。乙。丙。丁。'),offscreen);
+    clock.advance(120);gate.resolve();await drain(jobs);
+    assert.equal(captions.filter(m=>m.translation).map(m=>m.source).join(''),'甲。乙。丙。丁。');
+  }finally{gate.resolve();clock.restore();}
+});

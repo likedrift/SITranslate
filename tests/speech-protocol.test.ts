@@ -187,3 +187,18 @@ test('both protocols keep long cumulative Japanese speech aligned across Unicode
     assert.deepEqual(read(text+'最後です。',true),extended);
   }
 });
+
+test('sealed UTF-16 boundaries follow deletions and insertions before a growing suffix on both protocols',()=>{
+  for(const cfg of [DEFAULT_SPEECH,streaming]){
+    const p=speechProtocol(cfg,'task');
+    const feed=(text:string)=>p.parse(cfg===DEFAULT_SPEECH?
+      {type:'conversation.item.input_audio_transcription.text',item_id:'long',text}:
+      result({sentence_id:1,text,words:[{text,fixed:true}]})).map(transcript);
+    const initial=feed('あ'.repeat(2000)+'多分');
+    const shortened=feed('あ'.repeat(1998)+'絶対行きます。');
+    assert.equal(shortened[0].text,'絶対行きます。');
+    const longer=feed('追加'+'あ'.repeat(1998)+'絶対行きます。続き。');
+    assert.equal(longer[0].itemId,initial[1].itemId);
+    assert.equal(longer[0].text,'絶対行きます。続き。');
+  }
+});

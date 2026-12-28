@@ -57,11 +57,11 @@ async function captionCard(){
   return worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:()=>{
     const host=document.querySelector('[data-si-owned=video]');
     const root=host&&chrome.dom.openOrClosedShadowRoot(host);
-    const card=root?.querySelector('.caption'),target=root?.querySelector('.target'),prev=root?.querySelector('.prev-line');
+    const card=root?.querySelector('.caption'),target=root?.querySelector('.target'),prev=root?.querySelector('.prev-line:not(.older)'),older=root?.querySelector('.older');
     if(!card||!target||!prev)return null;
     const style=getComputedStyle(target);
     return {paragraph:card.dataset.paragraph,align:style.textAlign,wrap:style.textWrap,target:target.textContent,source:root.querySelector('.source')?.textContent,
-      previous:prev.hidden?'':prev.textContent,lines:Math.round(target.getBoundingClientRect().height/parseFloat(style.lineHeight))};
+      older:older.hidden?'':older.textContent,previous:prev.hidden?'':prev.textContent,lines:Math.round(target.getBoundingClientRect().height/parseFloat(style.lineHeight))};
   }}))[0].result,tabId);
 }
 async function captionHas(name){const cdp=await context.newCDPSession(page);try{return (await cdp.send('Accessibility.getFullAXTree')).nodes.some(n=>n.role?.value==='button'&&n.name?.value===name);}finally{await cdp.detach();}}
@@ -121,7 +121,7 @@ try{
   });
   await step('Muted tabCapture and AudioWorklet send silent PCM16 frames and translate mock Japanese without site captions',async()=>{
     await activate();await rpc('speech:start');await until(async()=> (await rpc('speech:status')).completed>0&&mock.stats.audioBytes>3200);const s=await rpc('speech:status');assert.equal(s.state,'active');assert.equal(s.lastTranslation,'大家好。');assert.equal(mock.stats.nonzero,false);assert.equal(mock.stats.config.sample_rate,16000);
-    const latency=await rpc('speech:diagnostics');assert.ok(latency.metrics.asrMs?.samples>0,'默认模型应能从 audio_end_ms 导出识别延迟');assert.equal(latency.settings?.asrModel,'qwen3-asr-flash-realtime');assert.equal(latency.settings?.language,'ja');assert.equal(latency.settings?.terms,false);assert.ok(latency.outcomes?.completed>=1);assert.equal(latency.policy?.maxQueue,3);assert.equal(latency.policy?.expireAfterMs,15000);assert.equal(latency.policy?.silenceDurationMs,600);
+    const latency=await rpc('speech:diagnostics');assert.ok(latency.metrics.asrMs?.samples>0,'默认模型应能从 audio_end_ms 导出识别延迟');assert.equal(latency.settings?.asrModel,'qwen3-asr-flash-realtime');assert.equal(latency.settings?.language,'ja');assert.equal(latency.settings?.terms,false);assert.ok(latency.outcomes?.completed>=1);assert.equal(latency.policy?.maxQueue,8);assert.equal(latency.policy?.expireAfterMs,15000);assert.equal(latency.policy?.silenceDurationMs,600);
     assert.ok(prompts.length>0);assert.ok(prompts.every(text=>!text.includes('Speech terms')));
     assert.equal((await worker.evaluate(()=>chrome.tabCapture.getCapturedTabs()))[0].status,'active');assert.ok(requests.some(b=>b[0].segments[0].text==='皆さん、こんにちは。'));
     await page.screenshot({path:'artifacts/live-audio.png'});
@@ -183,8 +183,12 @@ try{
         assert.equal(card.source,line);
         assert.equal(card.previous,japaneseReplay.get(previous));
       }
-      await expectPair(day,audio);
       await expectPair(question,day);
+      assert.equal((await captionCard()).older,japaneseReplay.get(audio));
+      await page.screenshot({path:'artifacts/speech-ordered-history.png'});
+      await captionClick('字幕操作');await captionClick('上一条译文');
+      await expectPair(day,audio);
+      await captionClick('回到最新');await expectPair(question,day);
       fixed('answer',answer,'来週かも');
       final('answer','');
       await expectPair(answer,question);
@@ -199,6 +203,8 @@ try{
       assert.equal(diag.outcomes.stale,1);
       assert.equal(diag.outcomes.skipped,0);
       assert.equal(diag.metrics.displayWaitMs.samples,4);
+      assert.ok(diag.rows.filter(row=>row.outcome==='completed').every(row=>['history','main'].includes(row.firstRow)));
+      assert.ok(diag.rows.some(row=>row.firstRow==='main'));
       replayMetrics.finalToPaint=diag.metrics.firstPaintMs;
       // Keep per-cue costs in ASR arrival order (the corrected date follows the question).
       replayMetrics.timings=diag.rows.filter(row=>row.outcome==='completed').map(
@@ -237,7 +243,7 @@ try{
   });
   await step('Default sentence mode stitches a Japanese breath into one request and shows a four-line paragraph with an unlabelled predecessor',async()=>{
     assert.equal((await rpc('caption:get')).readingMode,'sentence');
-    assert.equal(await popup.locator('#caption-reading option[value=sentence]').textContent(),'成段顺译（自然连贯 · 推荐）');
+    assert.equal(await popup.locator('#caption-reading option[value=sentence]').textContent(),'成段顺译（整句直出 · 推荐）');
     await activate();await rpc('speech:start');
     await until(async()=>(await captionCard())?.target==='大家好。');
     const short=await captionCard();
@@ -253,7 +259,7 @@ try{
     mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'thought-end',transcript:continuation});
     await until(async()=>(await captionCard())?.target===paragraph);
     const card=await captionCard();
-    assert.equal(card.paragraph,'true');assert.equal(card.align,'left');assert.match(card.wrap,/pretty/);
+    assert.equal(card.paragraph,'true');assert.equal(card.align,'center');assert.match(card.wrap,/balance/);
     assert.equal(card.lines,4);assert.equal(card.previous,'大家好。');
     assert.ok(!(await captionTexts()).some(t=>t.includes('上一条：')));
     assert.deepEqual(requests.slice(before).map(blocks=>blocks[0].segments[0].text),[opening+continuation]);
@@ -427,6 +433,20 @@ try{
   await step('Switching back to the existing model restores its wire protocol and still stops all resources',async()=>{
     const s=await rpc('speech:settings-get');await rpc('speech:settings-save',{settings:{...s,model:'qwen3-asr-flash-realtime'}});assert.equal((await rpc('speech:settings-get')).endpoint,ws);const frames=mock.stats.legacyFrames,binary=mock.stats.binaryFrames;
     await activate();await rpc('speech:start');await until(async()=>(await rpc('speech:status')).lastTranslation==='大家好。');assert.ok(mock.stats.legacyFrames>frames);assert.equal(mock.stats.binaryFrames,binary);await rpc('speech:stop');assert.equal(mock.stats.prematureFrames,0);assert.equal(mock.stats.protocolErrors,0);
+  });
+  await step('Sentence mode keeps SSE transport and paints only the completed translation',async()=>{
+    await rpc('caption:save',{patch:{readingMode:'sentence'}});
+    const settings=await rpc('settings:get');settings.profiles[0].stream=true;await rpc('settings:save',{settings});
+    await rpc('cache:clear');await activate();await page.bringToFront();
+    const count=streamTimings.length;
+    await rpc('speech:start');
+    await until(()=>streamTimings.length>count&&streamTimings.at(-1).firstAt);
+    await new Promise(r=>setTimeout(r,350));
+    assert.equal(streamTimings.at(-1).doneAt,0);
+    assert.equal((await captionCard()).target,'');
+    await until(async()=>(await captionCard())?.target==='大家好。');
+    assert.ok(streamTimings.at(-1).doneAt);
+    await rpc('speech:stop');await rpc('cache:clear');
   });
   await step('Real translation SSE paints an increasing caption before the final response and records first-text / first-paint timings',async()=>{
     await rpc('caption:save',{patch:{readingMode:'live'}});

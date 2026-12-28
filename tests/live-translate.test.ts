@@ -48,6 +48,7 @@ test('live subtitle prompt is shorter, spoken, and still names the existing JSON
 });
 
 test('short Japanese reactions keep relevant context but reject a verbatim echo of a different turn',()=>{
+  assert.equal(isLiveContextLeak('平気。',"I'm fine.","大丈夫。 => I'm fine.",'en'),false);
   const previous='明日の配信はお休みです。',translation='明天的直播先暂停一天。';
   const context=previous+' => '+translation;
   assert.equal(isLiveContextLeak('本当？',translation+'真的吗？',context,'zh-Hans'),true);

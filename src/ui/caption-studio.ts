@@ -1,4 +1,4 @@
-import {CAPTION_APPEARANCE_KEYS,DEFAULT_CAPTION,normalizeCaption,resolveCaption,validateCaption,type CaptionLayout} from '../core/caption-layout';
+import {captionParagraph,CAPTION_APPEARANCE_KEYS,DEFAULT_CAPTION,normalizeCaption,resolveCaption,validateCaption,type CaptionLayout} from '../core/caption-layout';
 import {CAPTION_BG_COLORS,CAPTION_EDGE_COLORS,CAPTION_TEXT_COLORS,computeCaptionPresentation,evaluateCaptionReadability} from '../core/caption-style';
 import {applyCaptionPresentation,createCaptionView} from '../caption-view';
 import {captionControls} from './caption-controls';
@@ -12,8 +12,9 @@ export function initCaptionStudio(status:(id:string,text:string,state?:string)=>
   const paintControls=captionControls(prefix,save);
   view.source.firstElementChild!.textContent='今日は新しい字幕スタイルを試してみましょう。';
   view.source.lang='ja';
-  view.target.firstElementChild!.textContent='今天我们来试试全新的字幕外观样式。';
-  view.card.dataset.paragraph='false';
+  const sample='今天我们来试试全新的字幕外观样式，看看长句换行后的对齐效果。';
+  view.target.firstElementChild!.textContent=sample;
+  view.card.dataset.paragraph=String(captionParagraph(sample));
   stage.append(view.style,view.card);
   // Avoid covering the controls at large font sizes or very narrow line widths.
   new ResizeObserver(([entry])=>{

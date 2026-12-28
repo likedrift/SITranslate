@@ -97,23 +97,18 @@ test('streamLiveText streams plain text from token #1, strips leaked think block
   assert.throws(()=>parseLivePlainText('<think>only reasoning</think>',500));
 });
 
-test('Sentence reading protects a long paragraph and only accelerates for multiple finished translations',()=>{
+test('Sentence reading protects every page when the previous paragraph cannot fit in history',()=>{
   assert.equal(sentenceHoldMs('第一句完整译文。'),1500);
   assert.equal(sentenceHoldMs('长'.repeat(40)),3900);
   assert.equal(sentenceHoldMs('😀'.repeat(80)),5200);
   const r=new LiveReader();
-  r.receive(cue('one','长'.repeat(45)),0,'sentence');
+  r.historyCapacity=()=>0;r.pageCount=()=>3;
+  r.receive(cue('one','长'.repeat(80)),0,'sentence');
   r.receive(cue('two','下一句',true,50),50,'sentence');
   r.receive(cue('three','流式中',false,90),90,'sentence');
-  r.tick(2499,'sentence');assert.equal(r.current?.id,'one');
-  r.tick(2500,'sentence');assert.equal(r.current?.id,'two');
-  const busy=new LiveReader();
-  busy.receive(cue('a','长'.repeat(45)),0,'sentence');
-  for(const id of ['b','c','d'])busy.receive(cue(id,'长'.repeat(40),true,100),100,'sentence');
-  busy.tick(1399,'sentence');assert.equal(busy.current?.id,'a');
-  busy.tick(1400,'sentence');assert.equal(busy.current?.id,'b');
-  busy.tick(2549,'sentence');assert.equal(busy.current?.id,'b');
-  busy.tick(2550,'sentence');assert.equal(busy.current?.id,'c');
+  r.tick(5198,'sentence');assert.equal(r.current?.id,'one');
+  r.tick(5199,'sentence');assert.equal(r.current?.id,'two');
+  assert.equal(r.nextSwitchAt,undefined);
 });
 test('Sentence mode waits for complete paired sentences, ignores partial flicker, and reports cleanly in diagnostics',()=>{
   const r=new LiveReader();

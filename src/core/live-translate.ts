@@ -124,7 +124,8 @@ export function isLiveContextLeak(source: string, translation: string, context: 
     if(split<0)continue;
     const original=line.slice(0,split),prior=line.slice(split+PAIR.length);
     if(prior.length>=8&&result.includes(line))return true;
-    if(prior.length<8||!result.startsWith(prior)||original.includes(source.trim())||source.includes(original))continue;
+    // Two different short replies can legitimately have the same translation.
+    if(result===prior||prior.length<8||!result.startsWith(prior)||original.includes(source.trim())||source.includes(original))continue;
     if(Array.from(source.trim()).length<=6&&prior.length>=source.trim().length*2)return true;
   }
   return false;

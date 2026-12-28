@@ -9,8 +9,37 @@ const clip=(text:string)=>text.length<=MAX_TRANSCRIPT?text:text.slice(0,MAX_TRAN
 
 // ASR updates are cumulative. Seal only confirmed text and retain a stable item ID for the
 // growing suffix. A sliding window would shift earlier offsets and replay translated speech.
+// Re-anchor a sealed prefix when the recognizer inserts/deletes earlier words.
+// Match the longest context first, nearest to the old boundary on a tie.
+// Work stays bounded even on long, repetitive cumulative transcripts.
+function sealedOffset(prefix:string,text:string,suffix:string){
+  if(text.startsWith(prefix)||!text||prefix.startsWith(text))return prefix.length;
+  let common=0;
+  while(common<prefix.length&&prefix[common]===text[common])common++;
+  const start=Math.max(0,common-128),window=text.slice(start);
+  if(suffix){
+    const anchor=prefix.slice(-64)+suffix;
+    const index=window.indexOf(anchor);
+    if(index>=0)return start+index+anchor.length-suffix.length;
+  }
+  for(const size of [128,64,32,16,8,4]){
+    const anchor=prefix.slice(-size);
+    const at=Math.max(0,prefix.length-size-start);
+    const left=window.lastIndexOf(anchor,at),right=window.indexOf(anchor,at);
+    if(left<0&&right<0)continue;
+    const match=left<0||right>=0&&right-at<at-left?right:left;
+    return start+match+size;
+  }
+  // Edits right at the boundary may have destroyed the prefix anchor.
+  // Prefer the previous continuation over replaying the whole sealed block.
+  if(suffix){
+    const next=text.indexOf(suffix,common);
+    if(next>=common)return next;
+  }
+  return Math.max(common,prefix.length-128);
+}
 function transcriptPackets(){
-  const tails=new Map<string,{offset:number;id:string}>();
+  const tails=new Map<string,{prefix:string;id:string;suffix:string}>();
   return (event:Transcript):Transcript[]=>{
     const tail=tails.get(event.itemId);
     if(!tail&&event.text.length<=MAX_TRANSCRIPT){
@@ -19,7 +48,10 @@ function transcriptPackets(){
     }
     // Offsets and the sentence start belong to the original unsplit snapshot.
     const {itemId,text,preview,beginMs,wordEnds:_,...metadata}=event;
-    let {offset,id}=tail??{offset:0,id:itemId};
+    let id=tail?.id??itemId;
+    let offset=tail?sealedOffset(tail.prefix,text,tail.suffix):0;
+    if(offset>0&&/[\uDC00-\uDFFF]/.test(text.charAt(offset)))offset--;
+    if(tail&&text.length>=offset){tail.prefix=text.slice(0,offset);tail.suffix=text.slice(offset,offset+64);}
     const packets:Transcript[]=[];
     while(text.length-offset>MAX_TRANSCRIPT){
       const part=clip(text.slice(offset));
@@ -27,7 +59,7 @@ function transcriptPackets(){
         ...(!offset&&beginMs!==undefined?{beginMs}:{})});
       offset+=part.length;
       id=crypto.randomUUID();
-      tails.set(itemId,{offset,id});
+      tails.set(itemId,{prefix:text.slice(0,offset),suffix:text.slice(offset,offset+64),id});
       if(tails.size>32)tails.delete(tails.keys().next().value!);
     }
     packets.push({...metadata,itemId:id,text:text.slice(offset),preview:clip(preview.slice(Math.max(0,offset-text.length))),

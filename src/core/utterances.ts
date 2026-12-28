@@ -1,7 +1,7 @@
 import {LIVE_CONTEXT_CHARS} from './live-translate';
-export interface SpeechPiece {id:string;order:number;text:string;final:boolean;at:number;queuedAt?:number;context?:string;traceId?:string;sourceEndAt?:number;sourceEnd?:number;startMs?:number;endMs?:number;parts?:SpeechPiece[];stitched?:boolean}
-interface Emitted {text:string;end:number;confirmed:boolean}
-interface Item {text:string;final:boolean;lastAt:number;emitted:Emitted[];base:number}
+export interface SpeechPiece {id:string;order:number;text:string;final:boolean;at:number;queuedAt?:number;context?:string;traceId?:string;sourceEndAt?:number;sourceEnd?:number;startMs?:number;endMs?:number;parts?:SpeechPiece[];stitched?:boolean;removed?:boolean;late?:boolean}
+interface Emitted {index:number;order:number;text:string;end:number;confirmed:boolean}
+interface Item {next:number;text:string;final:boolean;lastAt:number;emitted:Emitted[];base:number}
 interface Chunk {text:string;complete:boolean;end:number}
 // Confirmed prefixes only. Draft suffixes never trigger translation.
 export const UTTERANCE_CHUNK_CHARS=36;
@@ -14,6 +14,7 @@ export const CLAUSE_STITCH_HOLD_MS=1100;
 const CLOSED_CONTINUATION_MS=250;
 export const MAX_THOUGHT_CHARS=96;
 export const MAX_THOUGHT_SPAN_MS=4200;
+export const THOUGHT_SOFT_MS=2400;
 
 const POLITE_END=/(?:です|ます|でした|ました|ません(?:でした)?|でしょう|ましょう|ください)(?:か|よね|ね|よ)?$/;
 const NEXT_SENTENCE=/^\s*(?:次は|次に|続いて|それでは|では次|じゃあ|ところで|ちなみに|改めて|皆さん|みなさん|今日は|本日は|明日は|今から)/;
@@ -93,12 +94,12 @@ export class Utterances {
   get size(){return this.items.size;}
   get emittedCount(){let n=0;for(const item of this.items.values())n+=item.emitted.length;return n;}
   confirm(pieceId:string,text:string){
-    const cut=pieceId.lastIndexOf(':'),item=this.items.get(pieceId.slice(0,cut)),piece=item?.emitted[Number(pieceId.slice(cut+1))];
+    const cut=pieceId.lastIndexOf(':'),item=this.items.get(pieceId.slice(0,cut)),piece=item?.emitted.find(p=>p.index===Number(pieceId.slice(cut+1)));
     if(piece?.text===text)piece.confirmed=true;
   }
   update(id:string,text:string,final:boolean,now=Date.now()):SpeechPiece[]{
     id=id||'unknown';text=text.trim();let item=this.items.get(id);
-    if(!item){item={text:'',final:false,lastAt:now,emitted:[],base:this.order++*10000};this.items.set(id,item);while(this.items.size>UTTERANCE_ITEM_LIMIT)this.items.delete(this.items.keys().next().value!);}
+    if(!item){item={next:0,text:'',final:false,lastAt:now,emitted:[],base:this.order++*10000};this.items.set(id,item);while(this.items.size>UTTERANCE_ITEM_LIMIT)this.items.delete(this.items.keys().next().value!);}
     if(item.final&&!final)return [];
     // An empty completion can follow fixed words. Only this item's stable snapshot is eligible.
     if(final&&!text)text=item.text;
@@ -110,6 +111,8 @@ export class Utterances {
     // On a correction, move its boundaries with the edit instead of reusing chunk indices.
     const corrected=item.emitted.length>0&&!text.startsWith(item.text);
     if(corrected){
+      const revised=this.reconcileSentences(id,item,text,final,now);
+      if(revised)return revised;
       const positions=alignBoundaries(item.text,text);
       for(const part of item.emitted)part.end=positions[part.end];
     }
@@ -176,22 +179,64 @@ export class Utterances {
     }
     return chunks;
   }
+  // Prefer whole sentence matches. A shared ending (です。) is not
+  // evidence of a shared sentence. Open tails still use character alignment.
+  private reconcileSentences(id:string,item:Item,text:string,final:boolean,now:number){
+    const old=item.emitted;
+    if(!old.every(p=>/[。！？!?]$/.test(p.text)))return;
+    const next=this.chunks(text,final).filter(p=>hasWords(p.text));
+    if(!next.length||!next[0].complete)return;
+    if(spokenText(text).startsWith(spokenText(old.map(p=>p.text).join(''))))return;
+    const n=old.length,m=next.length;
+    const before=old.map(p=>withoutEnding(p.text)),after=next.map(p=>withoutEnding(p.text));
+    const width=m+1,step=n+m+1,d=new Int32Array((n+1)*width);
+    for(let i=1;i<=n;i++)d[i*width]=i*step;
+    for(let j=1;j<=m;j++)d[j]=j*step;
+    for(let i=1;i<=n;i++)for(let j=1;j<=m;j++){
+      const k=i*width+j;
+      d[k]=Math.min(d[k-1]+step,d[k-width]+step,d[k-width-1]+(before[i-1]===after[j-1]?-1:step));
+    }
+    let end=0;
+    for(let j=1;j<=m;j++)if(d[n*width+j]<=d[n*width+end])end=j;
+    const matched=new Map<number,Emitted>(),removed:SpeechPiece[]=[];
+    for(let i=n,j=end;i||j;){
+      const k=i*width+j;
+      if(j&&d[k]===d[k-1]+step){j--;continue;}
+      const part=old[--i];
+      if(j&&d[k]===d[k-width-1]+(before[i]===after[j-1]?-1:step))matched.set(--j,part);
+      else if(!part.confirmed)removed.push({id:id+':'+part.index,order:part.order,text:'',at:now,final:true,removed:true});
+    }
+    // Keep existing IDs even when inserting a sentence before a queued sibling.
+    const rebuilt:Emitted[]=[];
+    for(let j=0;j<end;j++){
+      let part=matched.get(j);
+      if(!part){
+        let right=j+1;while(right<end&&!matched.has(right))right++;
+        const lo=rebuilt.at(-1)?.order??item.base-1,hi=matched.get(right)?.order??item.base+item.next;
+        part={index:item.next++,order:lo+(hi-lo)/(right-j+1),text:'',end:0,confirmed:false};
+      }
+      part.end=next[j].end;
+      rebuilt.push(part);
+    }
+    item.emitted=rebuilt;item.text=text;item.final=final;
+    return [...removed,...this.pieces(id,item,now,true)];
+  }
   private pieces(id:string,item:Item,now:number,corrected=false){
     const chars=Array.from(item.text),result:SpeechPiece[]=[],last=item.emitted.at(-1);
-    const emit=(i:number,text:string,start:number,final:boolean)=>{
+    const emit=(i:number,text:string,start:number,final:boolean,order=item.base+i)=>{
       const prefix=chars.slice(0,start).join('');
       // Word timestamps index UTF-16 offsets. Chunks use code points and trim edge spaces.
       let sourceEnd=prefix.length+text.length;
       while(start<chars.length&&/\s/.test(chars[start]))sourceEnd+=chars[start++].length;
-      result.push({id:`${id}:${i}`,order:item.base+i,text,final,at:now,sourceEnd,context:prefix.slice(-LIVE_CONTEXT_CHARS)});
+      result.push({id:`${id}:${i}`,order,text,final,at:now,sourceEnd,context:prefix.slice(-LIVE_CONTEXT_CHARS)});
     };
     // A corrected date or negative may be in the first clause of a merged
     // request. Only inspect earlier boundaries when the snapshot actually changed.
     if(corrected)for(let i=0;i<item.emitted.length;i++){
       const part=item.emitted[i];
-      if(part.confirmed||part!==last&&!this.isPending?.(`${id}:${i}`))continue;
+      if(part.confirmed||part.text&&part!==last&&!this.isPending?.(id+":"+part.index))continue;
       const start=i?item.emitted[i-1].end:0,text=chars.slice(start,part.end).join('').trim();
-      if(hasWords(text)&&withoutEnding(text)!==withoutEnding(part.text)){part.text=text;emit(i,text,start,item.final);}
+      if(hasWords(text)&&withoutEnding(text)!==withoutEnding(part.text)){part.text=text;emit(part.index,text,start,item.final,part.order);}
     }
     const offset=afterPunctuation(chars,last?.end??0);if(last)last.end=offset;let start=offset;
     for(const c of this.chunks(chars.slice(offset).join(''),item.final)){
@@ -210,12 +255,12 @@ export class Utterances {
         }
         const pieceText=chars.slice(start,cut).join('').trim();
         if(!hasWords(pieceText))break;
-        const i=item.emitted.length;emit(i,pieceText,start,false);
-        item.emitted.push({text:pieceText,end:cut,confirmed:false});start=cut;
+        const i=item.next++;emit(i,pieceText,start,false);
+        item.emitted.push({index:i,order:item.base+i,text:pieceText,end:cut,confirmed:false});start=cut;
         break;
       }
-      const i=item.emitted.length;emit(i,c.text,start,item.final||c.complete);
-      item.emitted.push({text:c.text,end:offset+c.end,confirmed:false});start=offset+c.end;
+      const i=item.next++;emit(i,c.text,start,item.final||c.complete);
+      item.emitted.push({index:i,order:item.base+i,text:c.text,end:offset+c.end,confirmed:false});start=offset+c.end;
     }
     if(result.length)item.lastAt=now;
     while(this.items.size>UTTERANCE_ITEM_LIMIT)this.items.delete(this.items.keys().next().value!);
@@ -314,6 +359,10 @@ export class SemanticThoughtBuffer {
   private closedSince?:number;
   reset(){this.parts=[];this.speaking=undefined;this.closedSince=undefined;}
   pending(id:string){return this.parts.find(part=>part.id===id);}
+  remove(id:string){
+    this.parts=this.parts.filter(p=>p.id!==id);
+    this.closedSince=undefined;
+  }
   private continuing(){
     return this.speaking!==undefined&&this.speaking.itemId!==pieceItemId(this.parts[0])&&
       (this.speaking.order===undefined||this.speaking.order>this.parts[0].order);
@@ -337,7 +386,17 @@ export class SemanticThoughtBuffer {
     if(!this.parts.length)return;
     const limit=this.parts[0].at+MAX_THOUGHT_SPAN_MS;
     if(this.closedSince!==undefined)return Math.min(limit,this.closedSince+CLOSED_CONTINUATION_MS);
-    return this.continuing()?limit:Math.min(limit,this.parts.at(-1)!.at+CLAUSE_STITCH_HOLD_MS);
+    // Never release drafts, dependent clauses or quoted speech at the soft deadline.
+    if(this.continuing()){
+      const last=this.parts.at(-1)!;
+      const fixed=this.speaking?.stableText;
+      if(last.final&&!isThoughtIncomplete(last.text)&&!/[「『“]/.test(joinPieceText(this.parts))&&
+        this.speaking?.itemId===pieceItemId(last)&&fixed!==undefined&&last.sourceEnd&&
+        fixed.slice(last.sourceEnd-last.text.length,last.sourceEnd)===last.text)
+        return Math.min(limit,this.parts[0].at+THOUGHT_SOFT_MS);
+      return limit;
+    }
+    return Math.min(limit,this.parts.at(-1)!.at+CLAUSE_STITCH_HOLD_MS);
   }
   flush(){
     const parts=this.parts;
@@ -362,7 +421,12 @@ export class SemanticThoughtBuffer {
       const previous=this.parts.at(-1);
       // A continuation was held for the end of the speaking item. A subsequent
       // complete sentence in the same snapshot must not be glued to it.
-      if(prior<0&&previous&&(piece.order<=previous.order||!isThoughtIncomplete(previous.text)))ready.push(...this.flush());
+      if(prior<0&&previous&&piece.order>this.parts[0].order&&piece.order<previous.order){
+        this.parts.splice(this.parts.findIndex(p=>p.order>piece.order),0,piece);
+      }else if(prior<0){
+        if(previous&&(piece.order<=previous.order||!isThoughtIncomplete(previous.text)))ready.push(...this.flush());
+        this.parts.push(piece);
+      }
       // Re-check the cap on revisions without restarting the absolute span.
       if(prior>=0){
         const held=this.parts[prior];
@@ -370,7 +434,6 @@ export class SemanticThoughtBuffer {
         if(held===previous)this.closedSince=undefined;
         this.parts[prior]={...piece,at:held.at,final:held.final||piece.final};
       }
-      else this.parts.push(piece);
       let weight=weightedLength(Array.from(joinPieceText(this.parts)));
       while(weight>MAX_THOUGHT_CHARS&&this.parts.length>1){
         let cut=this.parts.length-1;
@@ -392,7 +455,7 @@ export class SemanticThoughtBuffer {
   }
 }
 
-export const LIVE_QUEUE_LIMIT=3;
+export const LIVE_QUEUE_LIMIT=8;
 // Fragments already bounded by one utterance chunk can share a request. The queue still keeps
 // LIVE_QUEUE_LIMIT entries afterwards. A merged entry is timed from its earliest fragment, and
 // fragments more than LIVE_MERGE_SPAN_MS apart stay separate so a fresh line is not expired with an older neighbor.
@@ -425,7 +488,7 @@ function mergeParts(parts:SpeechPiece[],stitched=false):SpeechPiece{
 }
 function canAppend(group:SpeechPiece[],piece:SpeechPiece){
   const last=group[group.length-1],newest=Math.max(piece.at,...group.map(part=>part.at)),oldest=Math.min(piece.at,...group.map(part=>part.at));
-  if(pieceChars(piece.text)>LIVE_MERGE_CHARS||piece.order<=last.order||newest-oldest>LIVE_MERGE_SPAN_MS)return false;
+  if(Boolean(piece.late)!==Boolean(last.late)||pieceChars(piece.text)>LIVE_MERGE_CHARS||piece.order<=last.order||newest-oldest>LIVE_MERGE_SPAN_MS)return false;
   return pieceChars(joinPieceText([...group,piece]))<=LIVE_MERGED_CHARS;
 }
 export function coalesceShortPieces(pieces:SpeechPiece[]){
@@ -438,12 +501,25 @@ export function coalesceShortPieces(pieces:SpeechPiece[]){
   }
   flush();return out;
 }
+export function withoutPiecePart(group:SpeechPiece,id:string):SpeechPiece|undefined{
+  const parts=pieceParts(group).filter(p=>p.id!==id);
+  return parts.length>1?mergeParts(parts,group.stitched):parts[0];
+}
+export function containsInsertion(group:SpeechPiece,piece:SpeechPiece){
+  return !!group.parts&&group.parts[0].order<piece.order&&piece.order<group.order&&
+    group.parts.some(part=>pieceItemId(part)===pieceItemId(piece));
+}
 export function replacePiecePart(group:SpeechPiece,revision:SpeechPiece){
-  const parts=pieceParts(group).map(part=>part.id===revision.id?revision:part);
+  const parts=pieceParts(group).slice();
+  const index=parts.findIndex(part=>part.id===revision.id);
+  if(index>=0)parts[index]=revision;
+  else if(containsInsertion(group,revision)){
+    parts.push(revision);parts.sort((a,b)=>a.order-b.order);
+  }
   return parts.length===1?parts[0]:mergeParts(parts,group.stitched);
 }
 export function enqueuePiece(queue:SpeechPiece[],piece:SpeechPiece,capacity=LIVE_QUEUE_LIMIT){
-  const flat=flattenPieces(queue),index=flat.findIndex(item=>pieceParts(item).some(p=>p.id===piece.id));
+  const flat=flattenPieces(queue),index=flat.findIndex(item=>pieceParts(item).some(p=>p.id===piece.id)||containsInsertion(item,piece));
   if(index<0)flat.push(piece);
   else if(flat[index].stitched)flat[index]=replacePiecePart(flat[index],piece);
   else flat[index]=piece;

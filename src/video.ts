@@ -1,11 +1,11 @@
 import {EMPTY_VIDEO_STATUS,NO_VIDEO_CAPTION_MESSAGE,type PublicConfig,type TranslationResult,type VideoStatus} from './core/types';
 import {randomId} from './core/text';
-import {detectPlayerSite,playerVideoKey,readSiteCaptionLines,seekVideo,YOUTUBE_PLAYER,type PlayerSite} from './core/player';
+import {detectPlayerSite,playerVideoKey,readSiteCaptionLines,seekVideo,YOUTUBE_PLAYER,CAPTION_SELECTORS,type PlayerSite} from './core/player';
 import {nativeCueIndices,activeSubtitle,NativeCaptionText,YouTubeCaptionTracker,type SubtitleCue} from './core/subtitles';
 import {enrichYouTubeTracks,readTimedText,parseYouTubeTimedText,selectYouTubeTrack,timelineWindow,withJson3Format,withVttFormat,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
 import {computeCaptionPresentation} from './core/caption-style';
 import {createCaptionView,applyCaptionPresentation} from './caption-view';
-import {CAPTION_FONT_MIN,CAPTION_FONT_MAX,DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPages,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
+import {CAPTION_FONT_MIN,CAPTION_FONT_MAX,DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPlan,captionParagraph,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
 import {LiveReader,LIVE_IDLE_MS,livePageMs} from './core/live-reader';
 import {SmoothTextPacer} from './core/live-pacer';
 import {PAUSE_SCROLL_NOTE,liveInterruptHint} from './core/live-hints';
@@ -26,7 +26,7 @@ function boot(){
   const ytTracker=new YouTubeCaptionTracker(),nativeText=new NativeCaptionText();
   let liveSession='',livePreviewAt=0,endedSession='',restartHint='',ending=false,restartTimer:ReturnType<typeof setTimeout>|undefined;
   let recognitionId:string|undefined,resyncing=false,seekPaused=false,seekTimer:ReturnType<typeof setTimeout>|undefined;
-  const reader=new LiveReader(),pacer=new SmoothTextPacer(),sourcePacer=new SmoothTextPacer(),settledPaced=new Set<string>();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
+  const reader=new LiveReader(),pacer=new SmoothTextPacer(),sourcePacer=new SmoothTextPacer(),settledPaced=new Set<string>();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',olderLine:HTMLDivElement|undefined,previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
   const reducedMotion=()=>typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
   function markSettled(key:string){settledPaced.add(key);if(settledPaced.size>32)settledPaced.delete(settledPaced.values().next().value!);}
   function stopSmoothLoop(){if(smoothFrame){cancelAnimationFrame(smoothFrame);smoothFrame=0;}}
@@ -51,11 +51,13 @@ function boot(){
       render();
     });
   }
-  const painted=new Set<string>();let paintScheduled='';
+  const painted=new Set<string>(),paintScheduled=new Map<string,string>();
   let layout:CaptionLayout=structuredClone(DEFAULT_CAPTION),layoutEpoch=0,card:HTMLDivElement|undefined,pager:HTMLDivElement|undefined;
   let menu:HTMLDivElement|undefined,menuToggle:HTMLButtonElement|undefined,menuOpen=false,menuHideTimer:ReturnType<typeof setTimeout>|undefined,hoveringOverlay=false;
   let quickOriginalBtn:HTMLButtonElement|undefined,quickLockBtn:HTMLButtonElement|undefined;
   let content:HTMLDivElement|undefined,pendingLayout:CaptionLayout|undefined;
+  let planCache:{layout:CaptionLayout;width:number;height:number;plan:ReturnType<typeof captionPlan>}|undefined;
+  const visibleTraces=new Map<string,string>();
   let pageIndex=0,pageKey='',pageAt=0,pageCount=1;
   let drag:{x:number;y:number;pointerId:number;box:CaptionBox;area:CaptionBox;before:CaptionLayout;full:boolean;corner?:CaptionCorner;minHeight:number;moved:boolean}|undefined;
   const disposers:(()=>void)[]=[];
@@ -75,7 +77,15 @@ function boot(){
     return r.data;
   }
   const notifyPlayer=()=>{if(chrome.runtime?.id)void rpc({type:'player:changed'}).catch(()=>{});};
-  function cancel(){if(task&&chrome.runtime?.id)void rpc({type:'task:cancel',taskId:task}).catch(()=>{});task=`subtitle-${randomId()}`;generation++;working=false;for(const e of entries.values())if(e.state==='running')e.state='pending';}
+  const domRequests=new Map<string,ReturnType<typeof setTimeout>>();
+  function cancelDOM(requestId:string){
+    clearTimeout(domRequests.get(requestId));
+    domRequests.delete(requestId);
+    if(chrome.runtime?.id)void rpc({type:'task:cancel',taskId:'subtitle-'+requestId}).catch(()=>{});
+  }
+  function cancel(){
+    for(const id of domRequests.keys())cancelDOM(id);
+    if(task&&chrome.runtime?.id)void rpc({type:'task:cancel',taskId:task}).catch(()=>{});task=`subtitle-${randomId()}`;generation++;working=false;for(const e of entries.values())if(e.state==='running')e.state='pending';}
   function listen(target:EventTarget,event:string,fn:()=>void){target.addEventListener(event,fn);disposers.push(()=>target.removeEventListener(event,fn));}
   function hideNativeYouTubeCaptions(hide:boolean){
     if(hide){
@@ -92,7 +102,7 @@ function boot(){
     timelineRequest?.abort();timelineRequest=undefined;
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
-    reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();clearPreview();previousLine=undefined;liveTools=undefined;paintScheduled='';
+    reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();clearPreview();olderLine=previousLine=undefined;liveTools=undefined;paintScheduled.clear();visibleTraces.clear();planCache=undefined;
     cancel();if(timer)clearInterval(timer);if(loadingTimer)clearTimeout(loadingTimer);timer=undefined;loadingTimer=undefined;
     for(const dispose of disposers.splice(0))dispose();
     if(track&&originalMode&&track.mode==='hidden')track.mode=originalMode;
@@ -138,7 +148,7 @@ function boot(){
     for(const type of ['click','keydown','pointerdown'])shadow.addEventListener(type,e=>e.stopPropagation());
     style.textContent=':host{all:initial;pointer-events:none;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}:host([hidden]){display:none!important}[hidden]{display:none!important}.caption:hover,.caption.moving,.caption:has(:focus-visible){border-color:rgba(255,255,255,.22)!important}.caption:focus-visible{outline:2px solid #6b94f2;outline-offset:2px}.target[data-streaming=true]::after{content:"";display:inline-block;width:5px;height:5px;margin-left:5px;border-radius:50%;background:#6b94f2;vertical-align:middle;opacity:.85;animation:si-live-dot 1s ease-in-out infinite}@keyframes si-live-dot{0%,100%{opacity:.25;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}button{pointer-events:auto;font:500 12px/1 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#d4d7de;background:transparent;border:1px solid transparent;border-radius:6px;height:26px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color .15s ease,border-color .15s ease,opacity .18s ease,color .15s ease}button:hover{background:rgba(255,255,255,.10);color:#ffffff}button:focus-visible{outline:2px solid #6b94f2;outline-offset:1px}button[aria-pressed=true]{background:rgba(91,135,232,.22);color:#b9cffa}.menu-toggle{position:absolute;right:0;bottom:calc(100% + 4px);z-index:2;opacity:0;height:22px;padding:0 8px;background:rgba(20,21,24,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:7px;color:#d4d7de}.menu-toggle:hover{background:rgba(32,34,40,.94);border-color:rgba(255,255,255,.18);color:#fff}.caption:hover .menu-toggle,.caption:has(:focus-visible) .menu-toggle,.menu-toggle:hover,.menu-toggle:focus-visible,.menu-toggle[aria-expanded=true]{opacity:1}.menu{position:absolute;left:0;right:0;bottom:calc(100% + 30px);z-index:2;display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:10px;background:rgba(20,21,24,.92);backdrop-filter:blur(18px) saturate(1.1);-webkit-backdrop-filter:blur(18px) saturate(1.1);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.06);pointer-events:auto;text-shadow:none}.caption.menu-below .menu-toggle{bottom:auto;top:calc(100% + 4px)}.caption.menu-below .menu{bottom:auto;top:calc(100% + 30px)}.pages{font:12px/1.3 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin-top:0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 6px;color:#9a9fa8}.pages:not([hidden]) ~ .pages:not([hidden]){padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}.note{font-weight:400;color:#8b909a;font-size:11px;padding:0 4px}.caption:not(.locked){pointer-events:auto;cursor:grab;touch-action:none;user-select:none}.caption.moving{cursor:grabbing}.resize{position:absolute;width:18px;height:18px;padding:0;border:0;background:transparent;touch-action:none;opacity:0;transition:opacity .18s ease,background-color .15s ease}.resize:after{content:"";position:absolute;inset:4px;border:solid rgba(237,237,239,.82);border-width:0 2px 2px 0;border-radius:1px}.caption:hover .resize,.caption:has(:focus-visible) .resize,.caption.moving .resize{opacity:.78}.resize:hover,.resize:focus-visible{opacity:1!important;background:rgba(255,255,255,.12)}.nw{top:0;left:0;cursor:nwse-resize}.ne{top:0;right:0;cursor:nesw-resize}.sw{bottom:0;left:0;cursor:nesw-resize}.se{bottom:0;right:0;cursor:nwse-resize}.nw:after{transform:rotate(180deg)}.ne:after{transform:rotate(270deg)}.sw:after{transform:rotate(90deg)}.locked .resize{display:none}@media(prefers-reduced-motion:reduce){*{transition:none!important}}';
     const view=createCaptionView();
-    card=view.card;original=view.source;translated=view.target;previousLine=view.previous;content=view.content;
+    card=view.card;original=view.source;translated=view.target;olderLine=view.older;previousLine=view.previous;content=view.content;
     liveTools=document.createElement('div');liveTools.className='pages';liveTools.hidden=true;
     const back=document.createElement('button'),forward=document.createElement('button'),latestButton=document.createElement('button');holdButton=document.createElement('button');liveHint=document.createElement('span');
     back.textContent='‹';back.setAttribute('aria-label','上一条译文');back.onclick=e=>{blurMouseClick(e);reader.back(Date.now());pageKey='';render();scheduleMenuAutoHide();};
@@ -230,7 +240,7 @@ function boot(){
   function paintRestartHint(){
     if(!host||!translated)return;
     host.hidden=false;paintOriginalSource('');setText(translated.firstElementChild!,restartHint);translated.setAttribute('aria-live','polite');
-    if(previousLine)previousLine.hidden=true;if(pager)pager.hidden=true;if(liveTools)liveTools.hidden=true;if(menu)menu.hidden=true;if(menuToggle)menuToggle.hidden=true;placeHost();
+    if(olderLine)olderLine.hidden=true;if(previousLine)previousLine.hidden=true;if(pager)pager.hidden=true;if(liveTools)liveTools.hidden=true;if(menu)menu.hidden=true;if(menuToggle)menuToggle.hidden=true;placeHost();
   }
   function armRestartHint(text:string){
     scheduleSwitch();
@@ -247,7 +257,7 @@ function boot(){
     armRestartHint(liveInterruptHint(cause));void rpc({type:'speech:stop',sessionId,cause}).catch(()=>{});
   }
   function clearPreview(){livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';livePreviewAt=0;}
-  function resetLiveText(){reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();paintScheduled='';clearPreview();entries.clear();current=[];pageKey='';render();}
+  function resetLiveText(){reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();paintScheduled.clear();visibleTraces.clear();planCache=undefined;clearPreview();entries.clear();current=[];pageKey='';render();}
   function setText(node:Element,text:string){
     if(node.textContent!==text)node.textContent=text;
   }
@@ -272,6 +282,14 @@ function boot(){
     if(!host||!original||!translated||!card||!menu||!menuToggle||!pager||!liveTools||(!video&&!liveSession))return;
     const full=document.fullscreenElement,parent=full&&video&&full.contains(video)&&full.tagName!=='VIDEO'?full:document.documentElement;
     if(host.parentElement!==parent)parent.append(host);
+    const rect=video?.getBoundingClientRect()??new DOMRect(0,0,innerWidth,innerHeight);
+    const bounds=captionBounds(rect,innerWidth,innerHeight,layout,0,!!full);
+    if(!planCache||planCache.layout!==layout||planCache.width!==bounds.width||planCache.height!==bounds.areaHeight){
+      planCache={layout,width:bounds.width,height:bounds.areaHeight,plan:captionPlan(layout,bounds.width,bounds.areaHeight)};
+    }
+    const {plan}=planCache;
+    reader.historyCapacity=plan.capacity;
+    reader.pageCount=plan.count;
     const readingMode=layout.readingMode??'sentence';
     const sentenceMode=readingMode==='sentence';
     const now=Date.now();
@@ -285,18 +303,20 @@ function boot(){
     const useLiveSource=Boolean(liveSession&&!sentenceMode&&(readingMode==='live'||!active)&&
       !reader.paused&&layout.showOriginal&&livePreview&&now-livePreviewAt<LIVE_IDLE_MS);
     if(liveSession&&host.hidden&&!active&&!useLiveSource&&!reader.dropped.length&&!pacer.hasPending()&&!sourcePacer.hasPending())return;
-    const rect=video?.getBoundingClientRect()??new DOMRect(0,0,innerWidth,innerHeight);
-    const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined,ytStreamText=ytTracker.streamText;
+    const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined;
     const source=liveSession?(useLiveSource?livePreview:active?.source??''):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
     let texts='';
     let liveSourceText='';
     const nowPerf=performance.now();
-    if(liveSession){
+    if(liveSession&&sentenceMode){
+      texts=active?.text??'';
+      if(pacer.currentKey||sourcePacer.currentKey){pacer.reset();sourcePacer.reset();stopSmoothLoop();}
+    }else if(liveSession){
       if(active){
         const pacerKey=`live:${active.id}:${active.version}`;
         // A final that was queued behind the previous sentence must appear in
         // full. Only continue pacing a stream the viewer was already reading.
-        const snap=sentenceMode||reducedMotion()||reader.paused||(active.final&&(!active.streamed||settledPaced.has(pacerKey)||pacer.currentKey!==pacerKey));
+        const snap=reducedMotion()||reader.paused||(active.final&&(!active.streamed||settledPaced.has(pacerKey)||pacer.currentKey!==pacerKey));
         texts=pacer.setTarget(pacerKey,active.text,nowPerf,{snap,urgent:reader.pending>0});
         if(pacer.hasPending())texts=pacer.step(nowPerf).text;
         if(active.final&&!pacer.hasPending())markSettled(pacerKey);
@@ -307,47 +327,31 @@ function boot(){
         if(sourcePacer.hasPending())liveSourceText=sourcePacer.step(nowPerf).text;
       }else{sourcePacer.reset();}
       if(pacer.hasPending()||sourcePacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
-    }else if(ytDisplay){
-      sourcePacer.reset();
-      const rawYt=ytDisplay.translation||ytStreamText;
-      if(rawYt){
-        const ytKey=`yt:${ytDisplay.source}`;
-        const snap=reducedMotion()||(Boolean(ytDisplay.translation)&&(!ytStreamText&&settledPaced.has(ytKey)));
-        texts=pacer.setTarget(ytKey,rawYt,nowPerf,{snap});
-        if(pacer.hasPending())texts=pacer.step(nowPerf).text;
-        if(ytDisplay.translation&&!pacer.hasPending())markSettled(ytKey);
-        if(pacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
-      }else{pacer.reset();stopSmoothLoop();}
     }else{
       pacer.reset();sourcePacer.reset();stopSmoothLoop();
-      texts=current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
+      texts=ytDisplay?ytDisplay.translation:current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
     }
-    const isStreamingActive=Boolean((liveSession&&!sentenceMode&&active&&(!active.final||pacer.hasPending()))||(!liveSession&&youtube&&((!ytDisplay?.translation&&ytStreamText)||pacer.hasPending())));
+    const isStreamingActive=Boolean(liveSession&&!sentenceMode&&active&&(!active.final||pacer.hasPending()));
     if(translated.dataset.streaming!==String(isStreamingActive))translated.dataset.streaming=String(isStreamingActive);
     if(drag&&drag.full!==!!full)finishGesture(true);
-    const bounds=captionBounds(rect,innerWidth,innerHeight,layout,0,!!full);host.style.width=`${bounds.width}px`;card.style.minHeight=bounds.height?`${Math.min(bounds.height,bounds.areaHeight)}px`:'';applyCardAppearance();card.classList.toggle('locked',layout.locked);card.classList.toggle('moving',!!drag?.moved);card.tabIndex=layout.locked?-1:0;
+    host.style.width=`${bounds.width}px`;card.style.minHeight=bounds.height?`${Math.min(bounds.height,bounds.areaHeight)}px`:'';applyCardAppearance();card.classList.toggle('locked',layout.locked);card.classList.toggle('moving',!!drag?.moved);card.tabIndex=layout.locked?-1:0;
     if(quickOriginalBtn)quickOriginalBtn.setAttribute('aria-pressed',String(layout.showOriginal));
     if(quickLockBtn){quickLockBtn.setAttribute('aria-pressed',String(layout.locked));setText(quickLockBtn,layout.locked?'已锁定':'锁定');}
-    const inset=layout.bgShape==='bar'?34:layout.bgShape==='line'?30:40;
-    const columns=Math.max(1,Math.floor((bounds.width-inset)/layout.fontSize));
-    const scale=layout.sourceScale??DEFAULT_CAPTION.sourceScale;
-    const rowHeight=layout.fontSize*(layout.lineHeight??DEFAULT_CAPTION.lineHeight);
-    const rows=clamp(Math.floor((bounds.areaHeight-32)/(rowHeight*(layout.showOriginal?1+scale:1))),1,4);
-    const limit=columns*rows,sourceLimit=Math.floor(limit/scale);
-    const targets=captionPages(texts,limit);
-    const sources=useLiveSource?['']:captionPages(layout.showOriginal||(!liveSession&&!texts)?source:'',sourceLimit);
+    const limit=plan.columns*plan.rows;
+    const targets=plan.target(texts);
+    const sources=useLiveSource?['']:plan.source(layout.showOriginal||(!liveSession&&!texts)?source:'');
     pageCount=useLiveSource?Math.max(1,targets.length):Math.max(targets.length,sources.length);
-    const key=(liveSession?active?.id??'preview':source+'\0'+texts)+'\0'+limit+'\0'+sourceLimit;
+    const key=(liveSession?active?active.id+'@'+active.version:'preview':source+'\0'+texts)+'\0'+plan.columns+'\0'+plan.rows+'\0'+layout.showOriginal;
     const changed=key!==pageKey;
     if(changed){pageKey=key;pageIndex=0;pageAt=now;}
     if(liveSession&&active&&!active.final&&!reader.paused&&!drag){pageIndex=pageCount-1;pageAt=now;}
     else if(!drag&&(!liveSession||!reader.paused)&&pageCount>1){
       const delay=liveSession&&active?livePageMs(active.text,pageCount,readingMode):Math.max(2500,Math.min(6000,limit*90));
-      if(now-pageAt>=delay){pageIndex=liveSession?Math.min(pageIndex+1,pageCount-1):(pageIndex+1)%pageCount;pageAt=now;}
+      if(now-pageAt>=delay){pageIndex=liveSession?Math.min(pageIndex+1,pageCount-1):(pageIndex+1)%pageCount;pageAt=sentenceMode&&liveSession?Math.max(pageAt+delay,now-250):now;}
     }
     pageIndex=Math.min(pageIndex,pageCount-1);
     if(useLiveSource){
-      const shownWindow=captionPages(liveSourceText,sourceLimit).at(-1)??'';
+      const shownWindow=plan.source(liveSourceText).at(-1)??'';
       const fixedLen=Array.from(livePreviewFixed).length,shownLen=Array.from(liveSourceText).length;
       const draftTail=livePreviewDraft&&shownLen>fixedLen?Math.min(Array.from(shownWindow).length,shownLen-fixedLen):0;
       paintOriginalSource(shownWindow,draftTail);
@@ -355,33 +359,48 @@ function boot(){
       paintOriginalSource(sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))]??'');
     }
     const shownTarget=targets[Math.min(targets.length-1,Math.floor(pageIndex*targets.length/pageCount))];
-    const paragraph=String(Array.from(shownTarget).length>24||shownTarget.includes('\n'));
+    const paragraph=String(captionParagraph(liveSession&&active&&!active.final?'':texts));
     if(card.dataset.paragraph!==paragraph)card.dataset.paragraph=paragraph;
     setText(translated.firstElementChild!,shownTarget);
-    if(changed&&liveSession&&sentenceMode&&active?.final&&!reader.paused&&!drag&&!reducedMotion()){
-      translated.animate([{opacity:.8,transform:'translateY(2px)'},{opacity:1,transform:'none'}],{duration:140,easing:'ease-out'});
-    }
     const chrome=captionChrome(menuOpen,!!liveSession,pageCount);menuOpen=chrome.menu;menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',chrome.menu?'true':'false');menu.hidden=!chrome.menu;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;setText(pager.children[1],`${pageIndex+1} / ${pageCount}`);
+    const history=liveSession&&active?reader.history:[];
     if(liveSession){
-      const previous=active&&reader.visiblePrevious;previousLine!.hidden=!previous;setText(previousLine!.firstElementChild!,previous?captionPages(previous.text,limit).at(-1)??'':'');
-      previousLine!.classList.toggle('shared',reader.sharingPrevious);
+      for(const [i,line] of [previousLine!,olderLine!].entries()){
+        line.hidden=!history[i];
+        setText(line.firstElementChild!,history[i]?.text??'');
+      }
       setText(holdButton!,reader.paused?'继续字幕':'暂停字幕滚动');setText(liveHint!,[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · '));
     }
     const unsupported=full?.tagName==='VIDEO'||document.pictureInPictureElement===video;
     host.hidden=(!source&&!texts)||(layout.mode==='video'&&(rect.bottom<0||rect.top>innerHeight||rect.width<40))||unsupported;
+    // Custom fonts and line breaking can use more space than the estimate.
+    // Remove the oldest history first and acknowledge only rows actually shown.
+    while(history.length&&host.getBoundingClientRect().height>bounds.areaHeight+1){
+      (history.length===2?olderLine!:previousLine!).hidden=true;
+      history.pop();
+    }
     if(unsupported)status.message='原生视频全屏和画中画暂不支持叠加字幕，请使用网页播放器全屏。';
     const positioned=captionBounds(rect,innerWidth,innerHeight,layout,host.getBoundingClientRect().height,!!full);host.style.left=`${positioned.left}px`;host.style.top=`${positioned.top}px`;card.classList.toggle('menu-below',positioned.top<120);
-    if(liveSession){for(const cue of reader.dropped.splice(0))if(cue.traceId&&!painted.has(cue.traceId))void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,skipped:true}).catch(()=>{});
-      if(active?.traceId&&shownTarget&&!painted.has(active.traceId)&&!host.hidden&&paintScheduled!==active.traceId&&document.visibilityState==='visible'){
-        const run=generation,traceId=active.traceId,{version,arrivedAt,sourceEndAt}=active;
-        paintScheduled=traceId;
+    if(liveSession){
+      for(const cue of reader.dropped.splice(0))if(cue.traceId&&!painted.has(cue.traceId))
+        void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,skipped:true}).catch(()=>{});
+      visibleTraces.clear();
+      if(!active||!shownTarget||host.hidden||document.visibilityState!=='visible')return;
+      for(const cue of [active,...history]){
+        const {traceId,version,arrivedAt,sourceEndAt}=cue;
+        if(!traceId)continue;
+        visibleTraces.set(traceId,version);
+        if(painted.has(traceId)||paintScheduled.get(traceId)===version)continue;
+        const run=generation;
+        paintScheduled.set(traceId,version);
         requestAnimationFrame(()=>requestAnimationFrame(()=>{
-          if(run!==generation||paintScheduled!==traceId)return;
-          paintScheduled='';
-          const displayed=reader.current;
-          if(!displayed||displayed.traceId!==traceId||displayed.version!==version||host?.hidden||document.visibilityState!=='visible')return;
+          if(run!==generation||paintScheduled.get(traceId)!==version)return;
+          paintScheduled.delete(traceId);
+          if(host?.hidden||document.visibilityState!=='visible'||ending||visibleTraces.get(traceId)!==version)return;
+          const row=[reader.current,...reader.history].findIndex(c=>c?.traceId===traceId&&c.version===version);
+          if(row<0)return;
           painted.add(traceId);if(painted.size>100)painted.delete(painted.values().next().value!);
-          void rpc({type:'speech:paint',sessionId:liveSession,traceId,at:Date.now(),arrivedAt,sourceEndAt}).catch(()=>{});
+          void rpc({type:'speech:paint',sessionId:liveSession,traceId,history:row>0,at:Date.now(),arrivedAt,sourceEndAt}).catch(()=>{});
         }));
       }
     }
@@ -401,8 +420,28 @@ function boot(){
     while(entries.size>240){const oldest=entries.keys().next().value!;entries.delete(oldest);}
     return entry;
   }
-  function recordVisible(source:string,translation:string,startMs:number){
-    void rpc({type:'transcript:record',sessionId:transcriptSessionId,sourceType:'youtube',title:document.title,startMs,source,translation}).catch(()=>{});
+  function recordVisible(source:string,translation:string,startMs:number,entryId?:string){
+    void rpc({type:'transcript:record',sessionId:transcriptSessionId,sourceType:'youtube',title:document.title,startMs,source,translation,entryId:entryId??'repeat-'+randomId()}).catch(()=>{});
+  }
+  // Capture short-lived lines between the normal 200 ms polls. Scope
+  // observation to the player captions, never to the whole document.
+  let captionRoot:Element|undefined,releaseCaptions:(()=>void)|undefined;
+  function watchCaptions(site:PlayerSite,root:ParentNode){
+    if(captionRoot?.isConnected)return;
+    releaseCaptions?.();
+    const node=root.querySelector(site==='youtube'?'.ytp-caption-window-container':CAPTION_SELECTORS[site]);
+    if(!node)return;
+    captionRoot=node;
+    const observer=new MutationObserver(()=>{
+      if(!frame)frame=requestAnimationFrame(()=>{frame=0;tick();});
+    });
+    let frame=0;
+    observer.observe(node,{childList:true,characterData:true,subtree:true});
+    releaseCaptions=()=>{
+      observer.disconnect();
+      if(frame)cancelAnimationFrame(frame);
+      captionRoot=undefined;releaseCaptions=undefined;
+    };
   }
   function tick(){
     if(liveSession){render();return;}
@@ -412,6 +451,7 @@ function boot(){
     if(Math.abs(time-lastTime)>3){cancel();current=[];if(youtube)ytTracker.seek();}lastTime=time;
     if(youtube){
       const root=siteMode==='youtube'?video.closest(YOUTUBE_PLAYER):document;
+      if(siteMode&&root)watchCaptions(siteMode,root);
       const lines=siteMode&&root?readSiteCaptionLines(siteMode,root):[];
       ytTracker.update(lines,Date.now(),Math.max(0,Math.floor(time*1000)),recordVisible);
       if(!lines.length&&!lastError)status.message=siteMode==='youtube'?'等待播放器字幕。请在 YouTube 中开启字幕。':'等待播放器 CC 字幕；若无字幕，请直接开启「实时语音翻译」。';
@@ -436,24 +476,30 @@ function boot(){
   async function pump(){
     if(working||!config||!video||video.seeking||status.state!=='active')return;
     if(youtube){
-      const pending=ytTracker.readyToTranslate(Date.now());
-      if(!pending.length)return;
-      working=true;const run=generation,thisTask=task;
-      const requestId=randomId(),starts=pending.map(p=>ytTracker.mediaStart(p.text)??Math.max(0,Math.floor(video!.currentTime*1000)));
-      ytTracker.markDispatched(requestId,pending.length===1?pending[0].text:undefined);
-      const timeout=setTimeout(()=>{if(run===generation){cancel();ytTracker.markFailed(pending.map(p=>p.text));lastError=status.message='字幕翻译超时，保留原文。可点击重试。';render();}},15000);
-      try{
-        const result=await rpc<TranslationResult>({type:'translate',input:{kind:'subtitle',taskId:thisTask,requestId,profileId:config.profileId,target:config.target,
-          blocks:pending.map((p,i)=>({id:`yt-${i}`,context:p.context,segments:[{id:`yt-seg-${i}`,text:p.text}]}))}});
-        if(run!==generation||status.state!=='active'||!checkSubtitleSource())return;
-        const output=new Map(result.segments.map(s=>[s.id,s.text]));
-        const resolved:Array<{source:string;translation:string}>=[],failedSources:string[]=[];
-        pending.forEach((p,i)=>{const text=output.get(`yt-seg-${i}`);if(text){resolved.push({source:p.text,translation:text});status.completed++;recordVisible(p.text,text,starts[i]);}else failedSources.push(p.text);});
-        if(resolved.length)ytTracker.applyTranslations(resolved,Date.now());
-        if(failedSources.length)ytTracker.markFailed(failedSources);
-        lastError='';status.message='正在翻译播放器显示的字幕。';render();
-      }catch(error){if(run===generation){ytTracker.markFailed(pending.map(p=>p.text));lastError=status.message=(error instanceof Error?error.message:'字幕翻译失败。')+' 可点击重试，原文仍保留。';render();}}
-      finally{clearTimeout(timeout);if(run===generation){working=false;void pump();}}
+      while(ytTracker.running<2){
+        const requestId=randomId(),pending=ytTracker.dispatch(requestId,Date.now());
+        if(!pending.length)break;
+        const run=generation;
+        const fail=(message:string)=>{
+          if(run!==generation||!domRequests.has(requestId))return;
+          cancelDOM(requestId);
+          ytTracker.finish(requestId,[],Date.now());
+          lastError=status.message=message+' 可点击重试，原文仍保留。';
+          render();void pump();
+        };
+        domRequests.set(requestId,setTimeout(()=>fail('字幕翻译超时。'),15000));
+        void rpc<TranslationResult>({type:'translate',input:{kind:'subtitle',taskId:'subtitle-'+requestId,requestId,
+          profileId:config.profileId,target:config.target,blocks:pending.map((p,i)=>({id:'yt-'+i,context:p.context,
+            segments:[{id:'yt-seg-'+i,text:p.text}]}))}}).then(result=>{
+          if(run!==generation||!domRequests.has(requestId)||status.state!=='active'||!checkSubtitleSource())return;
+          const output=new Map(result.segments.map(s=>[s.id,s.text]));
+          const results=ytTracker.finish(requestId,pending.map((_,i)=>output.get('yt-seg-'+i)),Date.now());
+          clearTimeout(domRequests.get(requestId));domRequests.delete(requestId);
+          for(const row of results){status.completed++;recordVisible(row.source,row.translation,row.startMs,row.id);}
+          if(!lastError)status.message='正在翻译播放器显示的字幕。';
+          render();void pump();
+        }).catch(error=>fail(error instanceof Error?error.message:'字幕翻译失败。'));
+      }
       return;
     }
     const now=video.currentTime,horizon=now+Math.min(90,30*Math.max(1,video.playbackRate));
@@ -525,6 +571,7 @@ function boot(){
     else if(loadedYtTimeline){hideNativeYouTubeCaptions(true);status.source=loadedYtTimeline.label;}
     else status.source=siteMode==='bilibili'?'B 站当前字幕':siteMode==='twitch'?'Twitch 当前字幕':'YouTube 当前字幕';
     mediaSource=video.currentSrc;lastTime=video.currentTime;ytTracker.reset();
+    if(youtube)disposers.push(()=>releaseCaptions?.());
     overlay();status.state='active';
     status.message=loadedYtTimeline?'已加载完整字幕轴，提前预译中（播放时双语同步显示）。':siteMode==='youtube'?'未发现可用字幕轴；请在 YouTube 中开启字幕，或直接开启「实时语音翻译」。':siteMode?'请在播放器中开启 CC 字幕；如无字幕，请直接开启「实时语音翻译」。':'正在读取字幕…';
     const resync=()=>{cancel();current=[];nearby=[];ytTracker.seek();lastTime=video?.currentTime??0;render();tick();};
@@ -548,7 +595,6 @@ function boot(){
   const onMessage:Parameters<typeof chrome.runtime.onMessage.addListener>[0]=(m,sender,respond)=>{
     if(sender.id!==chrome.runtime.id||!m?.type?.startsWith('video:'))return;
     if(m.type==='video:layout'){layoutEpoch++;if(drag){pendingLayout=m.layout;if(m.layout.locked)finishGesture(true);}else{useLayout(m.layout);render();}respond(true);return;}
-    if(m.type==='video:subtitle-progress'){if(!liveSession&&youtube&&typeof m.text==='string'&&ytTracker.progress(m.requestId,m.text))render();respond(true);return;}
     if(m.type==='video:seek'){
       const moved=(!m.expectedUrl||m.expectedUrl===location.href.split('#')[0])&&status.state==='active'&&!videoSourceChanged()&&seekVideo(video,m.timeSec);
       respond(moved);return;
@@ -611,7 +657,7 @@ function boot(){
       }
       if(m.failed){reader.withdraw(String(m.pieceId??'live'),String(m.version??''),Date.now());render();respond(true);return;}
       const now=Date.now(),mode=layout.readingMode??'sentence',before=reader.currentId;
-      reader.receive({id:String(m.pieceId??'live'),version:String(m.version??''),source:String(m.source??'').slice(0,2000),text:String(m.translation??'').slice(0,6000),final:!m.partial,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:now},now,mode);
+      reader.receive({late:m.late===true,order:m.order,id:String(m.pieceId??'live'),version:String(m.version??''),source:String(m.source??'').slice(0,2000),text:String(m.translation??'').slice(0,6000),final:!m.partial,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:now},now,mode);
       if(!m.partial)status.completed++;
       if(!m.partial||mode!=='sentence'||before!==reader.currentId||reader.dropped.length)render();
       respond(true);return;

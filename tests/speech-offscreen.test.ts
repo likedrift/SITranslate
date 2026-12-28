@@ -107,6 +107,13 @@ test('offscreen capture timestamps exclude discarded samples, preserve seek gaps
     assert.equal(event.sourceEndAt,started+350);
     assert.equal(event.receivedAt,started+800);
     assert.deepEqual(event.wordEnds,[['皆さん、'.length,350]]);
+    const words=Array.from({length:900},(_,i)=>({text:'語',fixed:true,begin_time:i*100,end_time:i*100+100,punctuation:''}));
+    const large={header:{task_id:ws.taskId,event:'result-generated'},payload:{output:{sentence:{sentence_id:2,text:'語'.repeat(900),sentence_end:true,words}}}};
+    assert.ok(JSON.stringify(large).length>64000);
+    ws.emit(large);
+    assert.equal(events.at(-1).text,'語'.repeat(900));
+    ws.emit({padding:'語'.repeat(90000)});
+    assert.equal(events.at(-1).type,'speech:failed');assert.match(events.at(-1).message,/过大/);
     assert.equal(event.text,'皆さん、');assert.equal(event.preview,'こんにちは。');
   }finally{await command('stop');}
   try{

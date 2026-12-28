@@ -55,13 +55,17 @@ function rollingPrefix(prefix:string,text:string){
   if(!text.startsWith(prefix))return false;
   // "No more" extends "No", whereas "Now" is a different word.
   const word=/[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\d]/u;
-  return prefix.length>=4||!word.test(prefix.slice(-1))||!word.test(text.charAt(prefix.length));
+  return !word.test(prefix.slice(-1))||!word.test(text.charAt(prefix.length));
 }
 function hasTextOverlap(a:string,b:string){
   if(!a||!b)return false;
   if(a===b||rollingPrefix(a,b)||rollingPrefix(b,a))return true;
   const short=a.length<=b.length?a:b,long=a.length<=b.length?b:a;
-  if(short.length>=4&&long.includes(short))return true;
+  if(long.startsWith(short))return false; // rejected inside a word
+  if(short.length>=4&&long.includes(short)){
+    const start=long.indexOf(short);
+    if(!/[a-z0-9]/i.test(long[start-1]??'')&&rollingPrefix(short,long.slice(start)))return true;
+  }
   // Rolling captions often drop leading words while appending new ones.
   const maxCheck=Math.min(a.length,b.length),minOverlap=Math.max(4,Math.floor(short.length*0.35));
   for(let len=maxCheck;len>=minOverlap;len--){
@@ -75,6 +79,8 @@ function hasTextOverlap(a:string,b:string){
  * Prevents debounce starvation, reuses cached translations per line, and keeps
  * overlapping in-flight translations visible instead of dropping them on drift.
  */
+interface Occurrence {id:string;startMs:number;revision:number}
+interface QueuedLine extends YouTubePendingLine,Occurrence {}
 export class YouTubeCaptionTracker {
   private lines:string[]=[];
   private translations=new Map<string,{text:string;lastVisibleMs:number}>();
@@ -86,7 +92,11 @@ export class YouTubeCaptionTracker {
   private mediaStarts=new Map<string,number>();
   private rolling:string[]=[];
   private snapshot?:{source:string;translation:string};
-  private stream?:{requestId:string;source:string;text:string};
+  private sequence=0;
+  private occurrences=new Map<string,Occurrence>();
+  private backlog=new Map<string,QueuedLine>();
+  private requests=new Map<string,QueuedLine[]>();
+  private recorded=new Map<string,number>();
   private firstPendingAt:number|undefined;
   private pendingSignature='';
 
@@ -97,7 +107,8 @@ export class YouTubeCaptionTracker {
   // A seek may reuse exact cached translations, but never the previous
   // playhead's context, overlapping fragments or in-flight preview.
   seek(){
-    this.lines=[];this.rolling=[];this.snapshot=undefined;this.stream=undefined;this.mediaStarts.clear();
+    this.lines=[];this.rolling=[];this.snapshot=undefined;this.mediaStarts.clear();
+    this.occurrences.clear();this.requests.clear();this.backlog.clear();this.failed.clear();this.recorded.clear();
     this.afterSeek=true;
     this.previousLines=[];this.visibleSince.clear();this.firstPendingAt=undefined;this.pendingSignature='';
   }
@@ -111,7 +122,7 @@ export class YouTubeCaptionTracker {
   }
 
   get hasContent(){return this.lines.length>0;}
-  get streamText(){return this.stream?.text??'';}
+  get running(){return this.requests.size;}
   mediaStart(text:string){return this.mediaStarts.get(text);}
 
   update(rawLines:string[],now:number,mediaMs=0,onRepeat?:(source:string,translation:string,startMs:number)=>void){
@@ -136,7 +147,26 @@ export class YouTubeCaptionTracker {
     const matchesVisible=(source:string)=>next.some(line=>hasTextOverlap(line,source));
     const exact=next.filter(line=>this.translations.has(line));
     this.rolling=[...new Set([...exact,...this.rolling.filter(matchesVisible)])].slice(0,6);
-    if(this.stream&&!matchesVisible(this.stream.source))this.stream=undefined;
+    const occurrences=new Map<string,Occurrence>();
+    const extended=new Set<string>();
+    for(const line of next){
+      const prev=this.lines.find(old=>!next.includes(old)&&!extended.has(old)&&rollingPrefix(old,line));
+      const prior=prev&&this.occurrences.get(prev);
+      if(prev)extended.add(prev);
+      occurrences.set(line,this.occurrences.get(line)??(prior?{...prior,revision:prior.revision+1}:
+        {id:'dom-'+(++this.sequence),startMs:mediaMs,revision:0}));
+      this.backlog.delete(line);
+    }
+    // Keep independent lines even if both requests are busy. A growing
+    // caption supersedes its unsubmitted prefix; never enqueue every redraw.
+    for(const line of this.untranslated()){
+      if(occurrences.has(line)||extended.has(line))continue;
+      const age=now-this.visibleSince.get(line)!;
+      if(age<YT_SENTENCE_MS&&!YT_END.test(line))continue;
+      this.backlog.set(line,{...this.pendingLine(line),...this.occurrences.get(line)!});
+      if(this.backlog.size>YT_MAX_CACHE)this.backlog.delete(this.backlog.keys().next().value!);
+    }
+    this.occurrences=occurrences;
     for(const prev of this.lines){
       if(this.translations.has(prev)&&!next.some(line=>rollingPrefix(prev,line))&&this.previousLines.at(-1)!==prev){
         this.previousLines.push(prev);
@@ -173,34 +203,51 @@ export class YouTubeCaptionTracker {
         }
       }
       return age>=YT_STABLE_MS||maxWait;
-    }).slice(0,6).map(text=>{
-      const idx=this.lines.indexOf(text);
-      const prior=[...this.previousLines,...this.lines.slice(0,idx).filter(line=>this.translations.has(line))];
-      const context=prior.filter(line=>!rollingPrefix(line,text)).slice(-2).join('\n').slice(-800);
-      return {text,context};
-    });
+    }).slice(0,6).map(text=>this.pendingLine(text));
+  }
+  private pendingLine(text:string){
+    const idx=this.lines.indexOf(text);
+    const prior=[...this.previousLines,...this.lines.slice(0,idx).filter(line=>this.translations.has(line))];
+    return {text,context:prior.filter(line=>!rollingPrefix(line,text)).slice(-2).join('\n').slice(-800)};
+  }
+  dispatch(requestId:string,now:number){
+    if(this.running>=2||this.requests.has(requestId))return [];
+    const batch:QueuedLine[]=this.readyToTranslate(now).map(line=>({...line,...this.occurrences.get(line.text)!}));
+    if(batch.length)this.firstPendingAt=undefined;
+    for(const [text,line] of this.backlog){
+      if(batch.length>=6)break;
+      this.backlog.delete(text);
+      batch.push(line);
+    }
+    if(batch.length)this.requests.set(requestId,batch);
+    return batch;
+  }
+  finish(requestId:string,translations:(string|undefined)[],now:number){
+    const batch=this.requests.get(requestId);
+    if(!batch)return [];
+    this.requests.delete(requestId);
+    const resolved=[],failed:string[]=[];
+    for(const [i,line] of batch.entries()){
+      const translation=translations[i];
+      if(!translation){failed.push(line.text);continue;}
+      if((this.recorded.get(line.id)??-1)>line.revision)continue;
+      this.recorded.set(line.id,line.revision);
+      if(this.recorded.size>YT_MAX_CACHE)this.recorded.delete(this.recorded.keys().next().value!);
+      resolved.push({...line,source:line.text,translation});
+    }
+    if(resolved.length)this.applyTranslations(resolved,now);
+    if(failed.length)this.markFailed(failed);
+    return resolved;
   }
 
-  markDispatched(requestId?:string,source?:string){
-    this.firstPendingAt=undefined;
-    this.stream=requestId&&source?{requestId,source,text:''}:undefined;
-  }
-
-  progress(requestId:string,text:string){
-    if(!this.stream||this.stream.requestId!==requestId)return false;
-    this.stream.text=text;
-    return true;
-  }
-
-  applyTranslations(items:Array<{source:string;translation:string}>,now:number){
-    this.stream=undefined;
+  applyTranslations(items:Array<{source:string;translation:string;id?:string}>,now:number){
     this.snapshot=undefined;
-    for(const {source,translation} of items){
+    for(const {source,translation,id} of items){
       if(!source||!translation)continue;
-      this.failed.delete(source);
+      this.backlog.delete(source);this.failed.delete(source);
       this.translations.delete(source);
       this.translations.set(source,{text:translation,lastVisibleMs:this.mediaMs});
-      if(this.lines.some(line=>hasTextOverlap(line,source))){
+      if(this.lines.some(line=>(!id||this.occurrences.get(line)?.id===id)&&hasTextOverlap(line,source))){
         this.rolling=[source,...this.rolling.filter(line=>line!==source)].slice(0,6);
       }
       while(this.translations.size>YT_MAX_CACHE){
@@ -215,7 +262,6 @@ export class YouTubeCaptionTracker {
   }
 
   markFailed(sources:string[]){
-    this.stream=undefined;
     for(const source of sources)if(source){
       this.failed.add(source);
       if(this.failed.size>YT_MAX_CACHE)this.failed.delete(this.failed.values().next().value!);
@@ -239,6 +285,7 @@ export class YouTubeCaptionTracker {
   }
 
   private untranslated(){
-    return [...new Set(this.lines)].filter(line=>!this.translations.has(line)&&!this.failed.has(line));
+    const busy=new Set([...this.requests.values()].flatMap(batch=>batch.map(p=>p.text)));
+    return [...new Set(this.lines)].filter(line=>!busy.has(line)&&!this.translations.has(line)&&!this.failed.has(line));
   }
 }

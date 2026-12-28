@@ -163,3 +163,22 @@ test('long cumulative snapshot corrections use banded alignment without replayin
   const afterDelete='前半：'+body+'新しい結論です。';
   assert.deepEqual(texts(shrink.update('shrink',afterDelete,true,800)),['新しい結論です。']);
 });
+
+test('sentence anchors distinguish a shared polite ending, inserted speech and deletions',()=>{
+  for(const [before,after,expected] of [
+    ['そうです。','そう。次です。',['次です。']],
+    ['甲。丙。','甲。乙。丙。丁。',['乙。','丁。']],
+    ['最初です。終わりです。','最初です。追加です。終わりです。最後です。',['追加です。','最後です。']]
+  ] as const){
+    const u=new Utterances('paragraph');
+    for(const p of u.update('a',before,false,0))u.confirm(p.id,p.text);
+    const inserted=u.update('a',after,true,500);
+    assert.deepEqual(texts(inserted),expected);
+    assert.deepEqual(u.update('a',after,true,900),[]);
+  }
+  const u=new Utterances('paragraph',()=>true);
+  const original=u.update('a','九時です。始めます。',false);
+  const removed=u.update('a','始めます。',true);
+  assert.deepEqual(removed.map(p=>[p.id,p.removed]),[[original[0].id,true]]);
+  assert.equal(u.update('a','終わります。',true)[0].id,original[1].id);
+});

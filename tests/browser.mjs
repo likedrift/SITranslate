@@ -39,6 +39,7 @@ const server=http.createServer(async(req,res)=>{
     const content=truncated?'{"segments":[':JSON.stringify({segments});
     if(input.stream){res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
       for(let i=0;i<content.length;i+=17){res.write(`data: ${JSON.stringify({choices:[{delta:{content:content.slice(i,i+17)}}]})}\n\n`);}
+      if(segments[0]?.text==='译：Whole line from SSE.')await new Promise(r=>setTimeout(r,700));
       res.end(`data: ${JSON.stringify({choices:[{delta:{},finish_reason:truncated?'length':'stop'}]})}\n\ndata: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":50}}\n\ndata: [DONE]\n\n`);
     }else{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{message:{content}}],usage:{prompt_tokens:100,completion_tokens:50}}));}
     return;
@@ -568,7 +569,7 @@ try{
       assert.deepEqual(video.style,preview.style);
       assert.equal(video.source,'Hello world.');assert.equal(video.target,'你好，世界。');
       assert.equal(preview.source,'今日は新しい字幕スタイルを試してみましょう。');
-      assert.equal(preview.target,'今天我们来试试全新的字幕外观样式。');
+      assert.equal(preview.target,'今天我们来试试全新的字幕外观样式，看看长句换行后的对齐效果。');
       return video;
     }
     const waitLayout=async fields=>until(async()=>{
@@ -799,6 +800,83 @@ try{
     await until(async()=>(await captionText()).split('\n').includes('原文已确认'));
     await send({type:'video:stop'});await rpc('caption:reset');assert.equal(requests.length,before);
   });
+  await step('Fit stays centered through 24/25 characters, newlines, pagination and explicit alignments',async()=>{
+    const send=data=>worker.evaluate(({id,data})=>chrome.tabs.sendMessage(id,data),{id:tabId,data});
+    const snapshot=()=>worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:()=>{
+      const host=document.querySelector('[data-si-owned=video]'),root=chrome.dom.openOrClosedShadowRoot(host);
+      const surface=root.querySelector('.surface').getBoundingClientRect(),box=host.getBoundingClientRect();
+      const target=root.querySelector('.target'),source=root.querySelector('.source');
+      return {shift:surface.left+surface.width/2-box.left-box.width/2,align:getComputedStyle(target).textAlign,
+        source:source.textContent,target:target.textContent,height:box.height,top:box.top,bottom:box.bottom,
+        history:[...root.querySelectorAll('.prev-line')].filter(el=>!el.hidden).map(el=>el.textContent)};
+    }}))[0].result,tabId);
+    const sessionId='stable';await rpc('caption:reset');
+    await send({type:'video:live-start',sessionId});
+    const spoken=['皆さん、こんにちは。','聞こえますか？','配信は土曜日です。','一緒にどう？','もちろん。','またその時に！'];
+    const emit=(pieceId,translation)=>send({type:'video:live-caption',sessionId,pieceId,traceId:pieceId==='one'?undefined:'test-'+pieceId,source:spoken[pieceId]??'今日の話題です。',translation});
+    for(const align of ['center','auto','left']){
+      if(align!=='center')await rpc('caption:save',{patch:{textAlign:align}});
+      for(const text of ['夏'.repeat(24),'夏'.repeat(25),'上段\n下段','長'.repeat(85)]){
+        await emit('one',text);
+        const snap=await snapshot();
+        assert.ok(Math.abs(snap.shift)<1,JSON.stringify(snap));
+        const expected=align==='auto'?(text.length>24||text.includes('\n')?'left':'center'):align;
+        assert.equal(snap.align,expected);
+        if(text.length>80){
+          await worker.evaluate(async tabId=>chrome.scripting.executeScript({target:{tabId},func:()=>{
+            const root=chrome.dom.openOrClosedShadowRoot(document.querySelector('[data-si-owned=video]'));
+            root.querySelector('[aria-label="下一页字幕"]').click();
+          }}),tabId);
+          const last=await snapshot();
+          assert.ok(last.target.length<24);assert.equal(last.align,expected);assert.ok(Math.abs(last.shift)<1);
+        }
+      }
+    }
+    await send({type:'video:stop'});await rpc('caption:reset');
+    await send({type:'video:live-start',sessionId});
+    const turns=['大家好。','能听到吗？','周六开播。','要一起吗？','当然。','到时候见！'];
+    // Capture real double-frame paint acknowledgements in the isolated world.
+    const paintLog=action=>worker.evaluate(async({tabId,action})=>(await chrome.scripting.executeScript({target:{tabId},args:[action],func:action=>{
+      if(action==='start'){
+        const send=chrome.runtime.sendMessage;
+        globalThis.restorePaint=()=>{chrome.runtime.sendMessage=send;};
+        globalThis.testPaint=[];
+        chrome.runtime.sendMessage=function(m,...rest){
+          if(m.type==='speech:paint'){globalThis.testPaint.push([m.traceId,m.history]);return Promise.resolve({ok:true});}
+          return send.call(chrome.runtime,m,...rest);
+        };
+      }
+      if(action==='end'){globalThis.restorePaint();delete globalThis.restorePaint;}
+      return globalThis.testPaint;
+    }}))[0].result,{tabId,action});
+    await page.bringToFront();await paintLog('start');
+    for(const [i,text] of turns.entries())await emit(String(i),text);
+    const first=await snapshot();
+    assert.deepEqual([...first.history,first.target],turns.slice(0,3));
+    await until(async()=>(await snapshot()).target===turns.at(-1));
+    assert.deepEqual((await snapshot()).history,turns.slice(3,5));
+    assert.equal((await snapshot()).source,spoken[5]);
+    await until(async()=>(await paintLog('read')).length>=6);
+    const painted=await paintLog('end');
+    assert.deepEqual(painted.map(([id])=>id).sort(),turns.map((_,i)=>'test-'+i));
+    assert.ok(painted.some(([,history])=>history));
+    assert.ok(painted.some(([,history])=>!history));
+    await page.mouse.move(5,5);
+    await page.locator('#movie_player').screenshot({path:'artifacts/video-burst-bilingual.png'});
+    await rpc('caption:save',{patch:{showOriginal:false}});
+    const single=await snapshot();assert.equal(single.source,'');assert.deepEqual(single.history,turns.slice(3,5));
+    await page.locator('#movie_player').screenshot({path:'artifacts/video-burst-translation.png'});
+    await rpc('caption:save',{patch:{mode:'screen',fontSize:48,showOriginal:true}});
+    for(const [height,count] of [[290,1],[240,0]]){
+      await page.setViewportSize({width:840,height});
+      await until(async()=>(await snapshot()).history.length===count);
+      const state=await snapshot();
+      assert.ok(state.top>=0&&state.bottom<=height,JSON.stringify(state));
+    }
+    await page.screenshot({path:'artifacts/video-compact-48px.png'});
+    await page.setViewportSize({width:1280,height:900});
+    await send({type:'video:stop'});await rpc('caption:reset');
+  });
   await step('Unsupported videos explain missing captions and dynamic player removal releases overlays',async()=>{
     await page.locator('video').evaluate(v=>v.querySelector('track').remove());const unsupported=await videoAct('start');assert.equal(unsupported.state,'error');assert.match(unsupported.message,/没有可读取的字幕/);assert.match(unsupported.message,/开始实时翻译/);assert.doesNotMatch(unsupported.message,/后续版本/);assert.equal(await page.locator('[data-si-owned=video]').count(),0);
     await page.goto(`${origin}/video`);await until(async()=>await page.locator('video').evaluate(v=>Number.isFinite(v.duration)));await videoAct('start');await until(async()=>await page.locator('[data-si-owned=video]').count()===1);
@@ -812,6 +890,31 @@ try{
     await page.locator('.ytp-caption-segment').evaluate(e=>e.textContent='Hello world.');await until(async()=> (await captionText()).includes('你好，世界。'));
     await act('start');await complete();assert.equal(await page.locator('.ytp-caption-segment').textContent(),'Hello world.');await act('restore');
     await page.locator('.ytp-caption-segment').evaluate(e=>e.textContent='English and 日本語 mixed.');await until(async()=> (await captionText()).includes('英语和日语混合。'));
+    const changeLine=text=>page.locator('.ytp-caption-segment').evaluate((e,t)=>e.textContent=t,text);
+    const started=text=>requests.find(r=>r.blocks.some(b=>b.segments.some(s=>s.text===text)));
+    delay=1700;
+    try{
+      await changeLine('First long request.');await until(()=>started('First long request.'));
+      await changeLine('Second long request.');await until(()=>started('Second long request.'));
+      assert.ok(started('Second long request.').at-started('First long request.').at<delay);
+      await changeLine('Brief third line.');await new Promise(r=>setTimeout(r,450));
+      await changeLine('Current fourth line.');
+      await until(()=>started('Brief third line.')&&started('Current fourth line.'));
+      await until(async()=> (await captionText()).includes('译：Current fourth line.'));
+      const visible=await captionText();
+      assert.ok(!visible.includes('Brief third line.'));
+      await until(async()=>(await rpc('transcript:list')).sessions.some(s=>s.entries.some(e=>e.source==='Brief third line.')));
+    }finally{delay=0;}
+    // A complete line shorter than one 200 ms poll still reaches the transcript.
+    await changeLine('Quick interjection!');
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+    await changeLine('Whole line from SSE.');
+    await until(()=>started('Quick interjection!'));
+    await until(()=>started('Whole line from SSE.'));
+    assert.equal(started('Whole line from SSE.').input.stream,true);
+    await new Promise(r=>setTimeout(r,280));
+    assert.ok(!(await captionText()).includes('译：Whole'));
+    await until(async()=> (await captionText()).includes('译：Whole line from SSE.'));
     // Auto-generated YouTube captions update every ~200 ms without pausing; max-wait must still translate and show them.
     delay=250;
     try{

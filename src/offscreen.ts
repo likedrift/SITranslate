@@ -62,7 +62,8 @@ function connect(run:number){
   };
   ws.onmessage=event=>{
     if(run!==generation||socket!==ws||typeof event.data!=='string')return;
-    if(event.data.length>64000){void fail('语音服务返回数据过大，已停止。');return;}
+    // Bound UTF-8 bytes, including word timings. Small messages need no extra allocation.
+    if(event.data.length>262144||(event.data.length>87381&&new TextEncoder().encode(event.data).byteLength>262144)){void fail('语音服务返回数据过大，已停止。');return;}
     let data:any;try{data=JSON.parse(event.data);}catch{void fail('语音服务返回了无效响应。');return;}
     for(const result of adapter.parse(data)){
       if(result.kind==='ready'&&!ready){

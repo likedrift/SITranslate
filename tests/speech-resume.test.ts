@@ -13,7 +13,7 @@ function harness(){
   let updated:(id:number,change:any)=>void=()=>{},closed=0,currentUrl=url;
   (globalThis as any).chrome={
     runtime:{id:'ext',getURL:(s:string)=>extension+s,getContexts:async()=>[{}],ContextType:{OFFSCREEN_DOCUMENT:'OFFSCREEN_DOCUMENT'},sendMessage:async(m:any)=>{commands.push(m);return {ok:true};}},
-    storage:{session:{get:async()=>session,set:async(v:any)=>Object.assign(session,v)},local:{get:async()=>({speechSettings:DEFAULT_SPEECH})}},
+    storage:{session:{get:async()=>session,set:async(v:any)=>Object.assign(session,v)},local:{get:async()=>({speechSettings:DEFAULT_SPEECH,captionLayout:{readingMode:'live'}})}},
     tabs:{get:async()=>({url:currentUrl}),sendMessage:async(_id:number,m:any)=>{captions.push(m);return true;},onUpdated:{addListener:(fn:any)=>{updated=fn;}},onRemoved:{addListener(){}}},
     scripting:{executeScript:async(m:any)=>{injected.push(m);}},offscreen:{closeDocument:async()=>{closed++;}},declarativeNetRequest:{updateSessionRules:async()=>{}},action:{setBadgeText:async()=>{}},
   };

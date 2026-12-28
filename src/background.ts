@@ -480,14 +480,7 @@ async function translate(input:TranslationInput,sender:chrome.runtime.MessageSen
       const flushProgress=()=>{clearProgress();if(networkSignal.aborted||!pendingText||pendingText===lastText)return;lastProgress=Date.now();lastText=pendingText;observer?.text?.(pendingText);};
       networkSignal.addEventListener('abort',clearProgress,{once:true});
       const progress=(raw:string)=>{
-        if(observer&&!networkSignal.aborted){if(!firstToken&&raw){firstToken=true;observer.token?.();}const source=networkInput.blocks[0]?.segments[0];if(networkInput.blocks.length===1&&networkInput.blocks[0].segments.length===1&&source){const hasLongContext=Array.from(networkInput.blocks[0].context.trim()).length>=LIVE_LEAK_CONTEXT_MIN_CHARS;const limit=isLiveSubtitle(input)&&hasLongContext?liveMaxTranslationChars(source.text,input.target):Math.max(500,source.text.length*12);const allowPlain=isPlainLiveRequest(profile,networkInput);const text=streamLiveText(raw,source.id,limit,allowPlain);if(text&&text!==lastText){pendingText=text;const wait=25-(Date.now()-lastProgress);if(wait<=0)flushProgress();else if(!progressTimer)progressTimer=setTimeout(flushProgress,wait);}}return;}
-        // Single-segment non-live subtitle streaming (e.g., YouTube visible captions) previews text early.
-        if(input.kind==='subtitle'&&!isLiveSubtitle(input)&&profile.stream&&networkInput.blocks.length===1&&networkInput.blocks[0].segments.length===1&&Date.now()-lastProgress>=25){
-          const source=networkInput.blocks[0].segments[0];
-          const text=streamSegment(raw,source.id,Math.max(500,source.text.length*12));
-          if(text&&text!==lastText){lastProgress=Date.now();lastText=text;chrome.tabs.sendMessage(tabId,{type:'video:subtitle-progress',requestId:input.requestId,text},{frameId}).catch(()=>{});}
-          return;
-        }
+        if(observer&&!networkSignal.aborted){if(!firstToken&&raw){firstToken=true;observer.token?.();}if(!observer.text)return;const source=networkInput.blocks[0]?.segments[0];if(networkInput.blocks.length===1&&networkInput.blocks[0].segments.length===1&&source){const hasLongContext=Array.from(networkInput.blocks[0].context.trim()).length>=LIVE_LEAK_CONTEXT_MIN_CHARS;const limit=isLiveSubtitle(input)&&hasLongContext?liveMaxTranslationChars(source.text,input.target):Math.max(500,source.text.length*12);const allowPlain=isPlainLiveRequest(profile,networkInput);const text=streamLiveText(raw,source.id,limit,allowPlain);if(text&&text!==lastText){pendingText=text;const wait=25-(Date.now()-lastProgress);if(wait<=0)flushProgress();else if(!progressTimer)progressTimer=setTimeout(flushProgress,wait);}}return;}
         // Validate single-segment selection streaming with the same bounded parser as live/video subtitles.
         if(input.kind!=='selection'||!profile.stream||networkInput.blocks.length!==1||networkInput.blocks[0].segments.length!==1||Date.now()-lastProgress<25)return;
         const source=networkInput.blocks[0].segments[0];

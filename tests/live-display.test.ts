@@ -1,129 +1,81 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {LIVE_IDLE_MS,LiveReader,livePageMs,sentenceHoldMs,type LiveCaption} from '../src/core/live-reader.ts';
+import {LIVE_IDLE_MS,LiveReader,livePageMs,type LiveCaption} from '../src/core/live-reader.ts';
 import {SmoothTextPacer} from '../src/core/live-pacer.ts';
 
 function cue(id:string,at:number,final=true,text='这场演出马上就要开始了。',version=id):LiveCaption{
   return {id,version,source:'もうすぐライブが始まります。',text,final,arrivedAt:at,traceId:version};
 }
 
-test('Japanese short turns overlap only on the previous row and preserve the full reading window',()=>{
-  // The browser replay starts with a greeting. The corrected date and question arrive together.
-  const turns=[
-    [0,'皆さん、こんにちは。','大家好。'],[120,'音聞こえますか','能听到声音吗？'],
-    [550,'今週の配信は土曜日です。','这周六直播。'],[550,'来られますか？','能来吗？'],
-    [2150,'まだ決まっていません','还没定。']
-  ] as const;
-  const reader=new LiveReader(),shown:number[]=[];
-  for(let t=0;t<=4000;t++){
-    let update=t%250===0||reader.nextSwitchAt===t;
-    turns.forEach(([at,source,text],i)=>{
-      if(t!==at)return;
-      reader.receive({...cue(String(i),t,true,text),source},t,'sentence');
-      update=true;
-    });
-    if(!update)continue;
-    reader.tick(t,'sentence');
-    const active=reader.current!;
-    if(shown[Number(active.id)]!==undefined)continue;
-    const i=shown.length;
-    assert.equal(active.id,String(i));
-    assert.equal(active.source,turns[i][1]);assert.equal(active.text,turns[i][2]);
-    if(i){
-      assert.ok(t-shown[i-1]>=650);
-      assert.equal(reader.visiblePrevious?.text,turns[i-1][2]);
-      assert.ok(reader.sharingPrevious);
-    }
-    if(i>=2)assert.ok(t-shown[i-2]>=sentenceHoldMs(turns[i-2][2]));
-    shown.push(t);
+const visible=(r:LiveReader)=>[...r.history].reverse().concat(r.current??[]).map(c=>c.id);
+test('three simultaneous finals share a frame with the newest source paired, without a timer',()=>{
+  const reader=new LiveReader();
+  for(const [i,source] of ['皆さん、こんにちは。','音聞こえますか','来られますか？'].entries()){
+    reader.receive({...cue(String(i),0,true,'译'+i),source},0,'sentence');
+    assert.equal(reader.currentId,String(i));
+    assert.equal(reader.current?.source,source);
+    assert.equal(reader.current?.text,'译'+i);
+    assert.equal(reader.nextSwitchAt,undefined);
   }
-  assert.equal(shown.length,turns.length);
-  assert.ok(shown[3]-turns[3][0]<=1600);
-  assert.equal(reader.nextSwitchAt,undefined);
+  assert.deepEqual(visible(reader),['0','1','2']);
   assert.deepEqual(reader.dropped,[]);
 });
 
-test('six simultaneous short Japanese finals survive draft churn and each gets a turn within 4.5 s',()=>{
-  const r=new LiveReader();
-  for(let i=0;i<6;i++)r.receive(cue(String(i),0,true,i%2?'好的。':'一二三四五六七八九十'),0,'sentence');
-  assert.equal(r.pending,5);
-  for(let i=1;i<6;i++){
-    const at=i*825;
-    assert.equal(r.nextSwitchAt,at);
-    r.tick(at-1,'sentence');
-    assert.equal(r.current?.id,String(i-1));
-    r.tick(at,'sentence');
-    for(let j=0;j<4;j++)r.receive(cue('draft'+j,at,false,'预览'),at,'sentence');
-    assert.equal(r.current?.id,String(i));
-    assert.equal(r.visiblePrevious?.id,String(i-1));
-    assert.ok(r.items.length<=8);
+test('six simultaneous Japanese finals retain 650 ms of visibility even with no available history rows',()=>{
+  for(const capacity of [2,1,0]){
+    const r=new LiveReader();
+    r.historyCapacity=()=>capacity;
+    const turns=['大丈夫？','了解。','本当？','土曜日！','10時！','最高！'];
+    for(const [i,source] of turns.entries())r.receive({...cue(String(i),0,true,'好的。'),source},0,'sentence');
+    assert.equal(r.pending,5-capacity);
+    assert.deepEqual(visible(r),turns.slice(0,capacity+1).map((_,i)=>String(i)));
+    const seen=new Set<string>();
+    for(let t=0;t<=3900;t+=650){
+      const before=visible(r);
+      before.forEach(id=>seen.add(id));
+      r.tick(t+649,'sentence');
+      assert.deepEqual(visible(r),before);
+      if(r.pending)assert.equal(r.nextSwitchAt,t+650);
+      r.tick(t+650,'sentence');
+      for(let j=0;j<4;j++)r.receive(cue('draft'+j,t+650,false,'预览'),t+650,'sentence');
+    }
+    assert.deepEqual([...seen],['0','1','2','3','4','5']);
+    assert.equal(r.currentId,'5');
+    assert.equal(r.nextSwitchAt,undefined);
+    assert.deepEqual(r.dropped.filter(c=>c.final),[]);
+    for(let i=4;i>=0;i--){r.back(5000);assert.equal(r.currentId,String(i));}
+    assert.ok(r.paused);r.latest(5100);assert.equal(r.currentId,'5');
   }
-  assert.equal(r.nextSwitchAt,undefined);
-  assert.deepEqual(r.dropped.filter(c=>c.final),[]);
 });
 
-test('a long follow-up arriving just as a short turn advances does not evict another turn',()=>{
+test('a long follow-up at a burst boundary cannot erase earlier finals or enter history truncated',()=>{
   for(const offset of [0,1]){
     const r=new LiveReader();
+    r.historyCapacity=(main,prev)=>main.id==='long'||prev.some(c=>c.id==='long')?0:2;
     for(let i=0;i<6;i++)r.receive(cue(String(i),0,true,'真的吗？'),0,'sentence');
     if(offset)r.tick(650,'sentence');
     r.receive(cue('long',650+offset,true,'长'.repeat(40)),650+offset,'sentence');
-    const shown=[r.currentId];
-    while(r.nextSwitchAt!==undefined&&shown.length<=6){
-      r.tick(r.nextSwitchAt,'sentence');
-      shown.push(r.currentId);
-    }
-    assert.deepEqual(shown,['1','2','3','4','5','long']);
-    assert.deepEqual(r.dropped,[]);
+    assert.deepEqual(visible(r),['3','4','5']);
+    r.tick(1300,'sentence');assert.deepEqual(visible(r),['long']);
+    assert.equal(r.current?.text,'长'.repeat(40));assert.deepEqual(r.dropped,[]);
   }
 });
 
-test('pure-Kanji Japanese short replies keep burst capacity and dual-row overlap',()=>{
-  const turns=[
-    ['大丈夫？','没事吧？'],['了解。','收到。'],['本当？','真的吗？'],
-    ['土曜日！','周六！'],['10時！','10点！'],['最高！','太棒了！']
-  ] as const;
-  const r=new LiveReader();
-  turns.forEach(([source,text],i)=>r.receive({...cue(String(i),0,true,text),source},0,'sentence'));
-  assert.equal(r.pending,5);
-  const shown=[r.currentId];
-  while(r.nextSwitchAt!==undefined&&shown.length<turns.length){
-    const at=r.nextSwitchAt;
-    r.tick(at,'sentence');
-    assert.ok(r.sharingPrevious);
-    shown.push(r.currentId);
-  }
-  assert.deepEqual(shown,turns.map((_,i)=>String(i)));
-  assert.deepEqual(r.dropped,[]);
-});
-
-test('overlap excludes drafts, long or multiline captions, other languages and manual review',()=>{
-  const short=cue('one',0,true,'好了。');
-  for(const other of [
-    {...short,text:'这是超过十个字的完整句。'}, {...short,text:'分\n行'},
-    {...short,source:'今週の週末の配信は皆さんの都合を見て決めたいです。'},
-    {...short,source:'Are you ready?'},{...short,text:'Ready?'}
-  ]){
+test('capacity is independent of script, drafts cannot enter history and pause preserves the pair',()=>{
+  for(const text of ['这是超过十个字的完整句。','分\n行','Ready?']){
     const r=new LiveReader();
-    r.receive(other,0,'sentence');
-    r.receive(cue('two',100,true,'到了。'),100,'sentence');
-    assert.equal(r.nextSwitchAt,sentenceHoldMs(other.text));
+    r.receive(cue('one',0,true,text),0,'sentence');
+    r.receive(cue('two',100,false,'到'),100,'sentence');
+    assert.equal(r.nextSwitchAt,undefined);assert.equal(r.currentId,'one');
+    r.paused=true;r.receive(cue('two',200,true,'到了。'),200,'sentence');
+    r.receive(cue('one',400,true,'还没好。','fixed'),400,'sentence');
+    assert.equal(r.current?.text,'还没好。');assert.equal(r.nextSwitchAt,undefined);
+    r.forward(1400);assert.equal(r.currentId,'two');assert.equal(r.history[0].text,'还没好。');
+    r.back(1500);r.paused=false;
+    r.tick(1600,'balanced');assert.equal(r.nextSwitchAt,undefined);
+    r.tick(1700,'live');assert.equal(r.currentId,'two');
+    r.reset();assert.equal(r.nextSwitchAt,undefined);
   }
-  const r=new LiveReader();
-  r.receive(short,0,'sentence');
-  r.receive(cue('two',100,false,'到'),100,'sentence');
-  assert.equal(r.nextSwitchAt,undefined);
-  r.receive(cue('two',200,true,'到了。'),200,'sentence');
-  assert.equal(r.nextSwitchAt,650);
-  r.receive({...short,version:'fixed',text:'还没好。',arrivedAt:600},600,'sentence');
-  assert.equal(r.nextSwitchAt,1250);
-  r.paused=true;r.tick(1300,'sentence');
-  assert.equal(r.current?.text,'还没好。');assert.equal(r.nextSwitchAt,undefined);
-  r.forward(1400);assert.equal(r.current?.id,'two');assert.equal(r.sharingPrevious,false);
-  r.back(1500);r.paused=false;
-  r.tick(1600,'balanced');assert.equal(r.nextSwitchAt,undefined);
-  r.tick(1700,'live');assert.equal(r.current?.id,'two');
-  r.reset();assert.equal(r.nextSwitchAt,undefined);
 });
 
 test('Japanese live talk replay keeps paired finals in order through quick interjections, a slow response and silence',()=>{
@@ -166,6 +118,7 @@ test('Japanese live talk replay keeps paired finals in order through quick inter
 
 test('sentence mode keeps all three queued finals when the next stream starts and advances before eviction',()=>{
   const reader=new LiveReader();
+  reader.historyCapacity=()=>0;
   reader.receive(cue('a',0,true,'长'.repeat(45)),0,'sentence');
   for(const [i,id] of ['b','c','d'].entries()){
     const at=(i+1)*100;
@@ -197,10 +150,11 @@ test('a slow translation is fresh when finalized, regardless of when its first t
     reader.receive(cue('b',5500,true,'明天见。'),5500,mode);
     reader.receive(cue('c',5550),5550,mode);
     reader.paused=false;reader.tick(5600,mode);
-    assert.equal(reader.current?.id,'b');
+    if(mode==='sentence')assert.deepEqual(visible(reader),['a','b','c']);
+    else assert.equal(reader.current?.id,'b');
     assert.deepEqual(reader.dropped,[]);
     reader.tick(5600,mode);reader.tick(6700,mode);
-    assert.equal(reader.current?.id,'b');
+    assert.equal(reader.current?.id,mode==='sentence'?'c':'b');
   }
 });
 

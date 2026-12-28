@@ -3,7 +3,7 @@ import {CAPTION_FONT_STACKS,CAPTION_PRESETS,computeCaptionPresentation,evaluateC
 import {exportBackup,importBackup} from '../src/core/backup.ts';
 import {DEFAULT_SPEECH} from '../src/core/speech.ts';
 import {DEFAULT_SETTINGS} from '../src/core/types.ts';
-import {CAPTION_APPEARANCE_KEYS,CAPTION_FONT_MIN,CAPTION_FONT_MAX,resolveCaption,type CaptionLayout,DEFAULT_CAPTION,migrateCaption,normalizeCaption,validateCaption,captionBounds,captionChrome,captionGeometryPatch,captionGestureLayout,captionPages,resizeCaptionBox,scaleCaptionFont,type CaptionCorner} from '../src/core/caption-layout.ts';
+import {CAPTION_APPEARANCE_KEYS,CAPTION_FONT_MIN,CAPTION_FONT_MAX,resolveCaption,captionPlan,captionParagraph,type CaptionLayout,DEFAULT_CAPTION,migrateCaption,normalizeCaption,validateCaption,captionBounds,captionChrome,captionGeometryPatch,captionGestureLayout,captionPages,resizeCaptionBox,scaleCaptionFont,type CaptionCorner} from '../src/core/caption-layout.ts';
 import {NO_VIDEO_CAPTION_MESSAGE} from '../src/core/types.ts';
 import {Utterances,UTTERANCE_TAIL_CHARS,UTTERANCE_TAIL_HOLD_MS,enqueuePiece,type SpeechPiece} from '../src/core/utterances.ts';
 import {YouTubeCaptionTracker} from '../src/core/subtitles.ts';
@@ -224,10 +224,10 @@ test('Unfinished tails flush at natural boundaries without splitting words or da
   const short=new Utterances();short.update('three','あいうえお',false,0);assert.equal(short.nextTailFlushAt(),undefined);
   const done=new Utterances();done.update('four','今日は晴れです。',false,0);assert.equal(done.nextTailFlushAt(),undefined);
 });
-test('Pending corrections replace the same piece, retain newest three long lines, and preserve distinct identical utterances',()=>{
+test('Pending corrections replace the same piece, retain newest eight long lines, and preserve distinct identical utterances',()=>{
   const long=(id:string,order:number,text='あ'.repeat(40)):SpeechPiece=>({id,order,text,final:true,at:0});let queue:SpeechPiece[]=[];
   queue=enqueuePiece(queue,long('one',0));queue=enqueuePiece(queue,long('one',0,'い'.repeat(40)));assert.equal(queue.length,1);assert.equal(queue[0].text,'い'.repeat(40));assert.equal(queue[0].parts,undefined);
-  for(let i=1;i<5;i++)queue=enqueuePiece(queue,long(String(i),i));assert.deepEqual(queue.map(p=>p.order),[2,3,4]);
+  for(let i=1;i<10;i++)queue=enqueuePiece(queue,long(String(i),i));assert.deepEqual(queue.map(p=>p.order),[2,3,4,5,6,7,8,9]);
   const u=new Utterances();assert.notEqual(u.update('one','同じです。',true,0)[0].id,u.update('two','同じです。',true,1)[0].id);
 });
 test('Final correction does not replay older committed sentences',()=>{
@@ -273,10 +273,10 @@ test('YouTube rolling word-by-word captions do not starve debounce and keep over
   yt.update(['Today we are going to talk'],800);
   const firstBatch=yt.readyToTranslate(800);
   assert.deepEqual(firstBatch.map(p=>p.text),['Today we are going to talk']);
-  yt.markDispatched();
+  assert.equal(yt.dispatch('rolling',800).length,1);
   // While the request is in flight, the caption keeps growing.
   yt.update(['Today we are going to talk about code'],1100);
-  yt.applyTranslations([{source:'Today we are going to talk',translation:'今天我们要聊一聊'}],1200);
+  yt.finish('rolling',['今天我们要聊一聊'],1200);
   // The returned translation must still display via overlap instead of being dropped!
   assert.equal(yt.display().translation,'今天我们要聊一聊');
   // And the newly appended text is still scheduled for translation.
@@ -294,4 +294,22 @@ test('YouTube rolling word-by-word captions do not starve debounce and keep over
   // Hiding captions clears display cleanly.
   yt.update([],2200);
   assert.deepEqual(yt.display(),{source:'',translation:''});
+});
+
+test('legacy automatic text is preserved, missing alignment resolves to center and paragraph decisions use whole finals',()=>{
+  assert.equal(DEFAULT_CAPTION.textAlign,'center');
+  assert.equal(resolveCaption(legacyLayout).textAlign,'center');
+  assert.equal(resolveCaption(normalizeCaption({...legacyLayout,textAlign:'auto'})).textAlign,'auto');
+  assert.ok(CAPTION_PRESETS.every(p=>!Object.hasOwn(p.patch,'textAlign')));
+  assert.equal(captionParagraph('字'.repeat(24)),false);
+  assert.equal(captionParagraph('字'.repeat(25)),true);
+  assert.equal(captionParagraph('短\n句'),true);
+  const plan=captionPlan({...DEFAULT_CAPTION,fontSize:48},570,250);
+  const short={source:'原文',text:'短句'};
+  assert.equal(plan.capacity(short,[short,short]),1);
+  assert.equal(captionPlan({...DEFAULT_CAPTION,fontSize:48,showOriginal:false},570,250).capacity(short,[short,short]),2);
+  assert.equal(captionPlan({...DEFAULT_CAPTION,fontSize:48},570,200).capacity(short,[short,short]),0);
+  assert.equal(plan.capacity(short,[{...short,text:'長'.repeat(100)}]),0);
+  assert.ok(plan.target('a'.repeat(14)).length<plan.target('字'.repeat(14)).length);
+  assert.deepEqual(plan.target('甲\n乙\n丙'),['甲','乙','丙']);
 });
