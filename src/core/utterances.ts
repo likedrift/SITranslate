@@ -8,19 +8,20 @@ export const UTTERANCE_CHUNK_CHARS=36;
 export const UTTERANCE_TAIL_CHARS=12;
 export const UTTERANCE_TAIL_HOLD_MS=850;
 export const UTTERANCE_ITEM_LIMIT=32;
-export const PARAGRAPH_CHUNK_CHARS=92;
-const PARAGRAPH_TAIL_CHARS=72,PARAGRAPH_TAIL_HOLD_MS=2800;
-export const CLAUSE_STITCH_HOLD_MS=1100;
-const CLOSED_CONTINUATION_MS=250;
-export const MAX_THOUGHT_CHARS=96;
-export const MAX_THOUGHT_SPAN_MS=4200;
-export const THOUGHT_SOFT_MS=2400;
+export const PARAGRAPH_CHUNK_CHARS=44;
+const PARAGRAPH_TAIL_CHARS=22,PARAGRAPH_TAIL_HOLD_MS=750;
+export const CLAUSE_STITCH_HOLD_MS=600;
+const CLOSED_CONTINUATION_MS=180;
+export const MAX_THOUGHT_CHARS=48;
+export const MAX_THOUGHT_SPAN_MS=1500;
+export const THOUGHT_SOFT_MS=1000;
 
 const POLITE_END=/(?:です|ます|でした|ました|ません(?:でした)?|でしょう|ましょう|ください)(?:か|よね|ね|よ)?$/;
 const NEXT_SENTENCE=/^\s*(?:次は|次に|続いて|それでは|では次|じゃあ|ところで|ちなみに|改めて|皆さん|みなさん|今日は|本日は|明日は|今から)/;
 const CLAUSE_END=/(?:けれども?|けど|から|ので)$/;
 const QUOTE_FOLLOW=/^\s*(?:っ(?:て|$)|と(?:$|言|い[うっわ]|聞|思|答|書|話|呼|伝|教|叫|感じ|申|おっしゃ))/;
 const UNFINISHED_AUXILIARY=/(?:では|じゃ|なくては|ないと|なければ|かもしれ|(?:では|じゃ)ありま?|(?:し|き|り)たく)$/;
+const NEGATED_DESIRE=/(?:し|き|り)たく(?:な(?:い|く|かった)|ありません(?:でした)?)/g;
 // Do not separate an auxiliary from its negation or the quoted clause it modifies.
 const LINKED_PHRASE=/(?:わけ)?(?:では|じゃ)(?:ありません(?:でした)?|な(?:い|く|かった))|(?:なければ|なくては|ないと)(?:いけ|なら)(?:ない|ません)|ないで(?:ください|ほしい)|かもしれ(?:ない|ません)|ませんでした|(?:です|ます|でした|ました)(?:けれども?|けど|[かよねが])|[「『][^」』]{1,24}[」』](?:(?:って|と)[言聞思答叫い][ぁ-ん]{0,6})?/g;
 const DANGLE_PARTICLES=/[のをにがはとでへやも]$/;
@@ -31,11 +32,11 @@ function charWeight(c:string){return c.charCodeAt(0)<128?0.5:1;}
 function weightedLength(chars:string[],from=0,to=chars.length){
   let sum=0;for(let i=from;i<to;i++)sum+=charWeight(chars[i]);return sum;
 }
-function safeCut(chars:string[],start:number,cut:number,minWeighted:number){
+function safeCut(chars:string[],start:number,cut:number,minWeighted:number,phrases=LINKED_PHRASE){
   if(cut===chars.length)return cut;
   const from=Math.max(start,cut-32),left=chars.slice(from,cut).join('');
   const window=left+chars.slice(cut,cut+32).join('');
-  for(const match of window.matchAll(LINKED_PHRASE)){
+  for(const match of window.matchAll(phrases)){
     if(match.index>=left.length||match.index+match[0].length<=left.length)continue;
     const boundary=from+Array.from(left.slice(0,match.index)).length;
     if(weightedLength(chars,start,boundary)>=minWeighted)return boundary;
@@ -76,12 +77,45 @@ function streamingTailReady(text:string){
     !UNFINISHED_AUXILIARY.test(text)&&!/(?:[「『][^」』]*|[」』](?:っ(?:て)?|と)?)$/.test(text);
 }
 
-// A length limit alone must never turn an unfinished ASR snapshot into a sentence.
+// Return the outermost unmatched opener, in code points like the ASR cut offsets.
+function openQuoteAt(chars:string[],start=0,end=chars.length){
+  const closers:string[]=[];
+  let opening=-1;
+  for(let i=start;i<end;i++){
+    const c=chars[i];
+    if(c==='「'||c==='『'||c==='“'){
+      if(!closers.length)opening=i;
+      closers.push(c==='「'?'」':c==='『'?'』':'”');
+    }else if(c===closers.at(-1))closers.pop();
+  }
+  return closers.length?opening:-1;
+}
+
+// The smaller paragraph limit can fall inside a long quote or a word near the start.
+function paragraphBoundary(chars:string[],start:number,cut:number){
+  const opening=openQuoteAt(chars,start,cut);
+  if(opening>=0)cut=opening;
+  if(cut<chars.length&&LATIN_WORD.test(chars[cut])){
+    while(cut>start&&LATIN_WORD.test(chars[cut-1]))cut--;
+  }
+  // Check separately since したくない can overlap ないといけない.
+  return safeCut(chars,start,cut,18,NEGATED_DESIRE);
+}
+
+// Prefer a clause boundary. Only a full chunk may force a punctuation-free cut.
 function paragraphCut(chars:string[],start:number){
   let end=start,weight=0;
   while(end<chars.length&&weight+charWeight(chars[end])<=PARAGRAPH_CHUNK_CHARS)weight+=charWeight(chars[end++]);
   if(weight<=PARAGRAPH_TAIL_CHARS)return -1;
-  const cut=findNaturalBreak(chars,start,end,36);
+  let cut=findNaturalBreak(chars,start,end,14);
+  if(cut<0&&(weight>=PARAGRAPH_CHUNK_CHARS||end<chars.length)){
+    cut=trimIncompleteTail(chars,start,end,18);
+    // When the snapshot ends at the limit, safeCut may have no lookahead yet.
+    const aux=chars.slice(Math.max(start,end-8),end).join('').match(UNFINISHED_AUXILIARY);
+    if(aux)cut=Math.min(cut,end-aux[0].length);
+  }
+  if(cut<=start)return -1;
+  cut=paragraphBoundary(chars,start,cut);
   return cut>start&&hasWords(chars.slice(start,cut).join(''))?cut:-1;
 }
 
@@ -173,6 +207,10 @@ export class Utterances {
         const boundary=findNaturalBreak(chars,start,end,16);
         if(boundary>start)end=boundary;
         else end=trimIncompleteTail(chars,start,end,24);
+        if(paragraph){
+          const safe=paragraphBoundary(chars,start,end);
+          if(safe>start)end=safe;
+        }
         complete=true;
       }
       chunks.push({text:chars.slice(start,end).join('').trim(),complete,end});start=end;
@@ -330,18 +368,24 @@ function alignBoundariesBanded(a:string[],b:string[],head:number,n:number,m:numb
   }
   return positions;
 }
-const OPEN_ENDING=/(?:[、，,；;：:—–-]|て|で|けど|けれど|だけど|から|ので|のに|たり|ながら|し|ば|たら|なら|について|に関して|[はがをにへとやも]|고|며|는데|은데|지만|아서|어서|니까|\b(?:and|but|or|so|because|since|although|while|when|if|that|which|who|where|to|for|of|with|about))$/i;
-// ASR often omits the full stop, or mistakes a pause after a topic particle for one.
-// Restrict unpunctuated releases to recognisable endings, not any final た / る / か.
+const DANGLING_JAPANESE=/(?:について|に関して|[はがをにへとやも])$/;
+const DANGLING_ENGLISH=/\b(?:and|but|or|so|because|since|although|while|when|if|that|which|who|where|to|for|of|with|about|the|a|an)$/i;
 const SPOKEN_END=/(?:こんにちは|こんばんは|おはよう|ありがとう|さよ(?:う)?なら|おやすみ|お疲れ(?:様|さま)|初めまして|はじめまして|またね|待って|やめて|頑張って|よろしく|だよね|だね|だよ|だな|でしょ|なんだ|(?:[るたいすうんの]|まで)かな|ない|なかった|[るたいよ]ね|[るたい]よ|(?:わ|分)かった|よかった|聞こえる|見える|聞かれた|[言思]った|と思う|してる|できた|終わった)$/;
 const SHORT_REPLY=/^(?:はい|いいえ|ええ|うん|ううん|よし|もしもし|大丈夫|本当|ほんと|なんで|どうして|どうしよう|どうする|なるほど|了解|すごい|やばい|ただいま|おかえり)$/;
 export function isThoughtIncomplete(text:string){
+  const chars=Array.from(text.trim());
+  if(openQuoteAt(chars)>=0)return true;
   const end=text.trimEnd().replace(/[」』）】”’"')]+$/u,'').trimEnd();
-  if(/[？?][!?！？…。]*$/.test(end))return false;
-  const stem=end.replace(/[。！？!?….]+$/u,'').trimEnd();
+  const stem=end.replace(/[。！？!?….、，,；;：:—–-]+$/u,'').trimEnd();
   const spoken=stem.replace(/[ー〜～]+$/u,'');
   if(POLITE_END.test(spoken)||SPOKEN_END.test(spoken)||SHORT_REPLY.test(spoken))return false;
-  return stem===end||OPEN_ENDING.test(stem)||UNFINISHED_AUXILIARY.test(stem);
+  if(UNFINISHED_AUXILIARY.test(spoken)||DANGLING_ENGLISH.test(stem))return true;
+  // A topic particle can end a real question (次は？), even though ASR also inserts false stops.
+  if(/[？?][!?！？…。]*$/.test(end))return false;
+  if(DANGLING_JAPANESE.test(spoken))return true;
+  // 降って、 is a verb at a clause break. A quoted 「…」って still needs its reporting verb.
+  if(/って$/.test(spoken)&&(!/[、，,]$/.test(end)||/[」』”]って$/.test(spoken)))return true;
+  return stem===end&&weightedLength(chars)<6;
 }
 export function joinSpokenClauses(left:string,right:string){
   const a=left.trimEnd(),b=right.trimStart();
@@ -367,20 +411,19 @@ export class SemanticThoughtBuffer {
     return this.speaking!==undefined&&this.speaking.itemId!==pieceItemId(this.parts[0])&&
       (this.speaking.order===undefined||this.speaking.order>this.parts[0].order);
   }
+  private incomplete(){
+    return isThoughtIncomplete(this.parts.at(-1)!.text)||
+      this.parts.length>1&&openQuoteAt(Array.from(joinPieceText(this.parts)))>=0;
+  }
   private closedContinuation(last:SpeechPiece){
     if(!this.speaking?.active||!this.continuing()||this.speaking.itemId!==pieceItemId(last)||!last.final||
        !/[。！？!?]$/.test(last.text)||!this.parts.some(p=>/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(p.text))||
-       isThoughtIncomplete(last.text))return false;
+       this.incomplete())return false;
     // The ASR may retract fixed words without moving the consumed boundary.
     // Require the latest fixed text, never a draft, to still contain this exact ending.
     const fixed=this.speaking.stableText;
     if(fixed!==undefined&&(!last.sourceEnd||fixed.slice(last.sourceEnd-last.text.length,last.sourceEnd)!==last.text))return false;
-    let depth=0;
-    for(const part of this.parts)for(const c of part.text){
-      if(/[「『“]/.test(c))depth++;
-      else if(depth&&/[」』”]/.test(c))depth--;
-    }
-    return depth===0;
+    return true;
   }
   nextFlushAt(){
     if(!this.parts.length)return;
@@ -412,7 +455,7 @@ export class SemanticThoughtBuffer {
     }
     if(event?.final){
       // A later final can overtake an earlier ASR preview. That old preview
-      // must not hold the following question until the 4.2 s absolute limit.
+      // must not hold the following question until the absolute limit.
       if(this.speaking?.itemId===event.itemId||
         (event.order!==undefined&&this.speaking?.order!==undefined&&event.order>this.speaking.order))this.speaking=undefined;
     }else if(event&&(event.active||this.speaking?.itemId===event.itemId))this.speaking=event;
@@ -424,7 +467,7 @@ export class SemanticThoughtBuffer {
       if(prior<0&&previous&&piece.order>this.parts[0].order&&piece.order<previous.order){
         this.parts.splice(this.parts.findIndex(p=>p.order>piece.order),0,piece);
       }else if(prior<0){
-        if(previous&&(piece.order<=previous.order||!isThoughtIncomplete(previous.text)))ready.push(...this.flush());
+        if(previous&&(piece.order<=previous.order||!this.incomplete()))ready.push(...this.flush());
         this.parts.push(piece);
       }
       // Re-check the cap on revisions without restarting the absolute span.
@@ -443,14 +486,15 @@ export class SemanticThoughtBuffer {
         this.parts=tail;
         weight=weightedLength(Array.from(joinPieceText(this.parts)));
       }
-      if((prior<0&&!piece.final)||weight>=MAX_THOUGHT_CHARS||!this.continuing()&&!isThoughtIncomplete(this.parts.at(-1)!.text)){
+      const timedCut=prior<0&&!piece.final;
+      if(weight>=MAX_THOUGHT_CHARS||(timedCut||!this.continuing())&&!this.incomplete()){
         ready.push(...this.flush());
       }
     }
     const last=this.parts.at(-1);
     if(last&&this.closedContinuation(last))this.closedSince??=now;
     else this.closedSince=undefined;
-    if(last&&((event?.final&&!this.continuing()&&!isThoughtIncomplete(last.text))||now>=this.nextFlushAt()!))ready.push(...this.flush());
+    if(last&&((event?.final&&!this.continuing()&&!this.incomplete())||now>=this.nextFlushAt()!))ready.push(...this.flush());
     return ready;
   }
 }

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {Utterances,UTTERANCE_CHUNK_CHARS,UTTERANCE_TAIL_HOLD_MS,type SpeechPiece} from '../src/core/utterances.ts';
+import {Utterances,UTTERANCE_CHUNK_CHARS,UTTERANCE_TAIL_HOLD_MS,PARAGRAPH_CHUNK_CHARS,type SpeechPiece} from '../src/core/utterances.ts';
 
 const texts=(pieces:SpeechPiece[])=>pieces.map(p=>p.text);
 const prefix='今日は新しいゲームについて紹介します';
@@ -115,7 +115,7 @@ test('stable unpunctuated Japanese needs a clear following sentence before early
 
 test('length limits keep Japanese negatives and continuations together',()=>{
   for(const mode of ['streaming','paragraph'] as const){
-    const limit=mode==='streaming'?36:92,u=new Utterances(mode);
+    const limit=mode==='streaming'?UTTERANCE_CHUNK_CHARS:PARAGRAPH_CHUNK_CHARS,u=new Utterances(mode);
     for(const phrase of ['ではありません','じゃない','ませんでした','ないでください','ないといけない','なければならない','かもしれない','ですけど','「本当？」って聞かれた']){
       for(let cut=1;cut<phrase.length;cut++){
         const text='話'.repeat(limit-cut)+phrase+'続きです。';

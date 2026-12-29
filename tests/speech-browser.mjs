@@ -6,7 +6,7 @@ import {mkdir,cp,readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {mockASR} from './fixtures/mock-asr.mjs';
 const results=[],requests=[],prompts=[],streamTimings=[];let translationDelay=0,glossaryPromptAt=Number.POSITIVE_INFINITY;
-const opening='新しいモデルについては',continuation='実は社内でも議論が続いていて、まず一部のユーザーに試してもらってから公開時期を調整する予定です。';
+const opening='新しいモデルについては',continuation='社内で議論中で、一部の利用者の意見を聞いてから公開時期を決めます。';
 const paragraph='关于新模型，公司内部一直在讨论。我们准备先邀请一部分用户试用，听听他们的意见，再根据反馈调整发布计划，确保大家都能顺利使用新功能。';
 const longSource='長い字幕を最後のページまで表示できるかどうか確認します。';
 // Handwritten references test transport, scheduling and display, not the model's fluency.
@@ -17,7 +17,10 @@ const japaneseReplay=new Map([
   ['来られますか？','能来吗？'],
   ['まだ決まっていません','还没定。'],
   ['次回の配信は土曜日です。','下次直播在周六。'],
-  ['来週の土曜日は。東京から。生配信します。','下周六我会在东京直播。']
+  ['来週の土曜日は。東京の会場に。集合です。','下周六在东京的会场集合。'],
+  ['昨日は雨が降って、','昨天下雨了，'],
+  ['友達と映画を見た','我和朋友一起看了电影。'],
+  ['今日は時間がないので','今天时间不够，']
 ]);
 const replayMetrics={};
 const translatedText=text=>text===opening+continuation?paragraph:text===longSource?'这是一段正在生成的中文字幕。'.repeat(7)+'末页新字':text==='皆さん、こんにちは。'?'大家好。':text==='閲読一。'?'第一句字幕需要保留足够的时间才能看完。':text==='閲読二。'?'第二句字幕已经到达，前一句也应该可以回看。':text==='検証失敗。'?'需要撤回的临时译文':text.startsWith('検証')?'译：'+text:'这是直播中文字幕。';
@@ -167,7 +170,7 @@ try{
       final('check',audio);
       await until(async()=>(await rpc('speech:status')).lastTranslation===japaneseReplay.get(audio));
       const trace=(await rpc('speech:diagnostics')).rows[0];
-      assert.ok(trace.commitMs<1000,'A complete Japanese question must not wait for the 1100 ms clause timer');
+      assert.ok(trace.commitMs<600,'A complete Japanese question must not wait for the 600 ms clause timer');
       replayMetrics.finalToQueueMs=trace.commitMs;
       translationDelay=700;
       fixed('date',oldDay,'えーと');
@@ -221,14 +224,14 @@ try{
       const before=requests.length;
       const fixed=(item_id,text,stash='')=>mock.emit({type:'conversation.item.input_audio_transcription.text',item_id,text,stash});
       const final=(item_id,transcript)=>mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id,transcript});
-      const first='次回の配信は土曜日です。',second='来週の土曜日は。東京から。生配信します。';
+      const first='次回の配信は土曜日です。',second='来週の土曜日は。東京の会場に。集合です。';
       final('topic','次回の配信は');
       fixed('reply','','金曜日です。');
       fixed('reply','土曜日です。','未確認の続き');
       await until(async()=>(await captionCard())?.target===japaneseReplay.get(first));
       final('reply','土曜日です。');
-      fixed('correction','来週の金曜日は。東京から。');
-      fixed('correction','来週の土曜日は。東京から。');
+      fixed('correction','来週の金曜日は。東京の会場に。');
+      fixed('correction','来週の土曜日は。東京の会場に。');
       final('correction',second);
       await until(async()=>(await captionCard())?.target===japaneseReplay.get(second));
       assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),[first,second]);
@@ -243,7 +246,7 @@ try{
   });
   await step('Default sentence mode stitches a Japanese breath into one request and shows a four-line paragraph with an unlabelled predecessor',async()=>{
     assert.equal((await rpc('caption:get')).readingMode,'sentence');
-    assert.equal(await popup.locator('#caption-reading option[value=sentence]').textContent(),'成段顺译（整句直出 · 推荐）');
+    assert.equal(await popup.locator('#caption-reading option[value=sentence]').textContent(),'分句快译（整句直出 · 推荐）');
     await activate();await rpc('speech:start');
     await until(async()=>(await captionCard())?.target==='大家好。');
     const short=await captionCard();
@@ -251,10 +254,11 @@ try{
     const before=requests.length;
     mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'thought-start',transcript:opening});
     await until(async()=>(await rpc('speech:status')).lastSource===opening);
-    await new Promise(r=>setTimeout(r,600));
-    mock.emit({type:'conversation.item.input_audio_transcription.text',item_id:'thought-end',text:'',stash:'実は社内でも'});
-    await until(async()=>(await rpc('speech:status')).lastSource==='実は社内でも');
-    await new Promise(r=>setTimeout(r,700));
+    await new Promise(r=>setTimeout(r,200));
+    mock.emit({type:'conversation.item.input_audio_transcription.text',item_id:'thought-end',text:'',stash:'社内で議論中'});
+    await until(async()=>(await rpc('speech:status')).lastSource==='社内で議論中');
+    // The draft crosses the 600 ms silence deadline but cannot be sent to the model.
+    await new Promise(r=>setTimeout(r,550));
     assert.equal(requests.length,before);
     mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'thought-end',transcript:continuation});
     await until(async()=>(await captionCard())?.target===paragraph);
@@ -265,6 +269,30 @@ try{
     assert.deepEqual(requests.slice(before).map(blocks=>blocks[0].segments[0].text),[opening+continuation]);
     assert.equal(requests.at(-1)[0].context,'皆さん、こんにちは。 => 大家好。');
     await rpc('speech:stop');
+  });
+  await step('Sentence mode immediately queues clauses and unpunctuated finals with bilingual context and two history lines',async()=>{
+    await activate();await rpc('speech:start');
+    try{
+      await until(async()=>(await captionCard())?.target==='大家好。');
+      await rpc('speech:diagnostics-clear');
+      const before=requests.length,lines=['昨日は雨が降って、','友達と映画を見た','今日は時間がないので'];
+      const turns=['皆さん、こんにちは。 => 大家好。'];
+      for(const [index,line] of lines.entries()){
+        mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'clause-'+index,transcript:line});
+        let card;
+        await until(async()=>(card=await captionCard())?.target===japaneseReplay.get(line));
+        assert.equal(card.source,line);
+        assert.equal(card.previous,index?japaneseReplay.get(lines[index-1]):'大家好。');
+        if(index===2)assert.equal(card.older,japaneseReplay.get(lines[0]));
+        assert.equal(requests[before+index][0].context,turns.join('\n'));
+        turns.push(line+' => '+japaneseReplay.get(line));
+      }
+      assert.deepEqual(requests.slice(before).flatMap(blocks=>blocks.flatMap(b=>b.segments.map(s=>s.text))),lines);
+      const {rows}=await rpc('speech:diagnostics');
+      assert.equal(rows.length,lines.length);
+      assert.ok(rows.every(row=>row.commitMs<600),'Confirmed clauses must bypass the 600 ms silence timer');
+      console.log('Clause final-to-queue ms (fixture):',rows.map(row=>row.commitMs));
+    }finally{await rpc('speech:stop');}
   });
   await step('A realtime timed prefix is translated once and the final cumulative snapshot sends only new words',async()=>{
     await rpc('caption:save',{patch:{readingMode:'balanced'}});

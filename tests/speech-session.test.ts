@@ -23,7 +23,7 @@ function activeSession(){
 }
 
 describe('live translation session',{concurrency:1},()=>{
-  test('a confirmed Japanese reply dispatches once after 250 ms, regardless of drafts or a late final',async()=>{
+  test('a confirmed Japanese reply dispatches once after 180 ms, regardless of drafts or a late final',async()=>{
     const seen:string[]=[],jobs:Promise<unknown>[]=[];
     installChrome(activeSession(),{},[]);
     const clock=installClock(1_700_000_000_000);
@@ -36,7 +36,7 @@ describe('live translation session',{concurrency:1},()=>{
       clock.advance(300);
       assert.deepEqual(seen,[]);
       await speech.route({...transcript('b','土曜日です。'),final:false,preview:'未確認の続き'},offscreen);
-      clock.advance(249);
+      clock.advance(179);
       assert.deepEqual(seen,[]);
       clock.advance(1);await drain(jobs);
       assert.deepEqual(seen,['次回の配信は土曜日です。']);
@@ -54,12 +54,12 @@ describe('live translation session',{concurrency:1},()=>{
       const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
         onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async()=>{})});
       const send=(text:string,final=false)=>speech.route({...transcript('date',text),final,beginMs:100,endMs:final?2400:1500},offscreen);
-      await send('来週の金曜日は。東京から。');
+      await send('来週の金曜日は。東京の会場に。');
       clock.advance(200);
-      await send('来週の土曜日は。東京から。');
+      await send('来週の土曜日は。東京の会場に。');
       assert.deepEqual(seen,[],'a correction alone must not send the still-incomplete sentence');
       clock.advance(200);
-      const final='来週の土曜日は。東京から。生配信します。';
+      const final='来週の土曜日は。東京の会場に。集合です。';
       await send(final,true);await drain(jobs);
       assert.deepEqual(seen,[final]);
       assert.deepEqual(entries.map(e=>[e.startMs,e.endMs]),[[100,2400]]);
@@ -173,7 +173,7 @@ describe('live translation session',{concurrency:1},()=>{
         await drain([]);
       };
       await send('a','新しいモデルについては',{beginMs:150,endMs:1300});
-      clock.advance(600);await send('b','',{final:false,preview:'仮の草稿'});
+      clock.advance(400);await send('b','',{final:false,preview:'仮の草稿'});
       clock.advance(1050);assert.equal(seen.length,0);
       await send('b','実は社内でも議論が続いています。',{beginMs:1900,endMs:2900,sourceEndAt:clock.now()-30});
       const joined='新しいモデルについては実は社内でも議論が続いています。';
@@ -182,7 +182,7 @@ describe('live translation session',{concurrency:1},()=>{
       assert.equal(captions.at(-1)?.sourceEndAt,clock.now()-30);
       await send('c','本当？');assert.equal(seen[1].blocks[0].context,joined+' => 译文1');
       await send('d','はい。');assert.equal(seen[2].blocks[0].context,'');
-      await send('e','静かな間');clock.advance(1099);assert.equal(seen.length,3);
+      await send('e','静かな間');clock.advance(599);assert.equal(seen.length,3);
       clock.advance(1);await drain([]);assert.equal(seen[3].blocks[0].segments[0].text,'静かな間');
       await send('f','途中で');switchMode('balanced');await drain([]);
       assert.equal(seen[4].blocks[0].segments[0].text,'途中で');
