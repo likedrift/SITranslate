@@ -13,9 +13,9 @@ const captionCSS=`
   padding:2px 10px;border-radius:6px;background:var(--caption-bg);backdrop-filter:var(--caption-blur)}
 .caption .content{display:flex;flex-direction:column;gap:4px;min-width:0}
 .caption :is(.prev-line,.source,.target){paint-order:stroke fill;-webkit-text-stroke:var(--caption-stroke);text-shadow:var(--caption-shadow)}
-.caption :is(.prev-line,.source){font-size:var(--source-size);font-weight:var(--source-weight);color:var(--source-color)}
-.caption .prev-line{opacity:.84;font-size:.84em;font-weight:500}
-.caption .source .draft{opacity:.62}
+.caption :is(.prev-line,.source){font-size:var(--source-size);font-weight:var(--source-weight);color:var(--source-color);opacity:1}
+.caption .prev-line{opacity:.88;font-size:.84em;font-weight:500}
+.caption .source .draft{opacity:.86}
 .caption :is(.source,.target):has(> .line-chip:empty){display:none}
 .caption[data-order=target-first] .source{order:1}
 .caption[data-bg-shape=bar],.caption[data-bg-shape=fit] .surface{

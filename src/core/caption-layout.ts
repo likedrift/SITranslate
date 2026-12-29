@@ -26,7 +26,7 @@ export const CAPTION_APPEARANCE_KEYS=[
 type ResolvedCaption=CaptionLayout & Required<Pick<CaptionLayout,typeof CAPTION_APPEARANCE_KEYS[number]|'style'|'readingMode'>>;
 export const DEFAULT_CAPTION:ResolvedCaption={
   fontSize:22,width:68,opacity:.78,mode:'video',locked:false,showOriginal:true,readingMode:'sentence',style:'glass',
-  fontFamily:'system',customFont:'',sourceScale:.78,fontWeight:600,textColor:'#f8fafc',sourceColor:'#d4d9e2',
+  fontFamily:'system',customFont:'',sourceScale:.84,fontWeight:600,textColor:'#ffffff',sourceColor:'#f1f5f9',
   textEdge:'outline',edgeColor:'#000000',bgShape:'fit',bgColor:'#101114',bilingualOrder:'source-first',textAlign:'center',lineHeight:1.48
 };
 export const CAPTION_FONT_MIN=14,CAPTION_FONT_MAX=48;

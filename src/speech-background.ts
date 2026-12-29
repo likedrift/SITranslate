@@ -310,11 +310,6 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         await caption({source:head.item.text,translation,order:head.item.order,late,pieceId:head.item.id,version:head.version,traceId:head.traceId,sourceEndAt:head.item.sourceEndAt});
         await persist();
       }
-      // Seamless 0ms handoff: if the next pipelined job already has streamed text buffered, flush it to screen immediately.
-      if(utterances.mode==='streaming'&&run===epoch&&state.state==='active'&&inflightJobs[0]&&!inflightJobs[0].settled&&inflightJobs[0].latestPartial&&jobUnchanged(inflightJobs[0])&&inflightJobs[0].item.order>=shownOrder){
-        const nextHead=inflightJobs[0];
-        void caption({source:nextHead.item.text,translation:nextHead.latestPartial,pieceId:nextHead.item.id,version:nextHead.version,traceId:nextHead.traceId,sourceEndAt:nextHead.item.sourceEndAt,partial:true});
-      }
     }finally{
       if(run===epoch){
         draining=false;pruneVersions();
@@ -385,14 +380,7 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
     try{
       let result=await deps.translate({kind:'subtitle',taskId:`subtitle-live-${sessionId}`,requestId:job.version,profileId:config.profileId,target:config.target,blocks:[{id:'live',context:reqContext,segments:[{id:'live',text:job.item.text}]}],...(speechGlossary?{glossary:speechGlossary}:{})},tabId,{
         start:streaming=>{job.networkAt=Date.now();note({schedulerMs:job.networkAt-job.started,streaming});},
-        token:()=>note({firstTokenMs:Date.now()-job.networkAt}),
-        text:utterances.mode==='paragraph'?undefined:text=>{
-          if(utterances.mode!=='streaming'||job.item.order<shownOrder||!valid())return;
-          if(isLiveContextLeak(job.item.text,text,reqContext,config.target))return;
-          if(!job.firstTextAt){job.firstTextAt=Date.now();note({firstTextMs:job.firstTextAt-job.networkAt});}
-          job.latestPartial=text;
-          if(isHead())void caption({source:job.item.text,translation:text,pieceId:job.item.id,version:job.version,traceId:job.traceId,sourceEndAt:job.item.sourceEndAt,partial:true});
-        }
+        token:()=>note({firstTokenMs:Date.now()-job.networkAt})
       },controller);
       if(run!==epoch||controller.signal.aborted||job.settled||state.state!=='active')return;
       if(valid()&&isLiveContextLeak(job.item.text,result.segments[0].text,reqContext,config.target)){

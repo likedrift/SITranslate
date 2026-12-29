@@ -28,14 +28,14 @@ function harness(){
 
 test('seek cancels pending text, rejects old recognition and errors, resumes once with the original config',async()=>{
   const h=harness();await h.event('speech:transcript','old',{itemId:'one',text:'移動前の文章。',final:true});
-  assert.equal(h.requests.length,1);h.requests[0].observer.text('旧字幕');
+  assert.equal(h.requests.length,1);assert.equal(h.requests[0].observer.text,undefined);h.requests[0].observer.token?.();
   await h.seek('begin');const state=await h.status();assert.equal(state.state,'connecting');assert.equal(state.lastTranslation,'');assert.notEqual(state.recognitionId,'old');assert.equal(h.closed,0);
   assert.equal(h.requests[0].controller.signal.aborted,true);
   await h.event('speech:ready',state.recognitionId);assert.equal((await h.status()).state,'connecting');
   await h.seek('begin');assert.equal(h.commands.filter(m=>m.action==='suspend').length,1);
   await h.event('speech:transcript','old',{itemId:'late',text:'古い結果。',final:true});await h.event('speech:ready','old');await h.event('speech:failed','old');
   assert.equal((await h.status()).state,'connecting');assert.equal(h.requests.length,1);
-  const resetAt=h.captions.length;h.requests[0].observer.text('迟到增量');h.requests[0].resolve({segments:[{id:'live',text:'迟到结果'}],cached:false,usage:{input:0,output:0,estimatedCost:0}});await flush();
+  const resetAt=h.captions.length;h.requests[0].observer.text?.('迟到增量');h.requests[0].resolve({segments:[{id:'live',text:'迟到结果'}],cached:false,usage:{input:0,output:0,estimatedCost:0}});await flush();
   assert.ok(!h.captions.slice(resetAt).some(m=>m.translation));
   await h.seek('end');await h.seek('end');assert.equal(h.commands.filter(m=>m.action==='resume').length,1);
   await h.event('speech:ready',state.recognitionId);await h.event('speech:transcript',state.recognitionId,{itemId:'one',text:'移動後の文章。',final:true});

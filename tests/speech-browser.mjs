@@ -448,12 +448,19 @@ try{
     assert.ok(streamTimings.at(-1).doneAt);
     await rpc('speech:stop');await rpc('cache:clear');
   });
-  await step('Real translation SSE paints an increasing caption before the final response and records first-text / first-paint timings',async()=>{
+  await step('Live mode keeps SSE transport, streams ASR source text, and paints only complete whole-line translations',async()=>{
     await rpc('caption:save',{patch:{readingMode:'live'}});
-    const settings=await rpc('settings:get');settings.profiles[0].stream=true;await rpc('settings:save',{settings});await until(async()=>await popup.locator('#speech-stream-warning').isHidden());const speech=await rpc('speech:settings-get');await rpc('speech:settings-save',{settings:{...speech,model:'qwen-audio-3.1-asr-flash-streaming'}});await rpc('speech:diagnostics-clear');await activate();await page.bringToFront();await rpc('speech:start');
-    await until(async()=>(await captionTexts()).includes('大家'));assert.equal((await rpc('speech:status')).completed,0);assert.ok(!(await captionTexts()).join('\n').includes('must-not-show-reasoning'));assert.ok(!streamTimings.at(-1).doneAt);
-    await until(async()=>(await captionTexts()).includes('大家好。'));assert.equal((await rpc('speech:status')).completed,0);assert.ok(!streamTimings.at(-1).doneAt,'The final few characters must flush during a pause before the response ends');
-    await until(async()=>(await rpc('speech:status')).completed===1);await until(async()=>(await rpc('speech:diagnostics')).metrics.firstPaintMs?.samples>0);const d=await rpc('speech:diagnostics'),row=d.rows[0];assert.ok(row.firstTextMs<row.translationMs-500);assert.ok(row.firstPaintMs<row.translationMs);assert.equal(row.streaming,true);
+    const settings=await rpc('settings:get');settings.profiles[0].stream=true;await rpc('settings:save',{settings});await until(async()=>await popup.locator('#speech-stream-warning').isHidden());const speech=await rpc('speech:settings-get');await rpc('speech:settings-save',{settings:{...speech,model:'qwen-audio-3.1-asr-flash-streaming'}});await rpc('speech:diagnostics-clear');await activate();await page.bringToFront();
+    const count=streamTimings.length;
+    await rpc('speech:start');
+    await until(()=>streamTimings.length>count&&streamTimings.at(-1).firstAt);
+    await new Promise(r=>setTimeout(r,350));
+    assert.equal(streamTimings.at(-1).doneAt,0);
+    assert.equal((await captionCard()).target,'','Live mode must not render partial streamed translations');
+    assert.ok(!(await captionTexts()).join('\n').includes('must-not-show-reasoning'));
+    await until(async()=>(await rpc('speech:status')).completed===1&&(await captionCard())?.target==='大家好。');
+    assert.ok(streamTimings.at(-1).doneAt);
+    await until(async()=>(await rpc('speech:diagnostics')).metrics.firstPaintMs?.samples>0);const d=await rpc('speech:diagnostics'),row=d.rows[0];assert.equal(row.streaming,true);
     await writeFile('artifacts/live-latency.json',JSON.stringify({fixture:'local mock ASR and chunked text API; not real service latency',diagnostics:d,streamTimings},null,2));
   });
   await step('Reading controls preserve the current sentence while new translations arrive and allow reviewing the previous caption',async()=>{
@@ -463,7 +470,7 @@ try{
     assert.ok((await captionTexts()).includes(translatedText('閲読一。')));assert.ok(!(await captionTexts()).includes(translatedText('閲読二。')));await captionClick('回到最新');await until(async()=>(await captionTexts()).includes(translatedText('閲読二。')));assert.equal((await captionCard()).previous,translatedText('閲読一。'));await captionClick('上一条译文');assert.ok((await captionTexts()).includes(translatedText('閲読一。')));await page.screenshot({path:'artifacts/live-reading-controls.png'});await captionClick('回到最新');
     const d=await rpc('speech:diagnostics');assert.ok(d.metrics.asrMs?.samples>0);assert.ok(d.metrics.displayWaitMs?.samples>0);assert.equal(await page.evaluate(()=>globalThis.pageClicks),0);
   });
-  await step('Balanced mode protects reading time while live mode follows the growing last page before SSE completes',async()=>{
+  await step('Balanced mode protects reading time while live mode switches immediately once a translation finishes',async()=>{
     await rpc('caption:save',{patch:{readingMode:'balanced'}});await rpc('cache:clear');
     const done=(await rpc('speech:status')).completed;
     mock.emitStreaming({sentence_id:40,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:longSource});
@@ -472,35 +479,42 @@ try{
     assert.ok((await captionTexts()).includes(translatedText('閲読二。')));
     assert.ok((await captionTexts()).includes('閲読二。'),'the original stays paired with the held translation');
     assert.ok(!(await captionTexts()).includes(longSource),'balanced mode must not show the next source early');
+    await until(async()=>(await rpc('speech:status')).completed>done);
     await until(async()=>(await captionTexts()).some(t=>t.includes('正在生成的中文字幕')));
     assert.equal((await captionCard()).previous,translatedText('閲読二。'));
-    await until(async()=>(await rpc('speech:status')).completed>done);
-    // Live mode exposes the growing streamed last page immediately before SSE completion.
+    // Live mode keeps streaming original preview while still rendering the completed translation as a whole line.
     await rpc('caption:save',{patch:{readingMode:'live'}});await rpc('cache:clear');
     const liveDone=(await rpc('speech:status')).completed;
+    const beforeStream=streamTimings.length;
     mock.emitStreaming({sentence_id:401,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:longSource});
-    await until(async()=>(await captionTexts()).some(t=>t.endsWith('末页新字')));
-    assert.equal((await rpc('speech:status')).completed,liveDone);assert.ok(!streamTimings.at(-1).doneAt);
+    await until(()=>streamTimings.length>beforeStream&&streamTimings.at(-1).firstAt);
+    await new Promise(r=>setTimeout(r,200));
+    assert.equal((await rpc('speech:status')).completed,liveDone);
+    assert.ok(!(await captionTexts()).some(t=>t.includes('末页新字')),'live mode must wait for the full translation instead of painting partial fragments');
     await until(async()=>(await rpc('speech:status')).completed>liveDone);
-    // Restore the predecessor expected by the subsequent withdrawal test.
+    await until(async()=>(await captionTexts()).some(t=>t.includes('正在生成的中文字幕')));
+    // Restore the predecessor expected by the subsequent error-retention test.
     mock.emitStreaming({sentence_id:41,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'閲読二。'});
     await until(async()=>(await captionTexts()).includes(translatedText('閲読二。')));
   });
-  await step('A rejected streamed translation is withdrawn and the previous completed subtitle remains readable',async()=>{
-    await rpc('caption:save',{patch:{readingMode:'live'}});mock.emitStreaming({sentence_id:42,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証失敗。'});await until(async()=>(await captionTexts()).some(t=>t.includes('需要撤回')));await until(async()=>(await rpc('speech:status')).message.includes('文字翻译失败'));await until(async()=>!(await captionTexts()).some(t=>t.includes('需要撤回')));assert.ok((await captionTexts()).includes(translatedText('閲読二。')));assert.ok((await rpc('speech:diagnostics')).rows.some(r=>r.outcome==='failed'));
+  await step('A failed translation never flashes partial output and leaves the previous completed subtitle readable',async()=>{
+    await rpc('caption:save',{patch:{readingMode:'live'}});mock.emitStreaming({sentence_id:42,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証失敗。'});await until(async()=>(await rpc('speech:status')).message.includes('文字翻译失败'));assert.ok(!(await captionTexts()).some(t=>t.includes('需要撤回')));assert.ok((await captionTexts()).includes(translatedText('閲読二。')));assert.ok((await rpc('speech:diagnostics')).rows.some(r=>r.outcome==='failed'));
   });
-  await step('Worker restart withdraws an interrupted provisional caption and new streamed subtitles can still display',async()=>{
-    mock.emitStreaming({sentence_id:24,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証中断。'});await until(async()=>(await captionTexts()).some(t=>t.includes('译：検証')));
+  await step('Worker restart cancels an in-flight translation cleanly and new subtitles still display',async()=>{
+    const beforeStream=streamTimings.length;
+    mock.emitStreaming({sentence_id:24,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証中断。'});await until(()=>streamTimings.length>beforeStream&&streamTimings.at(-1).firstAt);
     const cdp=await context.newCDPSession(ui),versions=new Map();cdp.on('ServiceWorker.workerVersionUpdated',e=>{for(const v of e.versions)versions.set(v.versionId,v);});await cdp.send('ServiceWorker.enable');await until(()=>[...versions.values()].some(v=>v.scriptURL===worker.url()));const version=[...versions.values()].find(v=>v.scriptURL===worker.url()),backgroundUrl=worker.url();await cdp.send('ServiceWorker.stopWorker',{versionId:version.versionId});await rpc('speech:status');worker=context.serviceWorkers().find(w=>w.url()===backgroundUrl)??worker;
     mock.emitStreaming({sentence_id:25,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証復帰。'});await until(async()=>(await rpc('speech:status')).lastTranslation===translatedText('検証復帰。')&&(await captionTexts()).includes(translatedText('検証復帰。')));await cdp.detach();
   });
-  await step('ASR reconnect cancels provisional text so an unfinished caption cannot block all later subtitles',async()=>{
-    mock.emitStreaming({sentence_id:26,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証再接続。'});await until(async()=>(await captionTexts()).some(t=>t.includes('译：検証再')));const started=mock.stats.streamingStarts;mock.disconnect();await until(()=>mock.stats.streamingStarts>started);await until(async()=>(await rpc('speech:status')).lastTranslation==='大家好。'&&(await captionTexts()).includes('大家好。'));assert.ok(!(await captionTexts()).some(t=>t.includes('再接続')));assert.ok((await rpc('speech:diagnostics')).rows.some(r=>r.outcome==='cancelled'));
+  await step('ASR reconnect cancels in-flight translation so an interrupted request cannot block later subtitles',async()=>{
+    const beforeStream=streamTimings.length;
+    mock.emitStreaming({sentence_id:26,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証再接続。'});await until(()=>streamTimings.length>beforeStream&&streamTimings.at(-1).firstAt);const started=mock.stats.streamingStarts;mock.disconnect();await until(()=>mock.stats.streamingStarts>started);await until(async()=>(await rpc('speech:status')).lastTranslation==='大家好。'&&(await captionTexts()).includes('大家好。'));assert.ok(!(await captionTexts()).some(t=>t.includes('再接続')));assert.ok((await rpc('speech:diagnostics')).rows.some(r=>r.outcome==='cancelled'));
   });
-  await step('Local diagnostic export omits all text, audio, credentials and URLs; stopping cancels unfinished streamed captions',async()=>{
+  await step('Local diagnostic export omits all text, audio, credentials and URLs; stopping cancels in-flight translations',async()=>{
     await activate();await popup.reload();await popup.locator('#speech-diagnostics summary').click();await until(async()=>(await popup.locator('#speech-diagnostics-text').textContent()).includes('P50'));const download=popup.waitForEvent('download');await popup.locator('#speech-diagnostics-export').click();const file=await download;await file.saveAs('artifacts/exported-latency.json');const raw=await readFile('artifacts/exported-latency.json','utf8');for(const secret of ['test-speech-key','test-text-key',origin,'皆さん','第一句字幕','sourceEndAt','山田太郎','apiKey','dashscope'])assert.ok(!raw.includes(secret),'Diagnostic leak: '+secret);
     const exported=JSON.parse(raw);assert.equal(typeof exported.outcomes?.completed,'number');assert.equal(exported.settings?.language,'ja');assert.equal(exported.settings?.textStream,true);assert.equal(exported.settings?.readingMode,'live');assert.equal(exported.settings?.terms,true);assert.equal(exported.policy?.skipAfterMs,12000);assert.equal(exported.policy?.silenceDurationMs,600);
-    await activate();await page.bringToFront();mock.emitStreaming({sentence_id:23,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証停止。'});await until(async()=>(await captionTexts()).some(t=>t.includes('译：検')));await rpc('speech:stop');await new Promise(r=>setTimeout(r,1300));assert.equal(await page.locator('[data-si-owned=video]').count(),0);assert.ok(streamTimings.some(t=>t.cancelled));await rpc('speech:diagnostics-clear');assert.equal((await rpc('speech:diagnostics')).samples,0);
+    const beforeStream=streamTimings.length;
+    await activate();await page.bringToFront();mock.emitStreaming({sentence_id:23,begin_time:0,end_time:mock.stats.audioMs,sentence_end:true,text:'検証停止。'});await until(()=>streamTimings.length>beforeStream&&streamTimings.at(-1).firstAt);await rpc('speech:stop');await new Promise(r=>setTimeout(r,1300));assert.equal(await page.locator('[data-si-owned=video]').count(),0);assert.ok(streamTimings.some(t=>t.cancelled));await rpc('speech:diagnostics-clear');assert.equal((await rpc('speech:diagnostics')).samples,0);
   });
   await step('YouTube controls start/stop authorized audio, restore state on reload and cannot control another tab',async()=>{
     // This suite supplies an invocation grant via the isolated allowlist. browser.mjs separately tests the ungranted path.

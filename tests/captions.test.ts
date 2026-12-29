@@ -78,6 +78,9 @@ test('Presentation matrix preserves linear opacity, edges and typography indepen
       assert.equal(p.textShadow==='none',textEdge==='none');
     }
   assert.equal(computeCaptionPresentation({...legacyLayout,fontWeight:400}).sourceWeight,400);
+  assert.equal(computeCaptionPresentation({...legacyLayout,fontWeight:600}).sourceWeight,500);
+  assert.equal(DEFAULT_CAPTION.sourceColor,'#f1f5f9');
+  assert.equal(DEFAULT_CAPTION.sourceScale,.84);
 });
 test('WCAG contrast uses linearized sRGB, worst-case composition and an outline estimate on transparent video',()=>{
   const white={...legacyLayout,textColor:'#ffffff',bgColor:'#000000',opacity:1};

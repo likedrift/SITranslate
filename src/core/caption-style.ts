@@ -17,11 +17,11 @@ export function resolveCaptionFontFamily({fontFamily='system',customFont}:Captio
 
 export const CAPTION_PRESETS:{id:string;name:string;description:string;patch:Partial<CaptionLayout>}[]=[
   {id:'cinema-glass',name:'通透磨砂',description:'默认 · 轻磨砂与细描边',patch:{
-    style:'glass',bgShape:'fit',bgColor:'#101114',opacity:.78,textColor:'#f8fafc',sourceColor:'#d4d9e2',textEdge:'outline',edgeColor:'#000000',fontFamily:'system',fontWeight:600,sourceScale:.78,lineHeight:1.48}},
+    style:'glass',bgShape:'fit',bgColor:'#101114',opacity:.78,textColor:'#ffffff',sourceColor:'#f1f5f9',textEdge:'outline',edgeColor:'#000000',fontFamily:'system',fontWeight:600,sourceScale:.84,lineHeight:1.48}},
   {id:'netflix-outline',name:'无框描边',description:'影院风 · 金黄字幕与深色重描边',patch:{
-    style:'minimal',bgShape:'fit',textColor:'#ffd54f',sourceColor:'#f8fafc',textEdge:'heavy-outline',edgeColor:'#000000',fontFamily:'sans',fontWeight:700,sourceScale:.78,lineHeight:1.45}},
+    style:'minimal',bgShape:'fit',textColor:'#ffd54f',sourceColor:'#ffffff',textEdge:'heavy-outline',edgeColor:'#000000',fontFamily:'sans',fontWeight:700,sourceScale:.84,lineHeight:1.45}},
   {id:'youtube-classic',name:'经典黑底',description:'逐行 · 每行文字独立铺底',patch:{
-    style:'solid',bgShape:'line',bgColor:'#000000',opacity:.84,textColor:'#ffffff',sourceColor:'#d1d5db',textEdge:'shadow',edgeColor:'#000000',fontFamily:'sans',fontWeight:600,sourceScale:.8,lineHeight:1.5}},
+    style:'solid',bgShape:'line',bgColor:'#000000',opacity:.84,textColor:'#ffffff',sourceColor:'#f3f4f6',textEdge:'shadow',edgeColor:'#000000',fontFamily:'sans',fontWeight:600,sourceScale:.84,lineHeight:1.5}},
   {id:'bilingual-focus',name:'双语分色',description:'学习 · 浅蓝原文与白色译文',patch:{
     style:'solid',bgShape:'fit',bgColor:'#0f172a',opacity:.86,textColor:'#ffffff',sourceColor:'#93c5fd',textEdge:'outline',edgeColor:'#020617',fontFamily:'system',fontWeight:600,sourceScale:.86,lineHeight:1.52}},
   {id:'high-contrast',name:'高对比',description:'无障碍 · 黑色通栏与亮黄粗体',patch:{
@@ -31,7 +31,7 @@ export function matchCaptionPreset(layout:CaptionLayout){
   const current=resolveCaption(layout);
   return CAPTION_PRESETS.find(({patch})=>Object.entries(patch).every(([key,value])=>current[key as keyof CaptionLayout]===value))?.id;
 }
-export const CAPTION_TEXT_COLORS=['#ffffff','#f8fafc','#ffd54f','#fde68a','#93c5fd','#6ee7b7','#f9a8d4','#111827'];
+export const CAPTION_TEXT_COLORS=['#ffffff','#f1f5f9','#ffd54f','#fde68a','#93c5fd','#6ee7b7','#f9a8d4','#111827'];
 export const CAPTION_BG_COLORS=['#000000','#101114','#0f172a','#1c1917','#06281e','#f8fafc'];
 export const CAPTION_EDGE_COLORS=['#000000','#0f172a','#ffffff','#1f2937'];
 
@@ -66,7 +66,7 @@ export function computeCaptionPresentation(layout:CaptionLayout){
   const blur=Math.round(18*(1-op**3));
   const border=light?'0,0,0':'255,255,255';
   return {
-    fontFamily:resolveCaptionFontFamily(s),fontSizePx:fontSize,fontWeight,sourceWeight:Math.max(400,fontWeight-200),
+    fontFamily:resolveCaptionFontFamily(s),fontSizePx:fontSize,fontWeight,sourceWeight:fontWeight>=600?500:400,
     sourceScale,lineHeight,textColor,sourceColor,edgeColor,textEdge,...edgeEffect(textEdge,edgeColor),
     background:minimal?'transparent':`rgba(${channels.join(',')},${op})`,
     backdropFilter:glass&&blur>0?`blur(${blur}px) saturate(1.15)`:'none',

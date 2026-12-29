@@ -826,7 +826,7 @@ describe('live translation session',{concurrency:1},()=>{
     assert.equal(finalStatus.lastTranslation,'接下来的话题。');
     assert.equal(captions.some(m=>typeof m.translation==='string'&&m.translation.includes('大阪城大厅')),false);
   });
-  test('2-way ordered pipeline prefetches next sentence concurrently, preserves strict on-screen order, and hands off buffered partials with zero gap',async()=>{
+  test('2-way ordered pipeline prefetches next sentence concurrently, preserves strict on-screen order, and emits only completed translations',async()=>{
     const captions:Record<string,unknown>[]=[],jobs:Promise<unknown>[]=[],seen:string[]=[];
     installChrome(activeSession(),speechLocal(),captions);
     const gate1=deferred(),gate2=deferred();
@@ -851,22 +851,21 @@ describe('live translation session',{concurrency:1},()=>{
       await speech.route(transcript('p1','第一句。'),offscreen);
       await speech.route(transcript('p2','第二句。'),offscreen);
       for(let i=0;i<10;i++)await Promise.resolve();
-      // Both sentences must launch concurrently in the 2-way pipeline.
+      // Both sentences must launch concurrently in the 2-way pipeline without streaming partial translations.
       assert.deepEqual(seen,['第一句。','第二句。']);
-      // Sentence 2 partial must NOT overtake Sentence 1 on screen while Sentence 1 is head.
-      assert.equal(captions.some(m=>m.translation==='第二提前'),false);
-      assert.equal(captions.some(m=>m.translation==='第一'&&m.partial===true),true);
-      // Finish Sentence 1 -> Sentence 2's already-buffered partial flushes immediately before gate2 resolves!
+      assert.equal(captions.some(m=>m.partial===true),false);
+      // Finish Sentence 1 -> only Sentence 1 commits; Sentence 2 stays buffered until complete.
       gate1.resolve();
       for(let i=0;i<20;i++)await Promise.resolve();
       const finalsBeforeGate2=captions.filter(m=>typeof m.translation==='string'&&!m.partial&&!m.preview);
       assert.deepEqual(finalsBeforeGate2.map(m=>m.translation),['第一句译文。']);
-      assert.equal(captions.some(m=>m.translation==='第二提前'&&m.partial===true),true,'Buffered partial of slot #2 must hand off immediately on head completion');
+      assert.equal(captions.some(m=>m.partial===true),false);
       // Complete Sentence 2 cleanly in order.
       gate2.resolve();
       await drain(jobs);
       const allFinals=captions.filter(m=>typeof m.translation==='string'&&!m.partial&&!m.preview).map(m=>m.translation);
       assert.deepEqual(allFinals,['第一句译文。','第二句译文。']);
+      assert.equal(captions.some(m=>m.partial===true),false);
     }finally{gate1.resolve();gate2.resolve();}
   });
   test('ASR intermediate preview forwards fixed prefix, live draft suffix, and itemId immediately without waiting for translation',async()=>{

@@ -26,9 +26,8 @@ function boot(){
   const ytTracker=new YouTubeCaptionTracker(),nativeText=new NativeCaptionText();
   let liveSession='',livePreviewAt=0,endedSession='',restartHint='',ending=false,restartTimer:ReturnType<typeof setTimeout>|undefined;
   let recognitionId:string|undefined,resyncing=false,seekPaused=false,seekTimer:ReturnType<typeof setTimeout>|undefined;
-  const reader=new LiveReader(),pacer=new SmoothTextPacer(),sourcePacer=new SmoothTextPacer(),settledPaced=new Set<string>();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',olderLine:HTMLDivElement|undefined,previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
+  const reader=new LiveReader(),sourcePacer=new SmoothTextPacer();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',olderLine:HTMLDivElement|undefined,previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
   const reducedMotion=()=>typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
-  function markSettled(key:string){settledPaced.add(key);if(settledPaced.size>32)settledPaced.delete(settledPaced.values().next().value!);}
   function stopSmoothLoop(){if(smoothFrame){cancelAnimationFrame(smoothFrame);smoothFrame=0;}}
   // Keep the slow player/idle poll. Only wake separately for a queued final.
   let switchTimer:ReturnType<typeof setTimeout>|undefined,switchAt:number|undefined;
@@ -43,11 +42,10 @@ function boot(){
     },Math.max(0,at-Date.now()));
   }
   function ensureSmoothLoop(){
-    if(smoothFrame||(!pacer.hasPending()&&!sourcePacer.hasPending()))return;
+    if(smoothFrame||!sourcePacer.hasPending())return;
     smoothFrame=requestAnimationFrame(()=>{
       smoothFrame=0;
       if(!host||!translated)return;
-      // render() advances each pacer once, after applying the latest text.
       render();
     });
   }
@@ -102,7 +100,7 @@ function boot(){
     timelineRequest?.abort();timelineRequest=undefined;
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
-    reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();clearPreview();olderLine=previousLine=undefined;liveTools=undefined;paintScheduled.clear();visibleTraces.clear();planCache=undefined;
+    reader.reset();sourcePacer.reset();stopSmoothLoop();painted.clear();clearPreview();olderLine=previousLine=undefined;liveTools=undefined;paintScheduled.clear();visibleTraces.clear();planCache=undefined;
     cancel();if(timer)clearInterval(timer);if(loadingTimer)clearTimeout(loadingTimer);timer=undefined;loadingTimer=undefined;
     for(const dispose of disposers.splice(0))dispose();
     if(track&&originalMode&&track.mode==='hidden')track.mode=originalMode;
@@ -257,7 +255,7 @@ function boot(){
     armRestartHint(liveInterruptHint(cause));void rpc({type:'speech:stop',sessionId,cause}).catch(()=>{});
   }
   function clearPreview(){livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';livePreviewAt=0;}
-  function resetLiveText(){reader.reset();pacer.reset();sourcePacer.reset();settledPaced.clear();stopSmoothLoop();painted.clear();paintScheduled.clear();visibleTraces.clear();planCache=undefined;clearPreview();entries.clear();current=[];pageKey='';render();}
+  function resetLiveText(){reader.reset();sourcePacer.reset();stopSmoothLoop();painted.clear();paintScheduled.clear();visibleTraces.clear();planCache=undefined;clearPreview();entries.clear();current=[];pageKey='';render();}
   function setText(node:Element,text:string){
     if(node.textContent!==text)node.textContent=text;
   }
@@ -302,37 +300,26 @@ function boot(){
     // Balanced mode can preview before the first caption, then keeps the pair together.
     const useLiveSource=Boolean(liveSession&&!sentenceMode&&(readingMode==='live'||!active)&&
       !reader.paused&&layout.showOriginal&&livePreview&&now-livePreviewAt<LIVE_IDLE_MS);
-    if(liveSession&&host.hidden&&!active&&!useLiveSource&&!reader.dropped.length&&!pacer.hasPending()&&!sourcePacer.hasPending())return;
+    if(liveSession&&host.hidden&&!active&&!useLiveSource&&!reader.dropped.length&&!sourcePacer.hasPending())return;
     const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined;
     const source=liveSession?(useLiveSource?livePreview:active?.source??''):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
     let texts='';
     let liveSourceText='';
     const nowPerf=performance.now();
-    if(liveSession&&sentenceMode){
+    if(liveSession){
+      // Translations always appear as complete whole lines; only the ASR source track may stream live.
       texts=active?.text??'';
-      if(pacer.currentKey||sourcePacer.currentKey){pacer.reset();sourcePacer.reset();stopSmoothLoop();}
-    }else if(liveSession){
-      if(active){
-        const pacerKey=`live:${active.id}:${active.version}`;
-        // A final that was queued behind the previous sentence must appear in
-        // full. Only continue pacing a stream the viewer was already reading.
-        const snap=reducedMotion()||reader.paused||(active.final&&(!active.streamed||settledPaced.has(pacerKey)||pacer.currentKey!==pacerKey));
-        texts=pacer.setTarget(pacerKey,active.text,nowPerf,{snap,urgent:reader.pending>0});
-        if(pacer.hasPending())texts=pacer.step(nowPerf).text;
-        if(active.final&&!pacer.hasPending())markSettled(pacerKey);
-      }else{pacer.reset();}
       if(useLiveSource){
         const srcKey=`src:${livePreviewItem||'live'}`;
         liveSourceText=sourcePacer.setTarget(srcKey,livePreview,nowPerf,{snap:reducedMotion(),urgent:true});
         if(sourcePacer.hasPending())liveSourceText=sourcePacer.step(nowPerf).text;
       }else{sourcePacer.reset();}
-      if(pacer.hasPending()||sourcePacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
+      if(sourcePacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
     }else{
-      pacer.reset();sourcePacer.reset();stopSmoothLoop();
+      sourcePacer.reset();stopSmoothLoop();
       texts=ytDisplay?ytDisplay.translation:current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
     }
-    const isStreamingActive=Boolean(liveSession&&!sentenceMode&&active&&(!active.final||pacer.hasPending()));
-    if(translated.dataset.streaming!==String(isStreamingActive))translated.dataset.streaming=String(isStreamingActive);
+    if(translated.dataset.streaming!=='false')translated.dataset.streaming='false';
     if(drag&&drag.full!==!!full)finishGesture(true);
     host.style.width=`${bounds.width}px`;card.style.minHeight=bounds.height?`${Math.min(bounds.height,bounds.areaHeight)}px`:'';applyCardAppearance();card.classList.toggle('locked',layout.locked);card.classList.toggle('moving',!!drag?.moved);card.tabIndex=layout.locked?-1:0;
     if(quickOriginalBtn)quickOriginalBtn.setAttribute('aria-pressed',String(layout.showOriginal));
@@ -656,10 +643,11 @@ function boot(){
         respond(true);return;
       }
       if(m.failed){reader.withdraw(String(m.pieceId??'live'),String(m.version??''),Date.now());render();respond(true);return;}
-      const now=Date.now(),mode=layout.readingMode??'sentence',before=reader.currentId;
-      reader.receive({late:m.late===true,order:m.order,id:String(m.pieceId??'live'),version:String(m.version??''),source:String(m.source??'').slice(0,2000),text:String(m.translation??'').slice(0,6000),final:!m.partial,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:now},now,mode);
-      if(!m.partial)status.completed++;
-      if(!m.partial||mode!=='sentence'||before!==reader.currentId||reader.dropped.length)render();
+      if(m.partial){respond(true);return;}
+      const now=Date.now(),mode=layout.readingMode??'sentence';
+      reader.receive({late:m.late===true,order:m.order,id:String(m.pieceId??'live'),version:String(m.version??''),source:String(m.source??'').slice(0,2000),text:String(m.translation??'').slice(0,6000),final:true,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:now},now,mode);
+      status.completed++;
+      render();
       respond(true);return;
     }
     if(m.type==='video:stop'){stop();respond(status);return;}
