@@ -335,6 +335,156 @@ try{
     await until(async()=>{const cdp=await context.newCDPSession(page);try{return (await cdp.send('Accessibility.getFullAXTree')).nodes.some(n=>n.name?.value==='译：'+expected);}finally{await cdp.detach();}});
     await page.keyboard.press('Escape');
   });
+  await step('Single-clicking blank space or dragging user-select:none areas in nested Shadow DOM never shows the button',async()=>{
+    const before=requests.length;
+    const target=page.locator('#shadow-inline-reply');
+    await target.scrollIntoViewIfNeeded();
+    const spanBox=await target.boundingBox();
+    // First create a real selection, then single-click blank area to the right of the comment.
+    await dragSelection('#shadow-sentence',1,8);await assertSelectionPosition('#shadow-sentence');
+    await page.mouse.click(spanBox.x+spanBox.width+80,spanBox.y+spanBox.height/2);
+    await new Promise(r=>setTimeout(r,200));
+    assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
+    // Repeated single-click on empty space inside nested Shadow DOM must remain quiet.
+    await page.mouse.click(spanBox.x+spanBox.width+120,spanBox.y+spanBox.height/2);
+    await new Promise(r=>setTimeout(r,200));
+    assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
+    // Dragging inside a user-select:none header (#user) must not overshoot into the comment text.
+    const userBox=await page.locator('#user').boundingBox();
+    await page.mouse.move(userBox.x+4,userBox.y+userBox.height/2);
+    await page.mouse.down();
+    await page.mouse.move(userBox.x+userBox.width-4,userBox.y+userBox.height/2,{steps:8});
+    await page.mouse.up();
+    await new Promise(r=>setTimeout(r,200));
+    assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
+    assert.equal(requests.length,before);
+  });
+  await step('Unchanged ranges on unselectable headers, ordinary clicks and secondary buttons never reopen a trigger',async()=>{
+    const before=requests.length,button=page.locator('[data-si-owned=panel]');
+    const quiet=async()=>{await page.waitForTimeout(160);assert.equal(await button.count(),0);};
+    const target=page.locator('#shadow-inline-reply'),box=await target.boundingBox();
+    await page.mouse.click(box.x+45,box.y+box.height/2,{clickCount:2});
+    await assertSelectionPosition('#shadow-inline-reply');
+    assert.equal((await page.evaluate(()=>getSelection().toString())).trim(),'grok');
+    await page.mouse.click(box.x+45,box.y+box.height/2,{button:'right'});
+    await quiet();
+    await dragSelection('#shadow-sentence',1,7);await assertSelectionPosition('#shadow-sentence');
+    const user=await page.locator('#user').boundingBox(),y=user.y+user.height/2;
+    await page.mouse.move(user.x+5,y);await page.mouse.down();await page.mouse.move(user.x+45,y,{steps:5});await page.mouse.up();
+    await quiet();
+    await page.mouse.click(user.x+5,y,{clickCount:2});await quiet();
+    // No animation frame between selecting and clicking elsewhere. The delayed
+    // selectionchange belongs to the previous range, not to the header click.
+    await target.evaluate(el=>{
+      getSelection().setBaseAndExtent(el.firstChild,0,el.firstChild,8);
+      const header=el.getRootNode().host.getRootNode().getElementById('user');
+      for(const type of ['pointerdown','pointerup'])header.dispatchEvent(new PointerEvent(type,
+        {pointerType:'mouse',pointerId:4,button:0,bubbles:true,composed:true,clientX:301,clientY:740}));
+    });
+    await quiet();
+    await dragSelection('#light',1,6);await assertSelectionPosition('#light');
+    await page.mouse.click(120,250);await quiet();
+    assert.equal(requests.length,before);
+  });
+  await step('Shift expansion, CSS select-all, stationary touch selection and cancelled touches respect the actual range',async()=>{
+    const before=requests.length,button=page.locator('[data-si-owned=panel]');
+    const target=page.locator('#shadow-inline-reply'),box=await target.boundingBox(),y=box.y+box.height/2;
+    await page.mouse.click(box.x+33,y);
+    await page.keyboard.down('Shift');await page.mouse.move(box.x+135,y);await page.mouse.down();
+    await page.keyboard.up('Shift');await page.mouse.up();
+    await assertSelectionPosition('#shadow-inline-reply');
+    const light=page.locator('#light');
+    await light.evaluate(el=>el.style.userSelect='all');
+    try{
+      await light.click();await assertSelectionPosition('#light');
+      assert.equal(await page.evaluate(()=>getSelection().toString()),'This is the selected sentence.');
+    }finally{await light.evaluate(el=>el.style.removeProperty('user-select'));}
+    // Emulate the selection established by the platform's long-press recognizer.
+    for(const cancel of [false,true]){
+      await page.keyboard.press('Escape');
+      await target.evaluate((el,cancel)=>{
+        const fire=type=>el.dispatchEvent(new PointerEvent(type,{bubbles:true,composed:true,
+          pointerType:'touch',pointerId:11,isPrimary:true,clientX:440,clientY:730,button:0}));
+        fire('pointerdown');
+        getSelection().setBaseAndExtent(el.firstChild,0,el.firstChild,cancel?3:8);
+        if(cancel)fire('pointercancel');
+        fire('pointerup');
+      },cancel);
+      if(cancel){await page.waitForTimeout(160);assert.equal(await button.count(),0);}
+      else await assertSelectionPosition('#shadow-inline-reply');
+    }
+    assert.equal(requests.length,before);
+  });
+  async function checkSelectionRequest(expected,before){
+    const trigger=page.locator('[data-si-owned=panel]');
+    await trigger.waitFor({timeout:4000});
+    assert.equal(requests.length,before);
+    const box=await trigger.boundingBox();
+    await page.mouse.click(box.x+17,box.y+17);
+    await until(()=>requests.length===before+1);
+    assert.equal(requests.at(-1).blocks[0].segments[0].text,expected);
+    await page.keyboard.press('Escape');
+  }
+  await step('Forward and backward drags across sibling roots include both endpoints and exclude hidden and unselected siblings',async()=>{
+    await page.evaluate(()=>{
+      getSelection().removeAllRanges();
+      const el=document.createElement('div');el.id='range-fixture';el.style='position:fixed;left:30px;top:90px';
+      document.body.append(el);
+      const root=el.attachShadow({mode:'open'});
+      root.innerHTML='<div id="first"></div><span style="user-select:none">skip</span><div id="second"></div><div>outside</div>';
+      root.querySelector('#first').attachShadow({mode:'open'}).innerHTML='<span id="part-a">First word</span><span style="display:none">secret</span>';
+      root.querySelector('#second').attachShadow({mode:'open'}).innerHTML='<span style="visibility:hidden">secret</span><span id="part-b">Second word</span>';
+    });
+    try{
+      const boundary=(selector,index)=>page.locator(selector).evaluate((el,i)=>{
+        const r=document.createRange();r.setStart(el.firstChild,i);r.collapse(true);
+        const rect=r.getBoundingClientRect();return [rect.left,rect.top+rect.height/2];
+      },index);
+      const a=await boundary('#part-a',6),b=await boundary('#part-b',6);
+      for(const [start,end] of [[a,b],[b,a]]){
+        await rpc('cache:clear');
+        await page.evaluate(()=>getSelection().removeAllRanges());
+        const before=requests.length;
+        await page.mouse.move(...start);await page.mouse.down();await page.mouse.move(...end,{steps:10});await page.mouse.up();
+        await checkSelectionRequest('word\nSecond',before);
+      }
+      // Exercise exact element boundaries, including a Text child at the
+      // exclusive end offset and an end immediately before an unselected sibling.
+      for(const offset of [0,1,2]){
+        const before=requests.length;
+        try{
+          await worker.evaluate(({tabId,offset})=>chrome.scripting.executeScript({target:{tabId},args:[offset],func:offset=>{
+            const root=document.querySelector('#range-fixture').shadowRoot;
+            const start=root.getElementById('first').shadowRoot.getElementById('part-a');
+            const end=root.getElementById('second').shadowRoot.getElementById('part-b');
+            end.innerHTML='<b>Boundary</b> tail';
+            globalThis.__savedComposedRanges=Selection.prototype.getComposedRanges;
+            Selection.prototype.getComposedRanges=()=>[new StaticRange({startContainer:start.firstChild,startOffset:2,endContainer:end,endOffset:offset})];
+            getSelection().setBaseAndExtent(start.firstChild,2,start.firstChild,10);
+            start.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,composed:true}));
+          }}),{tabId,offset});
+          await checkSelectionRequest(['rst word','rst word\nBoundary','rst word\nBoundary tail'][offset],before);
+        }finally{
+          await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{
+            Selection.prototype.getComposedRanges=globalThis.__savedComposedRanges;delete globalThis.__savedComposedRanges;
+          }}),tabId);
+        }
+      }
+    }finally{await page.locator('#range-fixture').evaluate(el=>el.remove());}
+  });
+  await step('Triple-click includes direct shadow text and assigned slots without hidden or fallback content',async()=>{
+    const before=requests.length;
+    await page.evaluate(()=>{
+      getSelection().removeAllRanges();
+      const host=document.querySelector('#comments').shadowRoot.lastElementChild.shadowRoot.querySelector('#rich');
+      host.innerHTML='<span id="assigned-word">slotted</span>';
+      host.shadowRoot.innerHTML='before <span style="display:none">private</span><slot>fallback</slot><span style="visibility:hidden">hidden</span> after';
+    });
+    try{
+      await page.locator('#assigned-word').click({clickCount:3});
+      await checkSelectionRequest('before slotted after',before);
+    }finally{await page.reload();await until(isInjected);}
+  });
   await step('Closing a loading selection allows another selection and cancelled late results do not reopen it',async()=>{
     const before=requests.length;delay=600;
     try{
@@ -358,7 +508,13 @@ try{
   await step('Legacy Chromium shadow selection, screen edges and nested scroll stay usable without sending text',async()=>{
     const before=requests.length;
     await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{globalThis.__savedComposedRanges=Selection.prototype.getComposedRanges;Selection.prototype.getComposedRanges=undefined;}}),tabId);
-    try{await dragSelection('#shadow-sentence',1,8);await assertSelectionPosition('#shadow-sentence');}
+    try{
+      await dragSelection('#shadow-sentence',1,8);await assertSelectionPosition('#shadow-sentence');
+      const reply=page.locator('#shadow-inline-reply');
+      await reply.click({clickCount:2});await assertSelectionPosition('#shadow-inline-reply');
+      await reply.click({clickCount:3});await page.waitForTimeout(170);
+      if(!await page.evaluate(()=>getSelection().toString().trim()))assert.equal(await page.locator('[data-si-owned=panel]').count(),0);
+    }
     finally{await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{Selection.prototype.getComposedRanges=globalThis.__savedComposedRanges;delete globalThis.__savedComposedRanges;}}),tabId);}
     await dragSelection('#edge');await until(async()=>await page.locator('[data-si-owned=panel]').count()===1);
     const edge=await page.locator('#edge').boundingBox(),button=await page.locator('[data-si-owned=panel]').boundingBox(),viewport=page.viewportSize();
@@ -368,6 +524,7 @@ try{
   });
   await step('Unavailable shadow geometry uses the current pointer, while editable shadow text and inputs stay excluded',async()=>{
     const before=requests.length;await page.keyboard.press('Escape');await page.locator('#closed').scrollIntoViewIfNeeded();
+    await page.locator('#closed').evaluate(host=>host.innerHTML='<span>Unrendered light DOM</span>');
     const closed=await page.locator('#closed').boundingBox(),from={x:closed.x+18.25,y:closed.y+14},to={x:closed.x+125.75,y:closed.y+14};
     await page.mouse.move(from.x,from.y);await page.mouse.down();await page.mouse.move(to.x,to.y,{steps:10});await page.mouse.up();
     await until(async()=>await page.locator('[data-si-owned=panel]').count()===1);

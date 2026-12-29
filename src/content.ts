@@ -603,78 +603,103 @@ function boot(){
     const rects=[...range.getClientRects()].filter(rect=>rect.width>0&&rect.height>0&&rect.bottom>0&&rect.top<innerHeight&&rect.right>0&&rect.left<innerWidth);
     return selectionBackward?rects[0]:rects.at(-1);
   }
-  function composedParent(node:Node):Node|null{
-    return node.parentNode??(node instanceof ShadowRoot?node.host:null);
+  function selectionElement(node:Node|null|undefined){
+    if(node instanceof Element)return node;
+    if(node instanceof ShadowRoot)return node.host;
+    return node?.parentElement??(node?.parentNode instanceof ShadowRoot?node.parentNode.host:undefined);
   }
-  function hostInside(descendantRoot:Node,ancestorRoot:Node){
-    let cur=descendantRoot;
-    while(cur instanceof ShadowRoot){
-      const host=cur.host;
-      if(host.getRootNode()===ancestorRoot)return host;
-      cur=host.getRootNode();
-    }
-  }
-  // Chromium returns empty Selection.toString() and collapsed per-root ranges when
-  // a double/triple-click selection crosses an open ShadowRoot boundary (e.g. Bilibili comments).
+  // A selection spanning open roots can have an empty *or partial* native string.
+  // Follow the rendered children only between the two exposed boundary points.
   function composedRangeText(composed:StaticRange){
-    const skipSelector='script,style,noscript,template,[hidden],[aria-hidden="true"],[data-si-owned]';
-    const skipEl=(el:Element)=>el.matches(skipSelector)||getComputedStyle(el).userSelect==='none';
-    const nextNode=(node:Node,enter:boolean):Node|null=>{
-      if(enter&&node instanceof Element&&!skipEl(node)){
-        const root=node.shadowRoot?.mode==='open'?node.shadowRoot:null;
-        if(root?.firstChild)return root.firstChild;
-        if(node.firstChild)return node.firstChild;
-      }else if(enter&&node instanceof ShadowRoot&&node.firstChild){
-        return node.firstChild;
-      }
-      let cur:Node|null=node;
-      while(cur){
-        if(cur.nextSibling)return cur.nextSibling;
-        cur=composedParent(cur);
+    const skip='script,style,noscript,template,[hidden],[aria-hidden="true"],'+selectionBlocked;
+    const assigned=new Map<HTMLSlotElement,Node[]>();
+    function slotNodes(slot:HTMLSlotElement){
+      if(!assigned.has(slot))assigned.set(slot,slot.assignedNodes());
+      return assigned.get(slot)!;
+    }
+    function parent(node:Node):Node|null{
+      if((node instanceof Element||node instanceof Text)&&node.assignedSlot)return node.assignedSlot;
+      return node instanceof ShadowRoot?node.host:node.parentNode;
+    }
+    function path(node:Node){
+      const nodes:Node[]=[];
+      for(let n:Node|null=node;n;n=parent(n))nodes.push(n);
+      return nodes;
+    }
+    let {startContainer:start,startOffset:from,endContainer:end,endOffset:to}=composed;
+    const left=path(start),right=path(end);
+    let bound:Node|undefined;
+    while(left.length&&left.at(-1)===right.at(-1)){bound=left.pop();right.pop();}
+    if(!bound)return;
+    // Chromium can report slotted endpoints in DOM order instead of visual order.
+    const a=left.at(-1),b=right.at(-1);
+    if(a&&b&&start instanceof Text&&end instanceof Text){
+      const siblings=bound instanceof HTMLSlotElement?slotNodes(bound):[];
+      const reversed=siblings.length?siblings.indexOf(a)>siblings.indexOf(b):
+        a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_PRECEDING;
+      if(reversed){[start,end]=[end,start];[from,to]=[to,from];selectionBackward=!selectionBackward;}
+    }
+    const stop=end instanceof Text||to===0?end:end.childNodes[to]??end;
+    const after=stop===end&&!(end instanceof Text)&&to>0;
+    const endPath=new Set(path(stop));
+    let reached=false;
+    function next(node:Node):Node|null{
+      for(let n:Node|null=node;n;n=parent(n)){
+        if(after&&n===stop){reached=true;return null;}
+        if(n===bound)return null;
+        const slot:HTMLSlotElement|null=(n instanceof Element||n instanceof Text)?n.assignedSlot:null;
+        if(slot){
+          const children=slotNodes(slot),sibling=children[children.indexOf(n)+1];
+          if(sibling)return sibling;
+        }else if(n.nextSibling)return n.nextSibling;
       }
       return null;
-    };
-    const startNode=composed.startContainer instanceof Text||composed.startOffset===0
-      ?composed.startContainer
-      :composed.startOffset<composed.startContainer.childNodes.length
-        ?composed.startContainer.childNodes[composed.startOffset]
-        :nextNode(composed.startContainer,false);
-    const endStop=composed.endContainer instanceof Text
-      ?{node:composed.endContainer as Node|null,before:false}
-      :composed.endOffset===0
-        ?{node:composed.endContainer as Node|null,before:true}
-        :composed.endOffset<composed.endContainer.childNodes.length
-          ?{node:composed.endContainer.childNodes[composed.endOffset] as Node|null,before:true}
-          :{node:nextNode(composed.endContainer,false),before:true};
-    let cur:Node|null=startNode,out='';
-    for(let steps=0;cur&&steps<2048&&out.length<5200;steps++){
-      if(cur===endStop.node){
-        if(!endStop.before&&cur instanceof Text){
-          const from=cur===composed.startContainer?composed.startOffset:0;
-          out+=cur.data.slice(from,composed.endOffset);
-        }
-        break;
-      }
-      if(cur instanceof Text){
-        const parent=cur.parentElement;
-        if(parent&&!isBlocked(parent,skipSelector)&&getComputedStyle(parent).userSelect!=='none'){
-          out+=cur===composed.startContainer?cur.data.slice(composed.startOffset):cur.data;
-        }
-        cur=nextNode(cur,false);
-      }else{
-        cur=nextNode(cur,true);
-      }
     }
-    return out.trim();
-  }
-  function intraRootRange(set:(range:Range)=>void,requireText=true){
-    try{
-      const range=document.createRange();
-      set(range);
-      if(!range.collapsed&&(!requireText||range.toString().trim())&&selectionRect(range))return range;
-    }catch{}
+    let cur:Node|null=start instanceof Text||from===0?start:start.childNodes[from]??next(start);
+    let text='',lineBreak=false,first:Range|undefined,last:Range|undefined;
+    for(let steps=0;cur&&steps<2048;steps++){
+      if(cur===stop&&!after&&!(end instanceof Text)){reached=true;break;}
+      if(cur instanceof Text){
+        const element=selectionElement(cur),lo=cur===start?from:0,hi=cur===end?to:cur.length;
+        if(hi>lo&&element&&!isBlocked(element,skip)){
+          const style=getComputedStyle(element);
+          if(style.userSelect!=='none'&&style.visibility==='visible'){
+            const part=document.createRange();
+            part.setStart(cur,lo);part.setEnd(cur,hi);
+            if(part.getClientRects().length){
+              if(lineBreak&&text)text+='\n';
+              lineBreak=false;
+              const value=cur.data.slice(lo,hi);
+              text+=value;
+              if(value.trim()){first??=part;last=part;}
+            }
+          }
+        }
+        if(cur===end){reached=true;break;}
+        cur=next(cur);
+      }else if(cur instanceof Element){
+        const style=getComputedStyle(cur);
+        if(cur.matches(skip)||style.userSelect==='none'||style.display==='none'){
+          if(endPath.has(cur)){reached=true;break;}
+          cur=next(cur);
+          continue;
+        }
+        if(cur.tagName==='BR'||style.display==='block')lineBreak=true;
+        const child:Node|null|undefined=cur instanceof HTMLSlotElement?slotNodes(cur)[0]:cur.shadowRoot;
+        cur=child??cur.firstChild??next(cur);
+      }else cur=(cur instanceof ShadowRoot?cur.firstChild:null)??next(cur);
+      if(text.length>5000)break;
+    }
+    // An unreachable endpoint or an exhausted walk must never produce a
+    // seemingly valid substring. Oversize text only reaches the size warning.
+    text=text.trim();
+    if((!reached&&text.length<=5000)||!first||!last)return;
+    return {text,range:selectionBackward?first:last,start:first.startContainer,end:last.endContainer};
   }
   function readSelection(selection:Selection){
+    // Chromium's getComposedRanges rescopes a collapsed Caret inside an unpassed open ShadowRoot
+    // to [before host, after host] with collapsed=false. Reject non-Range selections up front.
+    if(selection.type!=='Range')return;
     // Discover only roots on the interaction/selection path, never scan the page for shadow trees.
     for(const node of [selection.anchorNode,selection.focusNode]){
       let root=node?.getRootNode();while(root instanceof ShadowRoot&&root.mode==='open'){if(!selectionRoots.includes(root))selectionRoots.push(root);root=root.host.getRootNode();}
@@ -689,58 +714,55 @@ function boot(){
     let range:Range|undefined;
     let text=selection.toString().trim();
     if(composed){
-      const startRoot=composed.startContainer.getRootNode(),endRoot=composed.endContainer.getRootNode();
-      if(startRoot===endRoot){
-        range=intraRootRange(r=>{r.setStart(composed!.startContainer,composed!.startOffset);r.setEnd(composed!.endContainer,composed!.endOffset);});
-        if(!text)text=range?.toString().trim()||composedRangeText(composed);
-      }else{
-        if(!text)text=composedRangeText(composed);
-        const hostInEnd=hostInside(startRoot,endRoot),hostInStart=hostInside(endRoot,startRoot);
-        const startPart=intraRootRange(r=>{
-          r.setStart(composed!.startContainer,composed!.startOffset);
-          if(hostInStart)r.setEndBefore(hostInStart);else r.setEnd(startRoot,startRoot.childNodes.length);
-        });
-        const endPart=composed.endOffset>0||!hostInEnd?intraRootRange(r=>{
-          if(hostInEnd)r.setStartAfter(hostInEnd);else r.setStart(endRoot,0);
-          r.setEnd(composed!.endContainer,composed!.endOffset);
-        }):undefined;
-        range=selectionBackward?(startPart??endPart):(endPart??startPart);
+      const {startContainer:start,startOffset:from,endContainer:end,endOffset:to}=composed;
+      const crossRoot=start.getRootNode()!==end.getRootNode();
+      // Inaccessible roots are exposed as one host. Neither its light DOM nor
+      // its parent paragraph represents the actual text selected inside it.
+      const hostOnly=start===end&&to===from+1&&start.childNodes[from] instanceof Element&&
+        selection.rangeCount&&selection.getRangeAt(0).collapsed;
+      if(hostOnly)return text?{text,range:undefined,start:start.childNodes[from],end:undefined}:undefined;
+      if(crossRoot||!text||(selectionRoots.length&&start!==end)){
+        return composedRangeText(composed);
       }
-    }
-    if(!range){
+      range=document.createRange();
+      range.setStart(start,from);range.setEnd(end,to);
+    }else{
       // Chromium before getComposedRanges exposes the actual range through the open root.
       for(const root of selectionRoots){
         const local=(root as ShadowRoot&{getSelection?:()=>Selection|null}).getSelection?.();
-        if(local?.rangeCount){const candidate=local.getRangeAt(0);if(!candidate.collapsed&&candidate.toString().trim()){
-          selectionBackward=local.direction==='backward'||(local.focusNode===candidate.startContainer&&local.focusOffset===candidate.startOffset);
-          range=candidate.cloneRange();if(!text)text=range.toString().trim();break;
-        }}
+        if(!local?.rangeCount)continue;
+        const candidate=local.getRangeAt(0);
+        if(candidate.collapsed)continue;
+        selectionBackward=local.direction==='backward'||(local.focusNode===candidate.startContainer&&local.focusOffset===candidate.startOffset);
+        if(!text)return composedRangeText(candidate);
+        range=candidate.cloneRange();break;
       }
     }
-    if(!range&&selection.rangeCount){
+    if(!composed&&!range&&selection.rangeCount){
       const candidate=selection.getRangeAt(0);
-      if(!candidate.collapsed&&candidate.toString().trim()){range=candidate.cloneRange();if(!text)text=range.toString().trim();}
+      if(!candidate.collapsed&&text){range=candidate.cloneRange();}
     }
     if(!text)return;
     const start=composed?.startContainer??range?.startContainer??selection.anchorNode;
     const end=composed?(composed.endOffset>0?composed.endContainer:undefined):(range&&range.endOffset>0?range.endContainer:undefined);
     return {text,range,start,end};
   }
-  function rememberSelection(event:Event){
-    const roots=event.composedPath().filter((target):target is ShadowRoot=>target instanceof ShadowRoot&&target.mode==='open');
-    if(event instanceof PointerEvent){selectionRoots=roots;selectionPoint=event.clientX||event.clientY?{x:event.clientX,y:event.clientY}:undefined;}
-    else {if(roots.length)selectionRoots=roots;selectionPoint=undefined;}
+  function openRoots(event:Event){
+    return event.composedPath().filter((target):target is ShadowRoot=>target instanceof ShadowRoot&&target.mode==='open');
   }
   function detectSelection(){
-    selectionTimer=undefined;
     if(!selectionEnabled||panelPinned||selectionPhase==='loading')return;
     const selection=getSelection();
     if(!selection){if(selectionPhase==='button')closePanel();return;}
     selectionBackward=selection.direction==='backward';
     const resolved=readSelection(selection);
-    if(!resolved){if(selectionPhase==='button')closePanel();return;}
+    if(!resolved){
+      // A following Shift-click may start from this caret in a different open root.
+      if(selectionPhase==='button'&&(panelHost||selection.type!=='Caret'))closePanel();
+      return;
+    }
     const {text,range,start,end}=resolved;
-    const element=start instanceof Element?start:start?.parentElement,endElement=end instanceof Element?end:end?.parentElement;
+    const element=selectionElement(start),endElement=selectionElement(end);
     let focused=document.activeElement;while(focused?.shadowRoot?.activeElement)focused=focused.shadowRoot.activeElement;
     if(!element||isBlocked(element,selectionBlocked)||(endElement&&isBlocked(endElement,selectionBlocked))||(focused&&isBlocked(focused,selectionBlocked))){if(selectionPhase==='button')closePanel();return;}
     // Inaccessible roots can use this pointer release; an unknown/zero range must never anchor at (0, 0).
@@ -750,14 +772,57 @@ function boot(){
     const roots=selectionRoots;closePanel();selectionRoots=roots;
     selectionText=text;selectionRange=range;selectionAnchor=anchor;trigger();
   }
-  // No text leaves the page in these selection listeners; only an explicit click invokes translation.
-  function scheduleSelection(event:Event,delay:number){
-    if(!selectionEnabled||panelPinned||(panelHost&&event.composedPath().includes(panelHost)))return;
-    rememberSelection(event);if(selectionTimer)clearTimeout(selectionTimer);selectionTimer=setTimeout(detectSelection,delay);
+  // Native selection gestures replace the document Range, even when its
+  // public endpoints are collapsed onto a shadow host. An earlier gesture's
+  // asynchronous selectionchange can arrive after the next pointerdown.
+  // Keep the reference only, without reading any text or forcing a layout.
+  function currentRange(){
+    const selection=getSelection();
+    return selection?.rangeCount?selection.getRangeAt(0):undefined;
   }
-  document.addEventListener('pointerup',event=>scheduleSelection(event,90),{signal,passive:true});
-  document.addEventListener('keyup',event=>{if(event.key==='Escape'){closePanel();return;}if(event.shiftKey||event.key.startsWith('Arrow'))scheduleSelection(event,100);},{signal});
-  document.addEventListener('pointerdown',event=>{if(panelHost&&!panelPinned&&!event.composedPath().includes(panelHost)&&selectionPhase!=='button')closePanel();},{signal,passive:true});
+  interface SelectionGesture {id:number;previous?:Range;roots:ShadowRoot[]}
+  let pointer:SelectionGesture|undefined;
+  function scheduleSelection(event:Event,delay:number,down?:SelectionGesture){
+    if(!selectionEnabled||panelPinned||(panelHost&&event.composedPath().includes(panelHost)))return;
+    const roots=openRoots(event);
+    if(event instanceof PointerEvent){
+      selectionRoots=[...new Set([...roots,...(down?.roots??[])])];
+      selectionPoint=event.clientX||event.clientY?{x:event.clientX,y:event.clientY}:undefined;
+    }else{
+      if(roots.length)selectionRoots=roots;
+      selectionPoint=undefined;
+    }
+    if(selectionTimer)clearTimeout(selectionTimer);
+    selectionTimer=setTimeout(()=>{
+      selectionTimer=undefined;
+      // A click or drag on unselectable content can leave a previous Range intact.
+      if(down?.previous&&down.previous===currentRange()){closePanel();return;}
+      detectSelection();
+    },delay);
+  }
+  document.addEventListener('pointerdown',event=>{
+    if(panelPinned||(panelHost&&event.composedPath().includes(panelHost)))return;
+    const prior=event.shiftKey?selectionRoots:[];
+    if(panelHost||selectionTimer)closePanel();
+    pointer=undefined;
+    if(!selectionEnabled||event.button!==0||(event.isTrusted&&!event.isPrimary))return;
+    pointer={id:event.pointerId,previous:currentRange(),roots:[...prior,...openRoots(event)]};
+  },{signal,passive:true,capture:true});
+  document.addEventListener('pointercancel',event=>{
+    if(pointer?.id===event.pointerId)pointer=undefined;
+  },{signal,passive:true,capture:true});
+  window.addEventListener('blur',()=>{pointer=undefined;},{signal});
+  document.addEventListener('pointerup',event=>{
+    const down=pointer;
+    if(down&&event.pointerId!==down.id)return;
+    pointer=undefined;
+    if(event.button!==0||(!down&&event.pointerType))return;
+    scheduleSelection(event,90,down);
+  },{signal,passive:true,capture:true});
+  document.addEventListener('keyup',event=>{
+    if(event.key==='Escape'){pointer=undefined;closePanel();return;}
+    if(!pointer&&(event.shiftKey||event.key.startsWith('Arrow')))scheduleSelection(event,100);
+  },{signal});
   document.addEventListener('scroll',()=>{if(selectionPhase==='button'&&(panelHost||selectionTimer))closePanel();},{signal,passive:true,capture:true});
   window.addEventListener('resize',positionPanel,{signal,passive:true});
   window.addEventListener('pagehide',()=>{
