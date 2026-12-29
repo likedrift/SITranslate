@@ -206,6 +206,51 @@ try{
       assert.ok(requests.at(-1).blocks.every(b=>b.segments.every(s=>s.text.trim())));
     }finally{await page.evaluate(()=>clearInterval(globalThis.clockTimer));}
   });
+  await step('Style churn skips translated leaves and still reveals hidden descendants and open shadow content',async()=>{
+    await page.locator('#dynamic').evaluate(parent=>{
+      const host=document.createElement('div');
+      host.id='style-probe';
+      host.innerHTML='<style>#style-parent:not(.shown)>span{display:none}</style><p id="style-parent">Container.<span>Hidden child.</span></p><test-card id="style-shadow">Slot.</test-card>';
+      host.querySelector('test-card').attachShadow({mode:'open'}).innerHTML='<slot></slot><span id="style-shadow-text" style="display:var(--show,none)">Hidden shadow.</span>';
+      parent.append(host);
+    });
+    await until(async()=>await page.locator('#style-parent').textContent()==='译：Container.Hidden child.'&&await page.locator('#style-shadow').textContent()==='译：Slot.');
+    assert.equal(await page.locator('#style-shadow-text').textContent(),'Hidden shadow.');
+    await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{
+      const walker=document.createTreeWalker;
+      const scans=globalThis.styleScans={plain:0,container:0,shadow:0};
+      document.createTreeWalker=function(root,...args){
+        if(root.id==='plain')scans.plain++;
+        if(root.id==='style-parent')scans.container++;
+        if(root.id==='style-shadow')scans.shadow++;
+        return walker.call(this,root,...args);
+      };
+    }}),tabId);
+    try{
+      for(const mode of ['replace','bilingual']){
+        await displayPage(mode);
+        await page.locator('#plain').evaluate((plain,mode)=>{
+          for(let i=0;i<100;i++){
+            plain.classList.toggle('pulsing');
+            plain.style.setProperty('--tick',String(i));
+          }
+          if(mode==='replace')document.querySelector('#style-parent').classList.add('shown');
+          else document.querySelector('#style-shadow').style.setProperty('--show','inline');
+        },mode);
+        if(mode==='replace')await until(async()=>await page.locator('#style-parent>span').textContent()==='译：Hidden child.');
+        else await until(async()=>await page.locator('#style-shadow-text').textContent()==='Hidden shadow. 译：Hidden shadow.');
+      }
+      const scans=await worker.evaluate(async id=>(await chrome.scripting.executeScript({target:{tabId:id},func:()=>globalThis.styleScans}))[0].result,tabId);
+      await writeFile('artifacts/dynamic-observer.json',JSON.stringify({leafAttributeWrites:400,treeWalkerScans:scans},null,2));
+      assert.equal(scans.plain,0);
+      assert.ok(scans.container>0&&scans.shadow>0);
+      assert.equal(await page.locator('#plain [data-si-owned=translation]').count(),1);
+    }finally{
+      await worker.evaluate(id=>chrome.scripting.executeScript({target:{tabId:id},func:()=>{delete document.createTreeWalker;delete globalThis.styleScans;}}),tabId);
+      await displayPage('replace');
+      await page.evaluate(()=>{document.querySelector('#style-probe').remove();document.querySelector('#plain').style.removeProperty('--tick');});
+    }
+  });
   await step('Open Shadow DOM and newly revealed text translate without exposing closed roots',async()=>{
     await page.evaluate(()=>{const host=document.createElement('article-card');host.id='shadow-card';host.attachShadow({mode:'open'}).innerHTML='<p>Shadow article text.</p>';document.body.append(host);const closed=document.createElement('closed-card');closed.attachShadow({mode:'closed'}).innerHTML='<p>Closed hidden text.</p>';document.body.append(closed);document.querySelector('#hidden').style.display='block';});
     await until(async()=>await page.locator('#shadow-card p').textContent()==='译：Shadow article text.');
@@ -687,6 +732,59 @@ try{
     await activate();await popup.reload();await until(async()=>await popup.locator('#video-start').textContent()==='重新开始');
     await page.screenshot({path:'artifacts/video-bilingual.png'});
   });
+  const idleMetrics={};
+  async function measureIdleCaption(mode){
+    await page.bringToFront();
+    const result=await worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:async()=>{
+      // Count in the extension's isolated world. The test's own geometry reads
+      // use the original method and never contribute to the render counters.
+      const video=document.querySelector('video'),host=document.querySelector('[data-si-owned=video]');
+      const root=chrome.dom.openOrClosedShadowRoot(host);
+      const videoRect=video.getBoundingClientRect,hostRect=host.getBoundingClientRect;
+      const {width,transform}=video.style;
+      let polls=0,heightReads=0,writes=0;
+      const observer=new MutationObserver(records=>{writes+=records.length;});
+      try{
+        video.getBoundingClientRect=()=>{polls++;return videoRect.call(video);};
+        host.getBoundingClientRect=()=>{heightReads++;return hostRect.call(host);};
+        observer.observe(host,{attributes:true});
+        observer.observe(root,{attributes:true,childList:true,characterData:true,subtree:true});
+        const start=performance.now();
+        while(polls<4&&performance.now()-start<5000)await new Promise(resolve=>setTimeout(resolve,50));
+        const idle={polls,heightReads,writes:writes+observer.takeRecords().length,elapsedMs:Math.round(performance.now()-start)};
+        const initial=hostRect.call(host);
+        // A pure position change must follow the video without remeasuring.
+        video.style.transform='translate(25px, 17px)';
+        const waitForPoll=async()=>{
+          const before=polls;
+          while(polls===before&&performance.now()-start<8000)await new Promise(resolve=>setTimeout(resolve,50));
+        };
+        await waitForPoll();
+        const moved=hostRect.call(host);
+        const movement={x:moved.x-initial.x,y:moved.y-initial.y,heightReads:heightReads-idle.heightReads};
+        const beforeResize=heightReads;
+        video.style.width='620px';
+        await waitForPoll();
+        const resize={widthDelta:hostRect.call(host).width-initial.width,heightReads:heightReads-beforeResize};
+        return {idle,movement,resize};
+      }finally{
+        observer.disconnect();
+        delete video.getBoundingClientRect;delete host.getBoundingClientRect;
+        video.style.width=width;video.style.transform=transform;
+        window.dispatchEvent(new Event('resize'));
+      }
+    }}))[0].result,tabId);
+    idleMetrics[mode]=result;
+    await writeFile('artifacts/video-idle.json',JSON.stringify(idleMetrics,null,2));
+    assert.ok(result.idle.polls>=4);
+    assert.equal(result.idle.heightReads,0);assert.equal(result.idle.writes,0);
+    assert.ok(Math.abs(result.movement.x-25)<1&&Math.abs(result.movement.y-17)<1);
+    assert.equal(result.movement.heightReads,0);
+    assert.ok(result.resize.widthDelta<-20);assert.equal(result.resize.heightReads,1);
+  }
+  await step('Idle video polls avoid overlay measurements and writes while following player geometry',async()=>{
+    await measureIdleCaption('track');
+  });
   await step('Caption studio synchronizes preview, popup and closed video shadow without model or font requests',async()=>{
     // Use a freshly loaded form so earlier provider edits cannot mask a spurious dirty transition.
     await ui.reload();
@@ -830,7 +928,12 @@ try{
   });
   await step('Video timeline and layout still operate after a real MV3 worker restart',async()=>{
     await until(async()=>(await rpc('transcript:list')).sessions.some(s=>s.entries.length));
-    await new Promise(r=>setTimeout(r,1300));
+    const prior=(await rpc('transcript:list')).sessions.find(s=>s.entries.length);
+    await until(()=>ui.evaluate(async id=>{
+      const key='transcriptSession:'+id;
+      const saved=await chrome.storage.local.get(['transcriptIndex',key,'transcriptSessions']);
+      return saved.transcriptIndex?.includes(id)&&saved[key]?.entries.length&&!('transcriptSessions' in saved);
+    },prior.id));
     const session=await context.newCDPSession(ui),versions=new Map(),stopped=new Set();
     session.on('ServiceWorker.workerVersionUpdated',event=>{for(const v of event.versions){versions.set(v.versionId,v);if(v.runningStatus==='stopped')stopped.add(v.versionId);}});await session.send('ServiceWorker.enable');
     await until(()=>[...versions.values()].some(v=>v.scriptURL===worker.url()));const version=[...versions.values()].find(v=>v.scriptURL===worker.url());
@@ -839,6 +942,8 @@ try{
     stopped.delete(version.versionId);await session.send('ServiceWorker.stopWorker',{versionId:version.versionId});await until(()=>stopped.has(version.versionId));
     const config=await rpc('settings:get');await until(()=>versions.get(version.versionId).runningStatus==='running');worker=context.serviceWorkers().find(w=>w.url()===backgroundUrl)??worker;assert.equal(config.profiles[0].model,'mock-translator');
     await session.detach();
+    const restored=(await rpc('transcript:list')).sessions.find(s=>s.id===prior.id);
+    assert.deepEqual(restored.entries.slice(0,prior.entries.length),prior.entries);
     const before=requests.length;
     const result=await worker.evaluate(async id=>(await chrome.scripting.executeScript({target:{tabId:id},func:async()=>{
       const send=message=>chrome.runtime.sendMessage(message);
@@ -1020,6 +1125,7 @@ try{
     assert.ok(painted.some(([,history])=>!history));
     await page.mouse.move(5,5);
     await page.locator('#movie_player').screenshot({path:'artifacts/video-burst-bilingual.png'});
+    await measureIdleCaption('live');
     await rpc('caption:save',{patch:{showOriginal:false}});
     const single=await snapshot();assert.equal(single.source,'');assert.deepEqual(single.history,turns.slice(3,5));
     await page.locator('#movie_player').screenshot({path:'artifacts/video-burst-translation.png'});
@@ -1171,6 +1277,77 @@ try{
     const manifest=await worker.evaluate(()=>chrome.runtime.getManifest());assert.equal(manifest.commands['translate-page'].suggested_key.default,'Alt+Shift+T');assert.equal(manifest.commands['toggle-speech'].suggested_key.default,'Alt+Shift+Y');
     await rpc('speech:settings-save',{settings});await context.unroute('https://www.youtube.com/watch*');
   });
+  await step('Player observer excludes chat and bullet comments, recovers after full player replacement and tracks pushState',async()=>{
+    const url='https://www.youtube.com/watch?v=observer',before=requests.length;
+    const html='<section><div id="movie_player"><div id="bullets"></div><div class="ytp-right-controls" style="height:48px"><button>CC</button></div></div></section><aside id="chat"></aside>';
+    await page.route(url,r=>r.fulfill({contentType:'text/html',body:html}));
+    const toggle=page.locator('#si-player-controls #toggle');
+    try{
+      await page.goto(url);await activate();await toggle.waitFor();
+      // Instrument only the isolated-world player entry point. A separate native
+      // observer provides the old document-wide baseline on exactly the same writes.
+      await worker.evaluate(async tabId=>{
+        const target={tabId};
+        await chrome.scripting.executeScript({target,func:()=>{
+          document.dispatchEvent(new CustomEvent('si-translate:teardown'));
+          const Native=globalThis.MutationObserver;
+          const stats=globalThis.playerObserverStats={callbacks:0,records:0,discovery:0};
+          globalThis.restorePlayerObserver=()=>{globalThis.MutationObserver=Native;};
+          globalThis.MutationObserver=class extends Native{
+            constructor(fn){super((records,observer)=>{stats.callbacks++;stats.records+=records.length;fn(records,observer);});}
+            observe(el,options){
+              if(el===document.documentElement&&options.subtree)stats.discovery++;
+              super.observe(el,options);
+            }
+          };
+        }});
+        try{await chrome.scripting.executeScript({target,files:['player-controls.js']});}
+        finally{await chrome.scripting.executeScript({target,func:()=>{globalThis.restorePlayerObserver();delete globalThis.restorePlayerObserver;}});}
+      },tabId);
+      await toggle.waitFor();
+      const stats=()=>worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:()=>globalThis.playerObserverStats}))[0].result,tabId);
+      const burst=async()=>{
+        const start=await stats();
+        const baseline=await page.evaluate(async()=>{
+          const sample={callbacks:0,records:0};
+          const observer=new MutationObserver(records=>{sample.callbacks++;sample.records+=records.length;});
+          observer.observe(document.documentElement,{childList:true,subtree:true});
+          const targets=[document.querySelector('#chat'),document.querySelector('#bullets')];
+          for(let i=0;i<200;i++){
+            for(const el of targets)el.append(document.createElement('span'));
+            await Promise.resolve();
+          }
+          observer.disconnect();return sample;
+        });
+        const end=await stats(),mounted={callbacks:end.callbacks-start.callbacks,records:end.records-start.records};
+        assert.equal(baseline.records,400);assert.ok(baseline.callbacks>0);
+        assert.deepEqual(mounted,{callbacks:0,records:0});
+        return {baseline,mounted};
+      };
+      const classic=await burst();
+      await page.locator('#si-player-controls').evaluate(el=>el.remove());
+      await toggle.waitFor();assert.ok((await stats()).callbacks>0,'local control removal must be observed');
+      const previous=(await stats()).discovery;
+      await page.locator('body > section').evaluate(el=>el.remove());
+      await until(async()=>(await stats()).discovery>previous);
+      await page.evaluate(async()=>{
+        document.body.insertAdjacentHTML('afterbegin','<div id="movie_player"><div id="bullets"></div><div><div id="delhi" style="height:48px"><button>CC</button></div></div></div>');
+        // A framework may assign the matching classes after the childList batch.
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+        const bar=document.querySelector('#delhi');
+        bar.parentElement.className='ytp-right-controls';
+        bar.className='ytp-right-controls-left';
+      });
+      await page.locator('.ytp-right-controls-left > #si-player-controls').waitFor();
+      assert.equal(await page.locator('#si-player-controls').count(),1);
+      const delhi=await burst();
+      await toggle.click();assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+      await page.evaluate(()=>history.pushState({},'','/watch?v=after-observer'));
+      await until(async()=>await toggle.getAttribute('aria-expanded')==='false');
+      assert.equal(requests.length,before);
+      await writeFile('artifacts/player-observer.json',JSON.stringify({classic,delhi},null,2));
+    }finally{await page.unroute(url);}
+  });
   await step('Empty page-status replies stay idle and the popup does not crash',async()=>{
     await worker.evaluate(()=>chrome.scripting.unregisterContentScripts({ids:['selection-listener']}).catch(()=>{}));
     const bare=await context.newPage();
@@ -1294,7 +1471,11 @@ try{
     assert.deepEqual(await vocabState(),{label:'☆ 收藏',count:0,terms:[]});
     assert.equal((await rpc('vocab:list')).items.length,0);
     await sp.close();
-    await videoAct('stop');await context.unroute('https://www.bilibili.com/video/*');
+    await videoAct('stop');
+    await page.locator('.bpx-player-control-bottom-right').evaluate(el=>el.outerHTML='<div class="bpx-player-control-bottom-right"><button>CC</button></div>');
+    await page.locator('.bpx-player-control-bottom-right > #si-player-controls #toggle').waitFor();
+    assert.equal(await controls.count(),1);
+    await context.unroute('https://www.bilibili.com/video/*');
   });
   await step('Bilibili Squirtle and legacy bars remount on rebuild and translate the current visible caption',async()=>{
     const url='https://www.bilibili.com/bangumi/play/ep123';
@@ -1331,6 +1512,9 @@ try{
       await until(async()=>(await captionText()).includes('译：Direct line.'));
       assert.deepEqual(requests.slice(before).flatMap(r=>r.blocks.flatMap(b=>b.segments.map(s=>s.text))),['Nested line.','Direct line.']);
       await videoAct('stop');
+      await page.locator('[data-a-target="player-controls"]').evaluate(el=>el.outerHTML='<div class="player-controls__right-control-group"><button>CC</button></div>');
+      await page.locator('.player-controls__right-control-group > #si-player-controls #toggle').waitFor();
+      assert.equal(await page.locator('#si-player-controls').count(),1);
     }finally{await page.unroute(url);}
   });
   await step('Scene context packs and one-click AI briefing inject static system background into translations and work from player controls',async()=>{
@@ -1658,12 +1842,28 @@ try{
       await rpc('caption:reset');
     }finally{page.off('pageerror',onErr);await page.unroute(ytUrl);}
 
-    // 2. Popup clears stale missing-key error on switching to a ready profile and keeps speech-start disabled while connecting.
+    // 2. Popup clears stale missing-key errors and polls only the active panels at 1 s.
     const pop=await context.newPage();
     try{
       await pop.addInitScript(()=>{
         const send=chrome.runtime.sendMessage.bind(chrome.runtime);
-        let speechState='idle';
+        const video={state:'idle',source:'',completed:0,bilingual:false,message:''};
+        const speech={state:'idle',sessionId:'',tabId:-1,message:'未开始',seconds:0,sentBytes:0,hasAudio:false,completed:0,lastSource:'',lastTranslation:''};
+        // Virtualize this popup's intervals only. Use the actual callbacks and count their IPCs.
+        const timers=new Map();
+        let serial=0,calls;
+        window.setInterval=(callback,ms)=>{timers.set(++serial,{callback,ms});return serial;};
+        window.clearInterval=id=>timers.delete(id);
+        globalThis.samplePolls=async()=>{
+          calls={video:0,speech:0,diagnostics:0};
+          for(let t=1000;t<=5000;t+=1000){
+            for(const {ms,callback} of [...timers.values()])if(t%ms===0)callback();
+            await new Promise(resolve=>setTimeout(resolve,0));
+          }
+          const result={intervals:[...timers.values()].map(x=>x.ms),...calls};
+          calls=undefined;
+          return result;
+        };
         chrome.runtime.sendMessage=async m=>{
           if(m?.type==='settings:get'){
             const r=await send(m);
@@ -1673,8 +1873,12 @@ try{
           }
           if(m?.type==='tab:status')return {ok:true,data:{state:'idle',total:0,completed:0,failed:0,limited:false,display:'replace',message:''}};
           if(m?.type==='preferences:save')return {ok:true,data:true};
-          if(m?.type==='speech:start'){speechState='connecting';return {ok:true,data:{state:'connecting',message:'正在连接语音服务…'}};}
-          if(m?.type==='speech:status'){const r=await send(m);return {ok:true,data:{...r.data,state:speechState,message:speechState==='connecting'?'正在连接语音服务…':'未开始'}};}
+          if(m?.type==='video:action'){video.state=m.action==='start'?'active':'stopped';return {ok:true,data:video};}
+          if(m?.type==='video:status'){if(calls)calls.video++;return {ok:true,data:video};}
+          if(m?.type==='speech:start'){speech.state='connecting';return {ok:true,data:speech};}
+          if(m?.type==='speech:stop'){speech.state='stopped';return {ok:true,data:speech};}
+          if(m?.type==='speech:status'){if(calls)calls.speech++;return {ok:true,data:speech};}
+          if(m?.type==='speech:diagnostics'){if(calls)calls.diagnostics++;return {ok:true,data:{samples:0,counters:{asrIntermediate:0,asrStableIntermediate:0},rows:[],metrics:{}}};}
           return send(m);
         };
       });
@@ -1683,10 +1887,34 @@ try{
       const readyId=await pop.locator('#profile option').nth(1).getAttribute('value');
       await pop.locator('#profile').selectOption(readyId);
       await until(async()=>await pop.locator('#error').isHidden());
+      await until(async()=>await pop.locator('#video-start').isEnabled());
+      const sample=()=>pop.evaluate(()=>globalThis.samplePolls());
+      const idle=await sample();
+      await pop.locator('#video-fold > summary').click();
+      await pop.locator('#video-start').click();
+      await until(async()=>await pop.locator('#video-badge').textContent()==='运行中');
+      const video=await sample();
+      await pop.locator('#video-stop').click();
+      await until(async()=>await pop.locator('#video-stop').isDisabled());
       await pop.locator('#speech-fold > summary').click();
       await pop.locator('#speech-start').click();
       await until(async()=>await pop.locator('#speech-badge').textContent()==='连接中');
       assert.equal(await pop.locator('#speech-start').isDisabled(),true);
+      const connecting=await sample();
+      await pop.locator('#speech-stop').click();
+      await until(async()=>await pop.locator('#speech-stop').isDisabled());
+      await pop.locator('#speech-diagnostics > summary').click();
+      await until(async()=>/最近 0/.test(await pop.locator('#speech-diagnostics-summary').textContent()));
+      const diagnostics=await sample();
+      await pop.locator('#speech-diagnostics > summary').click();
+      await pop.evaluate(()=>new Promise(resolve=>setTimeout(resolve,0)));
+      const closed=await sample();
+      await writeFile('artifacts/popup-polling.json',JSON.stringify({simulatedMs:5000,idle,video,connecting,diagnostics,closed},null,2));
+      assert.deepEqual(idle,{intervals:[5000],video:1,speech:1,diagnostics:0});
+      assert.deepEqual(video,{intervals:[1000],video:5,speech:5,diagnostics:0});
+      assert.deepEqual(connecting,video);
+      assert.deepEqual(diagnostics,{...video,diagnostics:5});
+      assert.deepEqual(closed,idle);
     }finally{await pop.close();}
 
     // 3. Importing a backup with no missing origins clears unsaved dirty state in options.

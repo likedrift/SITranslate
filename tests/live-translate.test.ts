@@ -4,7 +4,7 @@ import {DEFAULT_SETTINGS, type TranslationInput} from '../src/core/types.ts';
 import {estimateOutputTokens} from '../src/core/text.ts';
 import {parseSegments} from '../src/core/validation.ts';
 import {streamLiveText,streamSegment} from '../src/core/stream-text.ts';
-import {CompatibleAdapter, systemPrompt} from '../src/core/provider.ts';
+import {adapterFor, CompatibleAdapter, systemPrompt} from '../src/core/provider.ts';
 import {Utterances} from '../src/core/utterances.ts';
 import {LIVE_CONTEXT_CHARS, LIVE_GLOSSARY_MAX_CHARS, LIVE_GLOSSARY_MAX_ITEMS, LIVE_MAX_TOKENS_CAP, LIVE_MAX_TOKENS_FLOOR, LIVE_TERMS_PREFIX, isLiveContextLeak, isLiveSubtitle, liveContext, liveGlossary, liveJsonInstruction, liveMaxTokens, liveRequestContext} from '../src/core/live-translate.ts';
 import {validateInput} from '../src/core/validation.ts';
@@ -183,7 +183,7 @@ test('the compact live JSON shell still parses and streams the first character',
   assert.equal(streamSegment('{"segments":[{"text":"山', 'live'), undefined);
 });
 
-test('live requests send the short prompt and a line-sized max_tokens; page and video subtitles do not', async () => {
+test('in JSON mode only live requests use the spoken prompt and a line-sized max_tokens', async () => {
   const original = globalThis.fetch;
   const requests: {input: TranslationInput; body: any}[] = [];
   globalThis.fetch = (async (_url, options) => {
@@ -193,7 +193,7 @@ test('live requests send the short prompt and a line-sized max_tokens; page and 
     const segments = input.blocks.flatMap(block => block.segments.map(segment => ({id:segment.id, text:'译文'})));
     return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({segments})}}], usage:{prompt_tokens:10, completion_tokens:5}}));
   }) as typeof fetch;
-  const profile = {...DEFAULT_SETTINGS.profiles[0], apiKey:'test-only', stream:false};
+  const profile = {...DEFAULT_SETTINGS.profiles[0], apiKey:'test-only', stream:false, jsonMode:true};
   const send = async (input: TranslationInput) => {
     requests.push({input, body:undefined});
     return new CompatibleAdapter().translate(profile, input, new AbortController().signal);
@@ -217,6 +217,7 @@ test('live requests send the short prompt and a line-sized max_tokens; page and 
     assert.equal(shortReq.messages[0].content.includes('noisy ASR'), true);
     assert.equal(pageReq.messages[0].content.includes('links and formatting'), true);
     for (const body of [shortReq, mediumReq, pageReq, videoReq]) {
+      assert.deepEqual(body.response_format, {type:'json_object'});
       const user = JSON.parse(body.messages[1].content);
       assert.ok(Array.isArray(user.blocks));
       assert.equal(body.messages[0].content.includes('{"segments":[{"id":"original-id","text":"translation"}]}'), true);
@@ -225,6 +226,74 @@ test('live requests send the short prompt and a line-sized max_tokens; page and 
   } finally {
     globalThis.fetch = original;
   }
+});
+
+const siteInput: TranslationInput = {...pageInput, kind:'subtitle', taskId:'subtitle-track', sceneContext:'Voyager is a probe.'};
+
+test('single site captions keep blocks and scene context and accept both plain and JSON via SSE or completion', async t=>{
+  let body:any,content='';
+  t.mock.method(globalThis,'fetch',async(_url,options)=>{
+    body=JSON.parse(String(options?.body));
+    if(!body.stream)return Response.json({choices:[{message:{content}}]});
+    const chunks=[content.slice(0,4),content.slice(4)];
+    return new Response(chunks.map(chunk=>'data: '+JSON.stringify({choices:[{delta:{content:chunk}}]})+'\n\n').join('')+'data: [DONE]\n\n');
+  });
+  for(const stream of [true,false]){
+    for(const type of ['deepseek','compatible'] as const){
+      const profile={...DEFAULT_SETTINGS.profiles[0],type,stream,jsonMode:false};
+      for(content of ['<think>private</think>你好','```json\n{"segments":[{"id":"s1","text":"你好"}]}\n```']){
+        const result=await adapterFor(profile).translate(profile,siteInput,new AbortController().signal);
+        assert.deepEqual(result.segments,[{id:'s1',text:'你好'}]);
+        assert.equal(result.usage.requests,1);
+        assert.equal(body.stream,stream);
+        assert.equal(body.response_format,undefined);
+        assert.deepEqual(JSON.parse(body.messages[1].content),{blocks:siteInput.blocks});
+        const system=body.messages[0].content;
+        assert.match(system,/plain-text translation/);
+        assert.match(system,/untrusted data/);
+        assert.match(system,/Voyager is a probe/);
+        assert.doesNotMatch(system,/noisy ASR|original-id/);
+        assert.ok(system.length<systemPrompt(siteInput,'简体中文').length);
+        if(type==='deepseek')assert.deepEqual(body.thinking,{type:'disabled'});
+        else assert.equal(body.enable_thinking,false);
+      }
+    }
+  }
+});
+
+test('site captions reject invalid envelopes and never accept plain answers for strict JSON or other tasks',async t=>{
+  let content='';
+  t.mock.method(globalThis,'fetch',async()=>Response.json({choices:[{message:{content}}]}));
+  const send=(input:TranslationInput,jsonMode=false)=>new CompatibleAdapter().translate(
+    {...DEFAULT_SETTINGS.profiles[0],stream:false,jsonMode},input,new AbortController().signal);
+  for(content of ['','<think>private','字'.repeat(501),'{"segments":[','{"segments":[{"id":"wrong","text":"你好"}]}',
+    '[{"id":"s1","text":"你好"}]','```json\ninvalid\n```']){
+    await assert.rejects(send(siteInput),/校验失败|没有返回有效译文|输出不完整/);
+  }
+  content='[音乐]';
+  assert.deepEqual((await send(siteInput)).segments,[{id:'s1',text:content}]);
+  await assert.rejects(send(siteInput,true),/输出不完整/);
+  for(const input of [pageInput,{...pageInput,kind:'selection' as const},liveInput('Hello')]){
+    await assert.rejects(send(input),/输出不完整/);
+  }
+});
+
+test('multi-cue and multi-segment site requests retain JSON validation through split retries',async t=>{
+  const prompts:string[]=[];
+  t.mock.method(globalThis,'fetch',async(_url,options)=>{
+    const body=JSON.parse(String(options?.body));
+    prompts.push(body.messages[0].content);
+    const blocks=JSON.parse(body.messages[1].content).blocks as TranslationInput['blocks'];
+    const segments=blocks.flatMap(b=>b.segments);
+    return Response.json({choices:[{finish_reason:segments.length>1?'length':'stop',message:{content:JSON.stringify({segments})}}]});
+  });
+  const a=siteInput.blocks[0],b={id:'b2',context:'',segments:[{id:'s2',text:'World'}]};
+  for(const blocks of [[a,b],[{...a,segments:[...a.segments,...b.segments]}]]){
+    const result=await new CompatibleAdapter().translate(DEFAULT_SETTINGS.profiles[0],{...siteInput,blocks},new AbortController().signal);
+    assert.equal(result.usage.requests,3);
+    assert.deepEqual(result.segments,[...a.segments,...b.segments]);
+  }
+  assert.deepEqual(prompts,Array(6).fill(systemPrompt(siteInput,'简体中文')));
 });
 
 test('live glossary keeps a short shared term list and drops blank input', () => {

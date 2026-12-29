@@ -247,3 +247,76 @@ test('timeline seek never redirects to an unrelated active tab or accepts an unh
   await assert.rejects(rpc('transcript:seek',{url:'https://www.bilibili.com/video/BV1test?p=1',timeMs:900}),/原视频/);
   assert.equal(execute.mock.callCount(),1);
 });
+
+const fixtureTranslation=(id:number)=>rpc('translate',{input:{kind:'selection',requestId:'perf-'+id,taskId:'selection-'+id,
+  profileId:local.settings.activeProfileId,target:'zh-Hans',blocks:[{id:'b',context:'',segments:[{id:'s',text:'Text '+id}]}]}},page);
+const translated=()=>Response.json({choices:[{message:{content:JSON.stringify({segments:[{id:'s',text:'译'}]})}}]});
+test('API origin grants are reused, revoked even for cache hits and rechecked after a racing change',async t=>{
+  let allowed=true,checks=0;
+  const {permissions}=chromeMock;
+  const fetch=t.mock.method(globalThis,'fetch',async()=>translated());
+  let pending:Promise<boolean>|undefined;
+  t.mock.method(permissions,'contains',async()=>{checks++;return pending??allowed;});
+  permissions.onAdded.fire();
+  await Promise.all([fixtureTranslation(1),fixtureTranslation(2)]);
+  await fixtureTranslation(3);
+  assert.equal(checks,1);assert.equal(fetch.mock.callCount(),3);
+  allowed=false;permissions.onRemoved.fire();
+  await assert.rejects(fixtureTranslation(1),/授权/);
+  assert.equal(checks,2);assert.equal(fetch.mock.callCount(),3);
+  allowed=true;
+  await fixtureTranslation(1);
+  assert.equal(checks,3,'denials must not be cached');
+  permissions.onAdded.fire();
+  let grant!:()=>void;
+  pending=new Promise<boolean>(resolve=>{grant=()=>resolve(true);});
+  const racing=fixtureTranslation(4);await turn();
+  allowed=false;pending=undefined;permissions.onRemoved.fire();grant();
+  await assert.rejects(racing,/授权/);
+  assert.equal(checks,5);assert.equal(fetch.mock.callCount(),3);
+  permissions.onAdded.fire();onSuspend.fire();await turn();
+});
+test('a tab admits eight jobs, runs three, and validates queued requests again after revocation',async t=>{
+  let release!:()=>void,allowed=true;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const fetch=t.mock.method(globalThis,'fetch',async()=>{await gate;return translated();});
+  t.mock.method(chromeMock.permissions,'contains',async()=>allowed);
+  chromeMock.permissions.onAdded.fire();
+  const jobs=Promise.allSettled(Array.from({length:8},(_,i)=>fixtureTranslation(10+i)));
+  try{
+    await turn();
+    assert.equal(fetch.mock.callCount(),3);
+    await assert.rejects(fixtureTranslation(20),/队列已满/);
+    allowed=false;chromeMock.permissions.onRemoved.fire();
+  }finally{release();}
+  const results=await jobs;
+  assert.equal(fetch.mock.callCount(),3);
+  assert.deepEqual(results.map(r=>r.status),Array(3).fill('fulfilled').concat(Array(5).fill('rejected')));
+  assert.ok(results.slice(3).every(r=>r.status==='rejected'&&/授权/.test(r.reason.message)));
+  chromeMock.permissions.onAdded.fire();onSuspend.fire();await turn();
+});
+
+test('cache writes coalesce for 3000ms, completion and clearing flush immediately',async t=>{
+  await rpc('cache:clear');
+  t.mock.timers.enable({apis:['setTimeout']});
+  const set=chromeMock.storage.session.set,counts:number[]=[];
+  t.mock.method(chromeMock.storage.session,'set',async(value:any)=>{
+    if(value.translationCache)counts.push(value.translationCache.length);
+    await set(value);
+  });
+  t.mock.method(globalThis,'fetch',async()=>translated());
+  await fixtureTranslation(30);
+  t.mock.timers.tick(1000);
+  await fixtureTranslation(31);
+  t.mock.timers.tick(1999);await turn();assert.deepEqual(counts,[]);
+  t.mock.timers.tick(1);await turn();assert.deepEqual(counts,[2]);
+  for(const [i,state] of ['done','watching','stopped'].entries()){
+    await fixtureTranslation(32+i);
+    await rpc('page:status',{status:{...EMPTY_STATUS,state}},page);
+    assert.equal(counts.at(-1),3+i);
+  }
+  await fixtureTranslation(40);await rpc('cache:clear');
+  t.mock.timers.tick(4000);await turn();
+  assert.deepEqual(counts,[2,3,4,5,0]);
+  onSuspend.fire();await turn();
+});

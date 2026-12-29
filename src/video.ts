@@ -5,7 +5,7 @@ import {nativeCueIndices,activeSubtitle,NativeCaptionText,YouTubeCaptionTracker,
 import {enrichYouTubeTracks,readTimedText,parseYouTubeTimedText,selectYouTubeTrack,timelineWindow,withJson3Format,withVttFormat,type YouTubeActiveTrack,type YouTubeTrackInfo} from './core/youtube-subtitles';
 import {computeCaptionPresentation} from './core/caption-style';
 import {createCaptionView,applyCaptionPresentation} from './caption-view';
-import {CAPTION_FONT_MIN,CAPTION_FONT_MAX,DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPlan,captionParagraph,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
+import {CAPTION_APPEARANCE_KEYS,CAPTION_FONT_MIN,CAPTION_FONT_MAX,DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPlan,captionParagraph,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
 import {LiveReader,LIVE_IDLE_MS,livePageMs} from './core/live-reader';
 import {SmoothTextPacer} from './core/live-pacer';
 import {PAUSE_SCROLL_NOTE,liveInterruptHint} from './core/live-hints';
@@ -101,6 +101,7 @@ function boot(){
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
     reader.reset();sourcePacer.reset();stopSmoothLoop();painted.clear();clearPreview();olderLine=previousLine=undefined;liveTools=undefined;paintScheduled.clear();visibleTraces.clear();planCache=undefined;
+    surface=undefined;controls=undefined;position=undefined;
     cancel();if(timer)clearInterval(timer);if(loadingTimer)clearTimeout(loadingTimer);timer=undefined;loadingTimer=undefined;
     for(const dispose of disposers.splice(0))dispose();
     if(track&&originalMode&&track.mode==='hidden')track.mode=originalMode;
@@ -132,21 +133,27 @@ function boot(){
     render();
     void rpc<CaptionLayout>({type:'caption:quick',patch}).then(s=>{if(run===generation&&epoch===layoutEpoch&&!drag){useLayout(s);render();}}).catch(()=>{});
   }
-  // Streaming text frames reuse the applied presentation until a layout update or gesture.
-  let styledLayout:CaptionLayout|undefined;
-  function applyCardAppearance(){
-    if(!card||styledLayout===layout)return;
-    applyCaptionPresentation(card,computeCaptionPresentation(layout));
-    styledLayout=layout;
+  // Text, absolutely positioned controls and placement can each change independently.
+  interface CaptionText {
+    source:string;draft:number;target:string;paragraph:boolean;previous?:string;older?:string;hidden:boolean;
+  }
+  let surface:(CaptionText&{layout:CaptionLayout;width:number;minHeight:number;areaHeight:number;
+    full:Element|null;height:number;historyCount:number})|undefined;
+  let controls:{locked:boolean;original:boolean;moving:boolean;menu:boolean;page:number;pages:number;
+    paused:boolean;hint:string;restart:boolean}|undefined;
+  let position:{left:number;top:number}|undefined;
+  function appearanceChanged(previous:CaptionLayout|undefined){
+    return !previous||previous!==layout&&(previous.fontSize!==layout.fontSize||previous.opacity!==layout.opacity||
+      previous.style!==layout.style||CAPTION_APPEARANCE_KEYS.some(key=>previous[key]!==layout[key]));
   }
   function overlay(){
-    styledLayout=undefined;
-    host=document.createElement('div');host.dataset.siOwned='video';host.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;';
+    host=document.createElement('div');host.dataset.siOwned='video';host.style.cssText='position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;';
     const shadow=host.attachShadow({mode:'closed'}),style=document.createElement('style');
     for(const type of ['click','keydown','pointerdown'])shadow.addEventListener(type,e=>e.stopPropagation());
     style.textContent=':host{all:initial;pointer-events:none;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}:host([hidden]){display:none!important}[hidden]{display:none!important}.caption:hover,.caption.moving,.caption:has(:focus-visible){border-color:rgba(255,255,255,.22)!important}.caption:focus-visible{outline:2px solid #6b94f2;outline-offset:2px}.target[data-streaming=true]::after{content:"";display:inline-block;width:5px;height:5px;margin-left:5px;border-radius:50%;background:#6b94f2;vertical-align:middle;opacity:.85;animation:si-live-dot 1s ease-in-out infinite}@keyframes si-live-dot{0%,100%{opacity:.25;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}button{pointer-events:auto;font:500 12px/1 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#d4d7de;background:transparent;border:1px solid transparent;border-radius:6px;height:26px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color .15s ease,border-color .15s ease,opacity .18s ease,color .15s ease}button:hover{background:rgba(255,255,255,.10);color:#ffffff}button:focus-visible{outline:2px solid #6b94f2;outline-offset:1px}button[aria-pressed=true]{background:rgba(91,135,232,.22);color:#b9cffa}.menu-toggle{position:absolute;right:0;bottom:calc(100% + 4px);z-index:2;opacity:0;height:22px;padding:0 8px;background:rgba(20,21,24,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:7px;color:#d4d7de}.menu-toggle:hover{background:rgba(32,34,40,.94);border-color:rgba(255,255,255,.18);color:#fff}.caption:hover .menu-toggle,.caption:has(:focus-visible) .menu-toggle,.menu-toggle:hover,.menu-toggle:focus-visible,.menu-toggle[aria-expanded=true]{opacity:1}.menu{position:absolute;left:0;right:0;bottom:calc(100% + 30px);z-index:2;display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:10px;background:rgba(20,21,24,.92);backdrop-filter:blur(18px) saturate(1.1);-webkit-backdrop-filter:blur(18px) saturate(1.1);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.06);pointer-events:auto;text-shadow:none}.caption.menu-below .menu-toggle{bottom:auto;top:calc(100% + 4px)}.caption.menu-below .menu{bottom:auto;top:calc(100% + 30px)}.pages{font:12px/1.3 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin-top:0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 6px;color:#9a9fa8}.pages:not([hidden]) ~ .pages:not([hidden]){padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}.note{font-weight:400;color:#8b909a;font-size:11px;padding:0 4px}.caption:not(.locked){pointer-events:auto;cursor:grab;touch-action:none;user-select:none}.caption.moving{cursor:grabbing}.resize{position:absolute;width:18px;height:18px;padding:0;border:0;background:transparent;touch-action:none;opacity:0;transition:opacity .18s ease,background-color .15s ease}.resize:after{content:"";position:absolute;inset:4px;border:solid rgba(237,237,239,.82);border-width:0 2px 2px 0;border-radius:1px}.caption:hover .resize,.caption:has(:focus-visible) .resize,.caption.moving .resize{opacity:.78}.resize:hover,.resize:focus-visible{opacity:1!important;background:rgba(255,255,255,.12)}.nw{top:0;left:0;cursor:nwse-resize}.ne{top:0;right:0;cursor:nesw-resize}.sw{bottom:0;left:0;cursor:nesw-resize}.se{bottom:0;right:0;cursor:nwse-resize}.nw:after{transform:rotate(180deg)}.ne:after{transform:rotate(270deg)}.sw:after{transform:rotate(90deg)}.locked .resize{display:none}@media(prefers-reduced-motion:reduce){*{transition:none!important}}';
     const view=createCaptionView();
     card=view.card;original=view.source;translated=view.target;olderLine=view.older;previousLine=view.previous;content=view.content;
+    translated.dataset.streaming='false';
     liveTools=document.createElement('div');liveTools.className='pages';liveTools.hidden=true;
     const back=document.createElement('button'),forward=document.createElement('button'),latestButton=document.createElement('button');holdButton=document.createElement('button');liveHint=document.createElement('span');
     back.textContent='‹';back.setAttribute('aria-label','上一条译文');back.onclick=e=>{blurMouseClick(e);reader.back(Date.now());pageKey='';render();scheduleMenuAutoHide();};
@@ -191,6 +198,14 @@ function boot(){
       card.append(grip);
     }
     shadow.append(view.style,style,card);document.documentElement.append(host);
+    // Catch late font metric changes without reading the overlay's height on every poll.
+    const sizes=new ResizeObserver(([entry])=>{
+      if(!surface||surface.hidden||entry.target!==host||Math.abs(entry.contentRect.height-surface.height)<1)return;
+      surface=undefined;
+      render();
+    });
+    sizes.observe(host);
+    disposers.push(()=>sizes.disconnect());
     listen(window,'resize',()=>{finishGesture(true);render();});
   }
   function beginGesture(e:PointerEvent,corner?:CaptionCorner){
@@ -227,22 +242,75 @@ function boot(){
     stop('视频已切换，请重新开启字幕翻译。');
     return false;
   }
-  function placeHost(){
-    if(!host||!card)return;
-    const full=document.fullscreenElement,parent=full&&video?.isConnected&&full.contains(video)&&full.tagName!=='VIDEO'?full:document.documentElement;
-    if(host.parentElement!==parent)parent.append(host);
-    const rect=video?.isConnected?video.getBoundingClientRect():new DOMRect(0,0,innerWidth,innerHeight);
-    const bounds=captionBounds(rect,innerWidth,innerHeight,layout,0,!!full);host.style.width=`${bounds.width}px`;applyCardAppearance();
-    const positioned=captionBounds(rect,innerWidth,innerHeight,layout,host.getBoundingClientRect().height,!!full);host.style.left=`${positioned.left}px`;host.style.top=`${positioned.top}px`;card.classList.toggle('menu-below',positioned.top<120);
+  function paintControls(hint:string){
+    if(!card||!menu||!menuToggle||!pager||!liveTools||!translated)return;
+    const locked=layout.locked,original=layout.showOriginal,moving=!!drag?.moved,paused=reader.paused,restart=!!restartHint;
+    if(controls&&controls.locked===locked&&controls.original===original&&controls.moving===moving&&
+        controls.menu===menuOpen&&controls.page===pageIndex&&controls.pages===pageCount&&
+        controls.paused===paused&&controls.hint===hint&&controls.restart===restart)return;
+    card.classList.toggle('locked',locked);card.classList.toggle('moving',moving);card.tabIndex=locked?-1:0;
+    quickOriginalBtn?.setAttribute('aria-pressed',String(original));
+    if(quickLockBtn){quickLockBtn.setAttribute('aria-pressed',String(locked));setText(quickLockBtn,locked?'已锁定':'锁定');}
+    if(restart)translated.setAttribute('aria-live','polite');
+    else translated.removeAttribute('aria-live');
+    const chrome=captionChrome(menuOpen,!restart&&!!liveSession,restart?1:pageCount);
+    menuOpen=chrome.menu;
+    menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',String(menuOpen));
+    menu.hidden=!menuOpen;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;
+    setText(pager.children[1],`${pageIndex+1} / ${pageCount}`);
+    if(liveSession){
+      setText(holdButton!,paused?'继续字幕':'暂停字幕滚动');
+      setText(liveHint!,hint);
+    }
+    controls={locked,original,moving,menu:menuOpen,page:pageIndex,pages:pageCount,paused,hint,restart};
   }
-  function paintRestartHint(){
-    if(!host||!translated)return;
-    host.hidden=false;paintOriginalSource('');setText(translated.firstElementChild!,restartHint);translated.setAttribute('aria-live','polite');
-    if(olderLine)olderLine.hidden=true;if(previousLine)previousLine.hidden=true;if(pager)pager.hidden=true;if(liveTools)liveTools.hidden=true;if(menu)menu.hidden=true;if(menuToggle)menuToggle.hidden=true;placeHost();
+  function paintSurface(text:CaptionText,rect:DOMRect,full:Element|null,bounds:ReturnType<typeof captionBounds>){
+    if(!host||!card||!translated||!previousLine||!olderLine||!content)return 0;
+    const {width,areaHeight}=bounds,minHeight=Math.min(bounds.height,areaHeight);
+    const restyle=appearanceChanged(surface?.layout);
+    if(!surface||restyle||surface.full!==full||surface.width!==width||surface.minHeight!==minHeight||
+        surface.areaHeight!==areaHeight||surface.hidden!==text.hidden||surface.paragraph!==text.paragraph||
+        surface.source!==text.source||surface.draft!==text.draft||surface.target!==text.target||
+        surface.previous!==text.previous||surface.older!==text.older){
+      if(surface?.width!==width)host.style.width=`${width}px`;
+      if(surface?.minHeight!==minHeight)card.style.minHeight=minHeight?`${minHeight}px`:'';
+      if(restyle)applyCaptionPresentation(card,computeCaptionPresentation(layout));
+      if(surface?.paragraph!==text.paragraph)card.dataset.paragraph=String(text.paragraph);
+      paintOriginalSource(text.source,text.draft);
+      setText(translated.firstElementChild!,text.target);
+      const lines=[previousLine,olderLine];
+      for(const [i,value] of [text.previous,text.older].entries()){
+        if(lines[i].hidden!==!value)lines[i].hidden=!value;
+        setText(lines[i].firstElementChild!,value??'');
+      }
+      if(host.hidden!==text.hidden)host.hidden=text.hidden;
+      // Batch all geometry reads before hiding any overflowing history rows.
+      // The controls are absolute, and the content column has a fixed gap.
+      let height=text.hidden?0:host.getBoundingClientRect().height;
+      let historyCount=text.older?2:text.previous?1:0;
+      if(historyCount&&height>areaHeight+1){
+        const gap=parseFloat(getComputedStyle(content).rowGap)||0;
+        const heights=lines.map(line=>line.getBoundingClientRect().height+gap);
+        while(historyCount&&height>areaHeight+1){
+          historyCount--;
+          height=Math.max(minHeight,height-heights[historyCount]);
+          lines[historyCount].hidden=true;
+        }
+      }
+      surface={...text,layout,width,minHeight,areaHeight,full,height,historyCount};
+    }
+    if(text.hidden)return 0;
+    const {left,top}=captionBounds(rect,innerWidth,innerHeight,layout,surface.height,!!full);
+    if(position?.left!==left||position.top!==top){
+      host.style.transform=`translate3d(${left}px,${top}px,0)`;
+      card.classList.toggle('menu-below',top<120);
+      position={left,top};
+    }
+    return surface.historyCount;
   }
   function armRestartHint(text:string){
     scheduleSwitch();
-    restartHint=text.slice(0,200);ending=true;status={...status,state:'stopped',message:restartHint};paintRestartHint();
+    restartHint=text.slice(0,200);ending=true;status={...status,state:'stopped',message:restartHint};render();
     if(restartTimer)clearTimeout(restartTimer);
     restartTimer=setTimeout(()=>{restartHint='';stop('实时语音字幕已停止。');},7000);
   }
@@ -275,13 +343,17 @@ function boot(){
   }
   function render(){
     status.bilingual=layout.showOriginal;
-    if(restartHint&&host&&translated){paintRestartHint();return;}
-    if(translated)translated.removeAttribute('aria-live');
-    if(!host||!original||!translated||!card||!menu||!menuToggle||!pager||!liveTools||(!video&&!liveSession))return;
-    const full=document.fullscreenElement,parent=full&&video&&full.contains(video)&&full.tagName!=='VIDEO'?full:document.documentElement;
+    if(!host||(!video&&!liveSession&&!restartHint))return;
+    const full=document.fullscreenElement,parent=full&&video?.isConnected&&full.contains(video)&&full.tagName!=='VIDEO'?full:document.documentElement;
+    if(drag&&drag.full!==!!full){finishGesture(true);return;}
     if(host.parentElement!==parent)parent.append(host);
-    const rect=video?.getBoundingClientRect()??new DOMRect(0,0,innerWidth,innerHeight);
+    const rect=video?.isConnected?video.getBoundingClientRect():new DOMRect(0,0,innerWidth,innerHeight);
     const bounds=captionBounds(rect,innerWidth,innerHeight,layout,0,!!full);
+    if(restartHint){
+      paintControls('');
+      paintSurface({source:'',draft:0,target:restartHint,paragraph:false,hidden:false},rect,full,bounds);
+      return;
+    }
     if(!planCache||planCache.layout!==layout||planCache.width!==bounds.width||planCache.height!==bounds.areaHeight){
       planCache={layout,width:bounds.width,height:bounds.areaHeight,plan:captionPlan(layout,bounds.width,bounds.areaHeight)};
     }
@@ -319,11 +391,6 @@ function boot(){
       sourcePacer.reset();stopSmoothLoop();
       texts=ytDisplay?ytDisplay.translation:current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
     }
-    if(translated.dataset.streaming!=='false')translated.dataset.streaming='false';
-    if(drag&&drag.full!==!!full)finishGesture(true);
-    host.style.width=`${bounds.width}px`;card.style.minHeight=bounds.height?`${Math.min(bounds.height,bounds.areaHeight)}px`:'';applyCardAppearance();card.classList.toggle('locked',layout.locked);card.classList.toggle('moving',!!drag?.moved);card.tabIndex=layout.locked?-1:0;
-    if(quickOriginalBtn)quickOriginalBtn.setAttribute('aria-pressed',String(layout.showOriginal));
-    if(quickLockBtn){quickLockBtn.setAttribute('aria-pressed',String(layout.locked));setText(quickLockBtn,layout.locked?'已锁定':'锁定');}
     const limit=plan.columns*plan.rows;
     const targets=plan.target(texts);
     const sources=useLiveSource?['']:plan.source(layout.showOriginal||(!liveSession&&!texts)?source:'');
@@ -337,37 +404,22 @@ function boot(){
       if(now-pageAt>=delay){pageIndex=liveSession?Math.min(pageIndex+1,pageCount-1):(pageIndex+1)%pageCount;pageAt=sentenceMode&&liveSession?Math.max(pageAt+delay,now-250):now;}
     }
     pageIndex=Math.min(pageIndex,pageCount-1);
+    let shownSource=sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))]??'',draft=0;
     if(useLiveSource){
-      const shownWindow=plan.source(liveSourceText).at(-1)??'';
+      shownSource=plan.source(liveSourceText).at(-1)??'';
       const fixedLen=Array.from(livePreviewFixed).length,shownLen=Array.from(liveSourceText).length;
-      const draftTail=livePreviewDraft&&shownLen>fixedLen?Math.min(Array.from(shownWindow).length,shownLen-fixedLen):0;
-      paintOriginalSource(shownWindow,draftTail);
-    }else{
-      paintOriginalSource(sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))]??'');
+      if(livePreviewDraft&&shownLen>fixedLen)draft=Math.min(Array.from(shownSource).length,shownLen-fixedLen);
     }
     const shownTarget=targets[Math.min(targets.length-1,Math.floor(pageIndex*targets.length/pageCount))];
-    const paragraph=String(captionParagraph(liveSession&&active&&!active.final?'':texts));
-    if(card.dataset.paragraph!==paragraph)card.dataset.paragraph=paragraph;
-    setText(translated.firstElementChild!,shownTarget);
-    const chrome=captionChrome(menuOpen,!!liveSession,pageCount);menuOpen=chrome.menu;menuToggle.hidden=!chrome.toggle;menuToggle.setAttribute('aria-expanded',chrome.menu?'true':'false');menu.hidden=!chrome.menu;pager.hidden=!chrome.pager;liveTools.hidden=!chrome.tools;setText(pager.children[1],`${pageIndex+1} / ${pageCount}`);
+    const paragraph=captionParagraph(liveSession&&active&&!active.final?'':texts);
     const history=liveSession&&active?reader.history:[];
-    if(liveSession){
-      for(const [i,line] of [previousLine!,olderLine!].entries()){
-        line.hidden=!history[i];
-        setText(line.firstElementChild!,history[i]?.text??'');
-      }
-      setText(holdButton!,reader.paused?'继续字幕':'暂停字幕滚动');setText(liveHint!,[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · '));
-    }
     const unsupported=full?.tagName==='VIDEO'||document.pictureInPictureElement===video;
-    host.hidden=(!source&&!texts)||(layout.mode==='video'&&(rect.bottom<0||rect.top>innerHeight||rect.width<40))||unsupported;
-    // Custom fonts and line breaking can use more space than the estimate.
-    // Remove the oldest history first and acknowledge only rows actually shown.
-    while(history.length&&host.getBoundingClientRect().height>bounds.areaHeight+1){
-      (history.length===2?olderLine!:previousLine!).hidden=true;
-      history.pop();
-    }
+    const hidden=(!source&&!texts)||(layout.mode==='video'&&(rect.bottom<0||rect.top>innerHeight||rect.width<40))||unsupported;
     if(unsupported)status.message='原生视频全屏和画中画暂不支持叠加字幕，请使用网页播放器全屏。';
-    const positioned=captionBounds(rect,innerWidth,innerHeight,layout,host.getBoundingClientRect().height,!!full);host.style.left=`${positioned.left}px`;host.style.top=`${positioned.top}px`;card.classList.toggle('menu-below',positioned.top<120);
+    paintControls(liveSession?[active&&!active.final?'生成中':'',reader.paused?'已暂停':reader.pending?`待显示 ${reader.pending}`:''].filter(Boolean).join(' · '):'');
+    history.length=paintSurface({source:shownSource,draft,target:shownTarget,paragraph,hidden,
+      previous:history[0]?.text,older:history[1]?.text},rect,full,bounds);
+    // Identical text can still be a new trace. Do not skip paint acknowledgements.
     if(liveSession){
       for(const cue of reader.dropped.splice(0))if(cue.traceId&&!painted.has(cue.traceId))
         void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,skipped:true}).catch(()=>{});

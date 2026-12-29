@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {endpointFor,validateSettings,validateInput,parseSegments} from '../src/core/validation.ts';
 import {DEFAULT_SETTINGS,EMPTY_STATUS,EMPTY_VIDEO_STATUS,NO_VIDEO_CAPTION_MESSAGE,isPageStatus,isVideoStatus,migrateDefaultProfile,pageStatusOrIdle,videoStatusOrEmpty,type TranslationInput} from '../src/core/types.ts';
 import {Scheduler} from '../src/core/scheduler.ts';
-import {TranslationCache,cacheKey} from '../src/core/cache.ts';
+import {TranslationCache,cacheKey,cacheKeySync} from '../src/core/cache.ts';
 import {CompatibleAdapter,ProviderError,RateLimitError,readSSE,retryDelayMs} from '../src/core/provider.ts';
 import {isRateLimitPayload,RATE_LIMIT_BACKOFF_MS,rateLimitBackoffMs,RETRYABLE_BACKOFF_MS} from '../src/core/rate-limit.ts';
 import {SharedWork,pruneTabState} from '../src/core/shared.ts';
@@ -61,6 +61,22 @@ test('batch input rejects duplicate IDs and unbounded text before network',()=>{
   assert.throws(()=>validateInput({...input,blocks:[...input.blocks,...input.blocks]}));
   assert.throws(()=>validateInput({...input,blocks:[{id:'b',context:'',segments:[{id:'s',text:'x'.repeat(5001)}]}]}));
 });
+test('block keys are synchronous, deterministic across cloned inputs and isolate Unicode, boundaries and context without WebCrypto',async t=>{
+  const digest=t.mock.method(crypto.subtle,'digest',()=>{throw new Error('no asynchronous hash');});
+  const profile=DEFAULT_SETTINGS.profiles[0];
+  const key=cacheKeySync(profile,input);
+  assert.match(key,/^[a-f0-9]{32}$/);
+  assert.equal(await cacheKey(profile,structuredClone(input)),key);
+  const hit=new TranslationCache().lookupBlocks(profile,input);
+  assert.deepEqual(hit.keys,[key]);
+  const variant=(...texts:string[])=>cacheKeySync(profile,{...input,blocks:[{...input.blocks[0],segments:texts.map((text,i)=>({id:String(i),text}))}]});
+  assert.equal(variant('Read ','documentation',' carefully.'),key);
+  assert.notEqual(variant('Read documentation carefully.'),key);
+  assert.notEqual(variant('文🍣'),variant('文🍤'));
+  assert.notEqual(variant('a','b|c'),variant('a|b','c'));
+  assert.equal(new Set(Array.from({length:4096},(_,i)=>variant('字幕'+i+'。'))).size,4096);
+  assert.equal(digest.mock.callCount(),0);
+});
 test('cache key includes model, target and context, remaps IDs, and evicts least recently used entries',async()=>{
   const profile=DEFAULT_SETTINGS.profiles[0];const key=await cacheKey(profile,input);
   assert.notEqual(key,await cacheKey({...profile,model:'other'},input));
@@ -104,6 +120,37 @@ test('scheduler keeps bounded concurrency, prioritizes selections, and cancels q
   const page=scheduler.enqueue(0,new AbortController().signal,async()=>{events.push('page');return 'page';});
   const selection=scheduler.enqueue(10,new AbortController().signal,async()=>{events.push('selection');return 'selection';});
   cancelled.abort();release();await Promise.all([first,page,selection,rejected]);assert.equal(ran,false);assert.deepEqual(events,['first','selection','page']);
+});
+test('three slots per lane, immediate 429 cooldown at 2/4/8s, then four consecutive successes restore concurrency',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1700000000000});
+  const scheduler=new Scheduler(3,3),signal=new AbortController().signal;
+  const turn=()=>new Promise<void>(resolve=>setImmediate(resolve));
+  for(const lane of ['live','shared'] as const){
+    const started:number[]=[],release:Array<()=>void>=[];
+    const jobs=Array.from({length:15},(_,i)=>scheduler.enqueue(0,signal,async()=>{
+      started.push(i);await new Promise<void>(resolve=>{release[i]=resolve;});
+      if(i<5)throw new RateLimitError();
+      if(i===7)throw new Error('temporary');
+      return i;
+    },lane).catch(error=>error));
+    await turn();assert.deepEqual(started,[0,1,2]);
+    release[0]();release[1]();release[2]();await turn();
+    assert.equal(await scheduler.enqueue(0,signal,async()=>42,lane==='live'?'shared':'live'),42);
+    for(const [i,wait] of [2000,4000,8000].entries()){
+      t.mock.timers.tick(wait-1);await turn();assert.equal(started.length,3+i);
+      t.mock.timers.tick(1);await turn();assert.equal(started.length,4+i);
+      release[3+i]();await turn();
+    }
+    for(let i=6;i<=11;i++){
+      assert.equal(started.length,i+1);
+      release[i]();await turn();
+    }
+    assert.deepEqual(started.slice(-3),[12,13,14]);
+    release[12]();release[13]();release[14]();
+    const results=await Promise.all(jobs);
+    assert.ok(results.slice(0,5).every(x=>x instanceof RateLimitError));
+    assert.deepEqual(results.slice(-3),[12,13,14]);
+  }
 });
 const flushScheduler=()=>new Promise(resolve=>setTimeout(resolve,0));
 test('live requests enter while page jobs hold both shared slots',async()=>{

@@ -12,7 +12,7 @@
    - 若您主动开启「提炼背景时优先检索维基百科（Wiki）」并点击提炼，扩展仅会向公开的维基百科 API（`zh / en / ja.wikipedia.org`）查询提炼后的简短主题词（不携带 Cookie 或用户凭证），以获取词条首段作为真实参考背景；未开启时不会向任何百科站点发请求。
 2. **本地持久化数据清单与删除方式（`chrome.storage.local` · `TRUSTED_CONTEXTS` 隔离）**
    - **模型与语音配置**：API Key、模型地址、偏好设置与场景术语包（`settings`、`speechSettings`、`glossaryStore`、`captionLayout`），仅扩展界面与后台可访问，网页脚本无法读取。
-   - **双语字幕时间轴记录（`transcriptSessions`）**：在您主动开启视频字幕或实时语音翻译时，本地保存最近最多 10 场（总计不超过 3.5 MB，超额自动按时间淘汰）的字幕原文、译文、时间戳、视频页面标题与 URL，用于在侧边栏回看、点击跳转及导出字幕稿。您可随时在侧边栏删除单场记录或卸载扩展清除。
+   - **双语字幕时间轴记录（`transcriptIndex` 和 `transcriptSession:<id>`，迁移成功后清除旧 `transcriptSessions`）**：在您主动开启视频字幕或实时语音翻译时，本地保存最近最多 10 场（总计不超过 3.5 MB，超额自动按时间淘汰）的字幕原文、译文、时间戳、视频页面标题与 URL，用于在侧边栏回看、点击跳转及导出字幕稿。您可随时在侧边栏删除单场记录或卸载扩展清除。
    - **个人生词本（`vocabItems`）**：仅当您主动点击「☆ 收藏」时，本地保存所选词条、译文、上下文、来源页面标题与 URL（最多 2,000 条）。您可随时在侧边栏逐条移除或一键清空。
    - **离线 Pro 许可证（`licenseToken`）**：如您选择激活思译 Pro，本机仅保存经过 `Ed25519` 签名的离线凭证（可能包含订单 ID、套餐类型、有效期及可选脱敏邮箱），日常使用在本地完成离线验签，**不产生任何后台联网上报**；您可随时在设置页「解除激活」立即清除。
 3. **严格的按需触发边界**
@@ -32,7 +32,7 @@
 2. **Direct User-Configured API Calls**: Page text, captions, summaries, and tab audio are sent directly from your browser to the LLM / ASR endpoints you configure, and **only** after an explicit user action. Selection alone never sends text.
 3. **Local-Only Persistent Storage (`chrome.storage.local`, `TRUSTED_CONTEXTS`)**:
    - API keys, provider profiles, caption preferences, and glossary packs (`settings`, `speechSettings`, `glossaryStore`, `captionLayout`).
-   - Bounded recent bilingual caption timelines (`transcriptSessions`, up to 10 sessions / 3.5 MB cap, containing video title, URL, timestamps, source, and translation) for SidePanel review and export — deletable anytime in SidePanel.
+   - Bounded recent bilingual caption timelines (`transcriptIndex` and `transcriptSession:<id>`, replacing `transcriptSessions` after successful migration, up to 10 sessions / 3.5 MB cap, containing video title, URL, timestamps, source, and translation) for SidePanel review and export — deletable anytime in SidePanel.
    - User-starred vocabulary entries (`vocabItems`, up to 2,000 items, containing term, translation, context, source title, and URL) — removable anytime in SidePanel.
    - Optional offline-verified Ed25519 Pro license token (`licenseToken`, may contain order ID, plan, expiry, and optional email) — verified locally with zero network calls; removable anytime via "Deactivate".
 4. **Ephemeral Tab Audio**: Live speech translation uses `chrome.tabCapture` on the active tab only while explicitly enabled, never accesses your microphone or camera, and never stores audio recordings.

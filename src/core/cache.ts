@@ -22,8 +22,8 @@ export class TranslationCache {
   clear(){this.entries.clear();this.bytes=0;}
   snapshot(){return [...this.entries.values()];}
   size(){return {bytes:this.bytes,entries:this.entries.size};}
-  async lookupBlocks(profile:Profile,input:TranslationInput) {
-    const keys=await Promise.all(input.blocks.map(block=>cacheKey(profile,{...input,blocks:[block]})));
+  lookupBlocks(profile:Profile,input:TranslationInput) {
+    const keys=input.blocks.map(block=>cacheKeySync(profile,{...input,blocks:[block]}));
     const segments:Segment[]=[],missing:TranslationInput['blocks']=[];
     input.blocks.forEach((block,i)=>{
       const hit=this.get(keys[i],{...input,blocks:[block]});
@@ -38,15 +38,27 @@ export class TranslationCache {
     });
   }
 }
+// Preserve the Promise-based API for callers outside the hot path.
 export async function cacheKey(profile:Profile,input:TranslationInput) {
+  return cacheKeySync(profile,input);
+}
+export function cacheKeySync(profile:Profile,input:TranslationInput) {
   const glossary=isLiveSubtitle(input)&&typeof input.glossary==='string'&&input.glossary?input.glossary:undefined;
   const sceneContext=typeof input.sceneContext==='string'&&input.sceneContext.trim()?input.sceneContext.trim():undefined;
-  const value=JSON.stringify({version:3,profile:profile.id,type:profile.type,endpoint:profile.baseUrl,model:profile.model,
+  const value=JSON.stringify({version:4,profile:profile.id,type:profile.type,endpoint:profile.baseUrl,model:profile.model,
     json:profile.jsonMode,thinking:profile.disableThinking,target:input.target,kind:input.kind,
     ...(isLiveSubtitle(input)?{live:2,stream:profile.stream}:{}),
     ...(glossary?{glossary}:{}),
     ...(sceneContext?{sceneContext}:{}),
     blocks:input.blocks.map(b=>({context:b.context,texts:b.segments.map(s=>s.text)}))});
-  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));
-  return [...new Uint8Array(hash)].map(b=>b.toString(16).padStart(2,'0')).join('');
+  // Four mixed 32-bit lanes for an ephemeral cache fingerprint, never for authentication.
+  let a=0x9e3779b9,b=0x243f6a88,c=0xb7e15162,d=0x85a308d3;
+  for(let i=0;i<value.length;i++){
+    const x=value.charCodeAt(i);
+    a=b^Math.imul(a^x,0x85ebca77);
+    b=c^Math.imul(b^x,0xc2b2ae3d);
+    c=d^Math.imul(c^x,0x27d4eb2f);
+    d=a^Math.imul(d^x,0x165667b1);
+  }
+  return [a,b,c,d].map(x=>(x>>>0).toString(16).padStart(8,'0')).join('');
 }

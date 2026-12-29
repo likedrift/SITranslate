@@ -1,3 +1,4 @@
+import {rateLimitBackoffMs} from './rate-limit';
 interface Work<T> { priority: number; signal: AbortSignal; run: () => Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void; unlisten: () => void }
 export type SchedulerLane = 'shared' | 'live';
 /**
@@ -7,6 +8,9 @@ export type SchedulerLane = 'shared' | 'live';
  * Queued live work stays in arrival order so a later fragment cannot pass an earlier one.
  */
 export class Scheduler {
+  private pressure:Record<SchedulerLane,{until:number;hits:number;clean:number;timer?:ReturnType<typeof setTimeout>}>={
+    shared:{until:0,hits:0,clean:0},live:{until:0,hits:0,clean:0}
+  };
   private shared: Work<unknown>[] = [];
   private live: Work<unknown>[] = [];
   private sharedRunning = 0;
@@ -28,11 +32,35 @@ export class Scheduler {
   private start(job: Work<unknown>, lane: SchedulerLane) {
     job.unlisten();
     if (lane === 'live') this.liveRunning++; else this.sharedRunning++;
-    Promise.resolve().then(()=> {if(job.signal.aborted) throw new DOMException('已取消','AbortError'); return job.run();})
-      .then(job.resolve,job.reject).finally(()=>{if(lane==='live')this.liveRunning--;else this.sharedRunning--;this.pump();});
+    const state=this.pressure[lane],started=Date.now();
+    Promise.resolve().then(()=> {job.signal.throwIfAborted();return job.run();})
+      .then(value=>{
+        if(state.until&&started>=state.until&&!job.signal.aborted){
+          state.hits=0;
+          if(++state.clean===4)state.until=0;
+        }
+        job.resolve(value);
+      },error=>{
+        if(error?.rateLimited){
+          // Parallel responses to the same burst count as one cooldown.
+          if(started>=state.until){
+            state.until=Date.now()+rateLimitBackoffMs(state.hits++);
+            state.clean=0;
+          }
+        }else if(!job.signal.aborted&&started>=state.until)state.clean=0;
+        job.reject(error);
+      }).finally(()=>{if(lane==='live')this.liveRunning--;else this.sharedRunning--;this.pump();});
+  }
+  private capacity(lane:SchedulerLane,normal:number){
+    const state=this.pressure[lane];
+    if(!state.until)return normal;
+    const wait=state.until-Date.now();
+    if(wait<=0)return 1;
+    if(state.timer===undefined)state.timer=setTimeout(()=>{state.timer=undefined;this.pump();},wait);
+    return 0;
   }
   private pump() {
-    while(this.sharedRunning<this.concurrency && this.shared.length) this.start(this.shared.shift()!,'shared');
-    while(this.liveRunning<this.liveConcurrency && this.live.length) this.start(this.live.shift()!,'live');
+    while(this.shared.length&&this.sharedRunning<this.capacity('shared',this.concurrency))this.start(this.shared.shift()!,'shared');
+    while(this.live.length&&this.liveRunning<this.capacity('live',this.liveConcurrency))this.start(this.live.shift()!,'live');
   }
 }

@@ -427,8 +427,9 @@ function boot(){
     if(tornDown||syncFrame)return;
     syncFrame=requestAnimationFrame(()=>{
       syncFrame=0;
-      if(tornDown||!host.parentElement)return;
-      applyAdaptiveLayout(host.parentElement,true);
+      if(tornDown)return;
+      if(!observedBar||!host.isConnected||host.parentElement!==observedBar){schedule();return;}
+      applyAdaptiveLayout(observedBar,true);
       positionPanel();
     });
   }
@@ -438,28 +439,50 @@ function boot(){
   }
   function mount(){
     frame=0;if(tornDown)return;const bar=findVisibleBar();
-    if(bar&&host.parentElement!==bar){
-      applyAdaptiveLayout(bar,true);
-      if(ro&&observedBar!==bar){ro.disconnect();ro.observe(bar);observedBar=bar;}
-      void refresh();
+    if(bar&&observedBar===bar&&host.parentElement===bar)return;
+    mo.disconnect();ro?.disconnect();observedBar=bar;
+    if(opened)open(false);
+    if(!bar){
+      host.remove();
+      // Discovery is the only phase that needs document-wide observation.
+      mo.observe(document.documentElement,{childList:true,subtree:true});
+      return;
     }
-    else if(!bar&&host.isConnected){open(false);ro?.disconnect();observedBar=undefined;host.remove();}
+    applyAdaptiveLayout(bar,true);
+    // Delhi can arrive inside an existing classic bar. Never subscribe to
+    // unrelated descendants of the player, live chat or the rest of the page.
+    mo.observe(bar,{childList:true,subtree:site==='youtube'&&!bar.matches(YOUTUBE_DELHI_BAR)});
+    const parent=bar.parentElement;
+    if(parent&&parent!==document.body&&parent!==document.documentElement)mo.observe(parent,{childList:true});
+    ro?.observe(bar);
+    void refresh();
   }
   const schedule=()=>{if(!tornDown&&!frame)frame=requestAnimationFrame(mount);};
   const mo=new MutationObserver(mutations=>{
     if(tornDown||syncing)return;
-    checkNav();
-    const bar=host.parentElement;
-    if(!host.isConnected||!bar?.matches(barSelector)){schedule();return;}
-    if(isYouTubeControlBar(bar)){
-      if(!bar.matches(YOUTUBE_DELHI_BAR)&&mutations.some(m=>bar.contains(m.target)))schedule();
+    const bar=observedBar;
+    if(!bar){
+      if(!frame&&mutations.some(m=>[...m.addedNodes].some(n=>n instanceof Element&&(n.matches(barSelector)||n.querySelector(barSelector)))))schedule();
+      return;
+    }
+    if(!host.isConnected||host.parentElement!==bar||!bar.matches(barSelector)){schedule();return;}
+    if(site==='youtube'){
+      if(!bar.matches(YOUTUBE_DELHI_BAR)&&bar.querySelector(YOUTUBE_DELHI_BAR))schedule();
     }else if(mutations.some(m=>m.target===bar))scheduleSync();
   });
-  mo.observe(document.documentElement,{childList:true,subtree:true});
+  const navigation=(window as Window&{navigation?:EventTarget}).navigation;
+  // A zero-size player can detach without a resize, and a replacement can
+  // acquire its class after insertion. Only rediscover if missing or detached.
+  const health=setInterval(()=>{
+    if(tornDown||document.visibilityState!=='visible')return;
+    if(!navigation)checkNav();
+    if(!observedBar||!host.isConnected||host.parentElement!==observedBar||!observedBar.matches(barSelector))schedule();
+  },2000);
   const onYtNav=()=>{if(tornDown)return;lastUrl=location.href;open(false);notice='';schedule();void refresh();};
   const onVis=()=>{if(!tornDown&&document.visibilityState==='visible'){schedule();void refresh();}};
   const onMsg=(message:any,sender:chrome.runtime.MessageSender)=>{if(!tornDown&&sender.id===chrome.runtime.id&&message?.type==='player:refresh')void refresh();};
   window.addEventListener('popstate',checkNav);
+  navigation?.addEventListener('currententrychange',checkNav);
   window.addEventListener('resize',scheduleSync,{passive:true});
   document.addEventListener('fullscreenchange',scheduleSync);
   document.addEventListener('yt-navigate-finish',onYtNav);
@@ -470,6 +493,7 @@ function boot(){
     if(poll){clearInterval(poll);poll=undefined;}
     if(frame){cancelAnimationFrame(frame);frame=0;}
     if(syncFrame){cancelAnimationFrame(syncFrame);syncFrame=0;}
+    clearInterval(health);
     mo.disconnect();ro?.disconnect();observedBar=undefined;
     document.removeEventListener('pointerdown',onDocPointerDown,{capture:true});
     document.removeEventListener('keydown',onDocKeyDown,{capture:true});
@@ -478,6 +502,7 @@ function boot(){
     document.removeEventListener('fullscreenchange',scheduleSync);
     document.removeEventListener('scroll',positionPanel,{capture:true});
     window.removeEventListener('popstate',checkNav);
+    navigation?.removeEventListener('currententrychange',checkNav);
     document.removeEventListener('yt-navigate-finish',onYtNav);
     document.removeEventListener('visibilitychange',onVis);
     try{chrome.runtime.onMessage.removeListener(onMsg);}catch{}

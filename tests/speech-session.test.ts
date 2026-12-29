@@ -123,13 +123,13 @@ describe('live translation session',{concurrency:1},()=>{
       assert.equal(report.outcomes.completed,3);assert.equal(report.outcomes.pending,0);
     }finally{slow.resolve();clock.restore();}
   });
-  test('one long Japanese final can use both free slots plus eight pending slots, with distinct media times',async()=>{
+  test('one long Japanese final can use all three free slots plus eight pending slots, with distinct media times',async()=>{
     const entries:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
-    const lines=Array.from({length:10},(_,i)=>String(i+1).padStart(2,'0')+'番の話題です'+'ね'.repeat(32)+'。');
+    const lines=Array.from({length:11},(_,i)=>String(i+1).padStart(2,'0')+'番の話題です'+'ね'.repeat(32)+'。');
     installChrome(activeSession(),{},[]);
     const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
       onTranscript:entry=>entries.push(entry),cancel(){},translate:translating(seen,jobs,async()=>{})});
-    const ends=[1100,1400,1900,2300,3100,3910,4880,6100,7400,9100];
+    const ends=[1100,1400,1900,2300,3100,3910,4880,6100,7400,8100,9100];
     await speech.route({...transcript('story',lines.join('')),beginMs:800,endMs:9100,
       wordEnds:ends.map((end,i)=>[lines[0].length*(i+1),end])},offscreen);
     await drain(jobs);
@@ -826,7 +826,7 @@ describe('live translation session',{concurrency:1},()=>{
     assert.equal(finalStatus.lastTranslation,'接下来的话题。');
     assert.equal(captions.some(m=>typeof m.translation==='string'&&m.translation.includes('大阪城大厅')),false);
   });
-  test('2-way ordered pipeline prefetches next sentence concurrently, preserves strict on-screen order, and emits only completed translations',async()=>{
+  test('3-way ordered pipeline prefetches next sentence concurrently, preserves strict on-screen order, and emits only completed translations',async()=>{
     const captions:Record<string,unknown>[]=[],jobs:Promise<unknown>[]=[],seen:string[]=[];
     installChrome(activeSession(),speechLocal(),captions);
     const gate1=deferred(),gate2=deferred();
@@ -851,7 +851,7 @@ describe('live translation session',{concurrency:1},()=>{
       await speech.route(transcript('p1','第一句。'),offscreen);
       await speech.route(transcript('p2','第二句。'),offscreen);
       for(let i=0;i<10;i++)await Promise.resolve();
-      // Both sentences must launch concurrently in the 2-way pipeline without streaming partial translations.
+      // Both sentences must launch concurrently in the 3-way pipeline without streaming partial translations.
       assert.deepEqual(seen,['第一句。','第二句。']);
       assert.equal(captions.some(m=>m.partial===true),false);
       // Finish Sentence 1 -> only Sentence 1 commits; Sentence 2 stays buffered until complete.
@@ -927,21 +927,40 @@ function installClock(start:number){
   };
 }
 
+test('an older speech snapshot obtains page context once for translations and timeline entries',async()=>{
+  const entries:any[]=[],urls:(string|undefined)[]=[],jobs:Promise<unknown>[]=[],url='https://example.test/recovered';
+  installChrome(activeSession(),{},[]);
+  let queries=0;
+  Object.assign(chrome.tabs,{get:async(id:number)=>{queries++;return {id,url,title:'Recovered'};}});
+  const request=translating([],jobs,async()=>{});
+  const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
+    onTranscript:entry=>entries.push(entry),
+    translate:(input,tab,observer,controller,pageUrl)=>{urls.push(pageUrl);return request(input,tab,observer);}});
+  for(const text of ['一。','二。'])await speech.route(transcript(text,text),offscreen);
+  await drain(jobs);
+  assert.equal(queries,1);
+  assert.deepEqual(urls,[url,url]);
+  assert.deepEqual(entries.map(e=>[e.url,e.title]),[[url,'Recovered'],[url,'Recovered']]);
+});
+
 test('default mode suppresses partials including handoff, releases a network slot and retains ordered commits',async()=>{
-  const captions:any[]=[],seen:string[]=[],gates=[deferred(),deferred(),deferred()],jobs:Promise<unknown>[]=[];
-  installChrome(activeSession(),{},captions);
+  const captions:any[]=[],seen:string[]=[],gates=[deferred(),deferred(),deferred(),deferred()],jobs:Promise<unknown>[]=[];
+  const session=activeSession(),url='https://www.youtube.com/watch?v=known';
+  session.speechState.pageUrl=url;
+  installChrome(session,{},captions);
   const c=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,cancel(){},
-    translate:(input,tab,observer)=>{
+    translate:(input,tab,observer,controller,pageUrl)=>{
+      assert.equal(pageUrl,url);
       assert.equal(observer?.text,undefined);
       return translating(seen,jobs,async()=>gates[seen.length-1].promise)(input,tab,observer);
     }});
-  const lines=['一。','二。','三。'];
+  const lines=['一。','二。','三。','四。'];
   try{
     for(const text of lines)await c.route(transcript(text,text),offscreen);
-    assert.deepEqual(seen,lines.slice(0,2));
+    assert.deepEqual(seen,lines.slice(0,3));
     gates[1].resolve();await drain([]);
     assert.deepEqual(seen,lines);assert.ok(!captions.some(m=>m.translation));
-    gates[0].resolve();gates[2].resolve();await drain(jobs);
+    gates[3].resolve();gates[2].resolve();gates[0].resolve();await drain(jobs);
     assert.deepEqual(captions.filter(m=>m.translation).map(m=>m.source),lines);
     assert.ok(!captions.some(m=>m.partial||m.preview));
   }finally{for(const gate of gates)gate.resolve();}

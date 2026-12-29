@@ -219,7 +219,7 @@ function boot(){
       }
       if(batch.length)await requestBatch(batch,run);else await yieldThread();
     }};
-    try{await Promise.all([worker(),worker()]);}
+    try{await Promise.all([worker(),worker(),worker()]);}
     catch(error){if(run===generation&&active)status.message=error instanceof Error?error.message:'翻译执行异常，请重试。';}
     finally{if(run===generation){processing=false;status.state=active&&config?.dynamic?'watching':active?'done':'stopped';publish(true);}}
     if(run===generation&&pending.length&&active)void drain(run);
@@ -252,6 +252,18 @@ function boot(){
     if(sequence!==before)void drain(run);
     else if(status.limited!==limited)publish();
   }
+  // A style-only change cannot reveal untranslated children on a completed leaf.
+  // Check the exact DOM shape without querying layout. Containers (including shadow
+  // hosts) and records awaiting a display change still take the normal scan path.
+  function settledLeaf(element:Element){
+    if(element.shadowRoot)return false;
+    const node=element.firstChild;
+    if(!node)return true;
+    if(!(node instanceof Text))return false;
+    const record=records.get(node);
+    if(!record||record.display!==status.display||record.applied!==node.data)return false;
+    return record.annotation?node.nextSibling===record.annotation&&!record.annotation.nextSibling:!node.nextSibling;
+  }
   function watch(){
     const run=generation;
     let changed=new Set<Node>(),removed=false;
@@ -276,7 +288,11 @@ function boot(){
         if(!removed)for(const node of event.removedNodes){
           if(!(node instanceof Element&&node.hasAttribute('data-si-owned'))){removed=true;break;}
         }
-        if(event.type==='attributes')changed.add(event.target);
+        if(event.type==='attributes'){
+          if(changed.has(event.target))continue;
+          if((event.attributeName==='class'||event.attributeName==='style')&&event.target instanceof Element&&settledLeaf(event.target))continue;
+          changed.add(event.target);
+        }
         else if(event.type==='characterData'){const record=records.get(event.target as Text);if(record&&event.target.textContent===record.applied)continue;changed.add(event.target);}
         else for(const node of event.addedNodes)if(!(node instanceof Element&&node.hasAttribute('data-si-owned')))changed.add(node);
       }

@@ -9,6 +9,21 @@ el('caption-pause-note').textContent=PAUSE_SCROLL_POPUP_NOTE;
 let speechProfileId:string|undefined;
 let settings:Settings;let busy=false,pageRunning=false,pageRefresh=0,speechConnecting=false;let currentTab:chrome.tabs.Tab|undefined;
 const IDLE_VIDEO_COPY='有字幕的视频可开启翻译。';
+let videoActive=false,speechActive=false;
+let videoRefresh:symbol|undefined,speechRefresh:symbol|undefined;
+let pollMs=0,pollTimer:ReturnType<typeof setInterval>|undefined;
+const diagnostics=el<HTMLDetailsElement>('speech-diagnostics');
+function syncPolling(){
+  const delay=videoActive||speechActive||diagnostics.open?1000:5000;
+  if(delay===pollMs)return;
+  clearInterval(pollTimer);
+  pollMs=delay;
+  pollTimer=setInterval(()=>{
+    if(!videoRefresh)void refreshVideo();
+    if(!speechRefresh)void refreshSpeech();
+    if(diagnostics.open)void refreshDiagnostics();
+  },delay);
+}
 function setBadge(id:string,text:string,live=false){
   const node=el(id);node.textContent=text;node.hidden=!text;node.classList.toggle('live',live);
 }
@@ -63,26 +78,45 @@ async function refresh(){
 function trimDot(text:string){return text.replace(/[。.]+\s*$/,'').trim();}
 function paintVideo(s:VideoStatus){
   if(!isVideoStatus(s))s={...EMPTY_VIDEO_STATUS};
+  videoActive=s.state==='loading'||s.state==='active';
+  syncPolling();
   const message=s.message===IDLE_VIDEO_COPY?'':trimDot(s.message);
   const idle=s.state==='idle';
   el('video-state').textContent=[s.source,message,s.completed?`已译 ${s.completed} 条字幕`:''].filter(Boolean).join(' · ')||(idle?'未开始':'');
   el('video-state').hidden=idle;
   setBadge('video-badge',s.state==='active'?'运行中':s.state==='loading'?'读取中':'',s.state==='active'||s.state==='loading');
   if(!idle&&s.state!=='loading'&&s.source!=='标签页音频')openFold('video-fold');
-  el<HTMLButtonElement>('video-stop').disabled=!['loading','active'].includes(s.state);
+  el<HTMLButtonElement>('video-stop').disabled=!videoActive;
   el('video-retry').hidden=s.state!=='active'||s.source==='标签页音频';
   el<HTMLButtonElement>('video-start').disabled=s.state==='loading';
   el('video-start').textContent=s.state==='active'?'重新开始':s.state==='loading'?'正在读取字幕状态…':'翻译视频字幕';
 }
 function paintVideoUnavailable(message:string){
+  videoActive=false;
+  syncPolling();
   el('video-state').textContent=message;el('video-state').hidden=false;
   el<HTMLButtonElement>('video-stop').disabled=true;
   el('video-retry').hidden=true;
   el<HTMLButtonElement>('video-start').disabled=true;
   el('video-start').textContent='当前页面不可用';
 }
-async function refreshVideo(){try{paintVideo(await rpc<VideoStatus>('video:status'));}catch(err){paintVideoUnavailable(err instanceof Error?err.message:'无法读取字幕状态。');}}
-async function videoAction(action:string){try{error('');if(action==='start')await preferences();paintVideo(await rpc<VideoStatus>('video:action',{action,bilingual:el<HTMLInputElement>('video-bilingual').checked}));}catch(err){error(err instanceof Error?err.message:'无法操作视频字幕。');}}
+async function refreshVideo(){
+  const token=videoRefresh=Symbol();
+  try{
+    const status=await rpc<VideoStatus>('video:status');
+    if(token===videoRefresh)paintVideo(status);
+  }catch(err){if(token===videoRefresh)paintVideoUnavailable(err instanceof Error?err.message:'无法读取字幕状态。');}
+  finally{if(token===videoRefresh)videoRefresh=undefined;}
+}
+async function videoAction(action:string){
+  try{
+    error('');
+    if(action==='start')await preferences();
+    const status=await rpc<VideoStatus>('video:action',{action,bilingual:el<HTMLInputElement>('video-bilingual').checked});
+    videoRefresh=undefined;
+    paintVideo(status);
+  }catch(err){error(err instanceof Error?err.message:'无法操作视频字幕。');}
+}
 for(const [id,action] of [['video-start','start'],['video-stop','stop'],['video-retry','retry']])el(id).addEventListener('click',()=>void videoAction(action));
 el('video-bilingual').addEventListener('change',()=>void rpc('caption:save',{patch:{showOriginal:el<HTMLInputElement>('video-bilingual').checked}}).catch(err=>error(err instanceof Error?err.message:'无法保存字幕显示设置。')));
 async function action(action:string){
@@ -172,7 +206,31 @@ chrome.storage.onChanged.addListener((changes,area)=>{
 chrome.permissions.onAdded.addListener(()=>void refreshSelection());
 chrome.permissions.onRemoved.addListener(()=>void refreshSelection());
 void init().catch(err=>error(err.message));
-async function refreshSpeech(){try{const s=speechStatusOrIdle(await rpc<SpeechStatus>('speech:status'));const base=s.state==='idle'?'未开始':trimDot(s.message);const restart=/开始实时翻译/.test(s.message)&&['stopped','error'].includes(s.state);el('speech-state').hidden=s.state==='idle';el('speech-state').textContent=restart?s.message:base+(s.seconds?` · ${Math.floor(s.seconds/60)}分${String(s.seconds%60).padStart(2,'0')}秒 · 已译 ${s.completed} 段`:'');el('speech-state').className=restart?'status attention':'status';setBadge('speech-badge',s.state==='active'?'运行中':s.state==='connecting'?'连接中':'',s.state==='active'||s.state==='connecting');if(s.state!=='idle')openFold('speech-fold');speechConnecting=s.state==='connecting';el<HTMLButtonElement>('speech-stop').disabled=!['active','connecting'].includes(s.state);el<HTMLButtonElement>('speech-start').disabled=speechConnecting;el('speech-start').textContent=s.state==='active'?'重新开始':'开始实时翻译';el('speech-usage').hidden=!s.asrUsage;if(s.asrUsage)el('speech-usage').textContent=`已收到语音用量：输入 ${s.asrUsage.inputTokens.toLocaleString()} / 输出 ${s.asrUsage.outputTokens.toLocaleString()} Token（非最终账单）`;el('speech-timing').hidden=!s.timing;if(s.timing)el('speech-timing').textContent=`最近一段：排队 ${s.timing.queueMs}ms · 翻译 ${s.timing.translationMs}ms（从识别文本确认后计时）`;}catch{}}
+async function refreshSpeech(){
+  const token=speechRefresh=Symbol();
+  try{
+    const s=speechStatusOrIdle(await rpc<SpeechStatus>('speech:status'));
+    if(token!==speechRefresh)return;
+    speechActive=s.state==='active'||s.state==='connecting';
+    syncPolling();
+    const base=s.state==='idle'?'未开始':trimDot(s.message);
+    const restart=/开始实时翻译/.test(s.message)&&['stopped','error'].includes(s.state);
+    el('speech-state').hidden=s.state==='idle';
+    el('speech-state').textContent=restart?s.message:base+(s.seconds?` · ${Math.floor(s.seconds/60)}分${String(s.seconds%60).padStart(2,'0')}秒 · 已译 ${s.completed} 段`:'');
+    el('speech-state').className=restart?'status attention':'status';
+    setBadge('speech-badge',s.state==='active'?'运行中':s.state==='connecting'?'连接中':'',speechActive);
+    if(s.state!=='idle')openFold('speech-fold');
+    speechConnecting=s.state==='connecting';
+    el<HTMLButtonElement>('speech-stop').disabled=!speechActive;
+    el<HTMLButtonElement>('speech-start').disabled=speechConnecting;
+    el('speech-start').textContent=s.state==='active'?'重新开始':'开始实时翻译';
+    el('speech-usage').hidden=!s.asrUsage;
+    if(s.asrUsage)el('speech-usage').textContent=`已收到语音用量：输入 ${s.asrUsage.inputTokens.toLocaleString()} / 输出 ${s.asrUsage.outputTokens.toLocaleString()} Token（非最终账单）`;
+    el('speech-timing').hidden=!s.timing;
+    if(s.timing)el('speech-timing').textContent=`最近一段：排队 ${s.timing.queueMs}ms · 翻译 ${s.timing.translationMs}ms（从识别文本确认后计时）`;
+  }catch{}
+  finally{if(token===speechRefresh)speechRefresh=undefined;}
+}
 el('speech-start').addEventListener('click',async()=>{
   const btn=el<HTMLButtonElement>('speech-start');
   if(btn.disabled)return;
@@ -299,12 +357,7 @@ el('popup-context-generate').addEventListener('click',async()=>{
 });
 el('popup-context-edit').addEventListener('click',()=>void chrome.tabs.create({url:chrome.runtime.getURL('options.html#context-box')}));
 async function refreshDiagnostics(){try{const d=await rpc<any>('speech:diagnostics');const labels:Record<string,string>={asrMs:'识别返回（估算）',commitMs:'本地组句',queueMs:'待译排队',schedulerMs:'模型调度',firstTokenMs:'模型首 Token',firstTextMs:'模型首段译文',translationMs:'译文完成',displayWaitMs:'显示缓冲',firstPaintMs:'提交到上屏',audioToPaintMs:'句末到上屏（估算）'};const summary=`最近 ${d.samples} 个片段 · 浏览会话累计中间识别 ${d.counters.asrIntermediate} 次，其中含稳定文字 ${d.counters.asrStableIntermediate} 次`;const warning=d.rows.some((r:any)=>r.streaming===false)?'部分文字请求未开启流式响应，需在模型设置开启才能渐进显示。':'';el('speech-diagnostics-summary').textContent=warning?`${summary}\n${warning}`:summary;const dump=Object.entries(d.metrics).map(([key,v]:[string,any])=>`${labels[key]??key}：P50 ${v.p50}ms / P95 ${v.p95}ms（${v.samples} 段）`).join('\n');const node=el('speech-diagnostics-dump');node.textContent=dump;node.hidden=dump.length===0;}catch{}}
-el('speech-diagnostics').addEventListener('toggle',()=>{if((el('speech-diagnostics') as HTMLDetailsElement).open)void refreshDiagnostics();});
+diagnostics.addEventListener('toggle',()=>{syncPolling();if(diagnostics.open)void refreshDiagnostics();});
 el('speech-diagnostics-clear').addEventListener('click',()=>void rpc('speech:diagnostics-clear').then(refreshDiagnostics).catch(e=>error(e.message)));
 el('speech-diagnostics-export').addEventListener('click',async()=>{try{const d=await rpc<any>('speech:diagnostics');const url=URL.createObjectURL(new Blob([JSON.stringify({...d,exportedAt:new Date().toISOString(),notes:['仅本地最近100段数字计时，无原文/译文/音频/Key/网址。术语只记录是否启用。','首Token不等于首段可显示译文。','ASR及句末到上屏由上传音频帧与ASR时间戳估算，缺失时不计，排除YouTube/CDN延迟。','上屏使用可见页连续两次requestAnimationFrame估算，非硬件呈现时间。']},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='si-translate-latency.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){error(e instanceof Error?e.message:'导出失败。');}});
-// Single consolidated 1 s ticker for active popup panels.
-setInterval(()=>{
-  void refreshVideo();
-  void refreshSpeech();
-  if((el('speech-diagnostics') as HTMLDetailsElement).open)void refreshDiagnostics();
-},1000);
+syncPolling();

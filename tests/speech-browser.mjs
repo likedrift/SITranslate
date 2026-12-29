@@ -239,10 +239,23 @@ try{
   });
   await step('Slow translation merges adjacent short pending sentences instead of dropping them',async()=>{
     await activate();await rpc('speech:start');await until(async()=> (await rpc('speech:status')).completed>0);translationDelay=1000;const before=requests.length;
-    const emit=n=>mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'bounded-'+n,transcript:`検証待機${n}。`});emit(1);await until(()=>requests.length>before);
-    for(let n=2;n<=6;n++){emit(n);await new Promise(r=>setTimeout(r,25));}
-    const merged=[3,4,5,6].map(n=>`検証待機${n}。`).join('');
-    await until(async()=> (await rpc('speech:status')).lastTranslation==='译：'+merged);assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証待機1。','検証待機2。',merged]);translationDelay=0;await rpc('speech:stop');
+    await worker.evaluate(()=>{
+      const get=chrome.tabs.get;
+      let calls=0;
+      chrome.tabs.get=(...args)=>{calls++;return get.apply(chrome.tabs,args);};
+      globalThis.endTabProbe=()=>{chrome.tabs.get=get;delete globalThis.endTabProbe;return calls;};
+    });
+    try{
+      const emit=n=>mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'bounded-'+n,transcript:`検証待機${n}。`});emit(1);await until(()=>requests.length>before);
+      for(let n=2;n<=6;n++){emit(n);await new Promise(r=>setTimeout(r,25));}
+      const merged=[4,5,6].map(n=>`検証待機${n}。`).join('');
+      await until(async()=> (await rpc('speech:status')).lastTranslation==='译：'+merged);assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),['検証待機1。','検証待機2。','検証待機3。',merged]);
+    }finally{
+      const calls=await worker.evaluate(()=>globalThis.endTabProbe());
+      translationDelay=0;await rpc('speech:stop');
+      await writeFile('artifacts/live-ipc.json',JSON.stringify({sentences:6,translationRequests:requests.length-before,tabLookups:calls},null,2));
+      assert.equal(calls,0,'known live session URL must cover both translation and timeline writes');
+    }
   });
   await step('Default sentence mode stitches a Japanese breath into one request and shows a four-line paragraph with an unlabelled predecessor',async()=>{
     assert.equal((await rpc('caption:get')).readingMode,'sentence');
