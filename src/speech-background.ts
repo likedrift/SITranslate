@@ -2,7 +2,7 @@ import {DEFAULT_SPEECH,IDLE_SPEECH,isSpeechStatus,clipSpeechContextForModel,norm
 import {normalizeGlossaries,type GlossaryStore} from './core/glossary';
 import {liveInterruptHint} from './core/live-hints';
 import type {PublicConfig,TranslationInput,TranslationResult,TranslationObserver} from './core/types';
-import {Utterances,SemanticThoughtBuffer,pieceItemId,enqueuePiece,containsInsertion,withoutPiecePart,replacePiecePart,LIVE_QUEUE_LIMIT,pieceParts,pieceTraceIds,type SpeechPiece} from './core/utterances';
+import {Utterances,SemanticThoughtBuffer,endsSpokenSentence,pieceItemId,enqueuePiece,containsInsertion,withoutPiecePart,replacePiecePart,LIVE_QUEUE_LIMIT,pieceParts,pieceTraceIds,type SpeechPiece} from './core/utterances';
 import {timedWords,timeSpeechPiece,type LiveTiming} from './core/live-timing';
 import {SpeechDiagnostics,diagnosticSettings,type SpeechTrace} from './core/speech-diagnostics';
 import {LiveDialogueMemory,liveGlossary,liveRequestContext,isLiveContextLeak} from './core/live-translate';
@@ -317,7 +317,12 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
         if(!late)dialogue.add(text,translation);
         const entryId=state.timeOffsetMs?state.timeOffsetMs+'-'+id:id;
         deps.onTranscript?.({sessionId:state.sessionId,tabId:state.tabId,url:state.pageUrl,title:state.pageTitle,id:entryId,startMs:startMs!,endMs,source:text,translation});
-        await caption({source:head.item.text,translation,order:head.item.order,late,pieceId:head.item.id,version:head.version,traceId:head.traceId,sourceEndAt:head.item.sourceEndAt});
+        // A coalesced request uses the first id even if it spans several ASR items.
+        // A late full stop may exist only in the next piece's source prefix.
+        const first=head.parts[0];
+        const mixedItems=head.parts.some(part=>pieceItemId(part)!==pieceItemId(first));
+        await caption({source:text,translation,order:head.item.order,late,pieceId:id,version:head.version,
+          traceId:head.traceId,sourceEndAt:head.item.sourceEndAt,mixedItems,startsSentence:endsSpokenSentence(first.context??'')});
         await persist();
       }
     }finally{
@@ -524,7 +529,9 @@ export function createSpeechController(deps:{ready:Promise<unknown>;config:(prof
       // A late correction still belongs in the translation pipeline. It must
       // not pull the live Japanese preview back to an earlier utterance.
       if(order>=previewOrder){
-        const fixed=m.final&&!text?utterances.stableText(itemId):text;
+        // Preserve the ASR word boundary without changing the trimmed translation input.
+        const gap=text&&preview&&/\s$/u.test(raw)&&!/^\s/u.test(preview)?' ':'';
+        const fixed=m.final&&!text?utterances.stableText(itemId):text+gap;
         state.lastSource=fixed+preview;
         previewOrder=order;
         const snapshot={source:state.lastSource,fixed,draft:preview,itemId,at:Date.now()};

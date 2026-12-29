@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {LIVE_IDLE_MS,LiveReader,livePageMs,type LiveCaption} from '../src/core/live-reader.ts';
+import {LIVE_IDLE_MS,LiveReader,livePageMs,canMergeContinuation,captionParts,type LiveCaption} from '../src/core/live-reader.ts';
 import {SmoothTextPacer} from '../src/core/live-pacer.ts';
 
 function cue(id:string,at:number,final=true,text='这场演出马上就要开始了。',version=id):LiveCaption{
@@ -239,6 +239,120 @@ test('silence hides an idle translation without clearing history, interrupting p
   reader.receive(cue('x',9000,false,'半句话'),9000,'live');
   assert.equal(reader.visible(10000)?.text,'半句话');
   assert.equal(reader.visible(19000),undefined);
+});
+
+function part(id:string,source:string,text:string,at:number,version=id):LiveCaption{
+  return {...cue(id,at,true,text,version),source,sourceEndAt:at-20};
+}
+
+test('one unfinished ASR sentence grows in place in all modes and advances as a single complete pair',()=>{
+  for(const mode of ['sentence','balanced','live']){
+    const r=new LiveReader();
+    r.receive(part('asr:item:0','雨が降って、','因为下雨，',100),100,mode);
+    r.receive(part('asr:item:1','試合は','比赛',120),120,mode);
+    r.receive(part('asr:item:2','延期です。','延期。',140),140,mode);
+    assert.equal(r.currentId,'asr:item:0');
+    assert.equal(r.current?.source,'雨が降って、試合は延期です。');
+    assert.equal(r.current?.text,'因为下雨，比赛延期。');
+    assert.equal(r.previous,undefined);assert.equal(r.pending,0);
+    assert.deepEqual(captionParts(r.current!).map(p=>[p.traceId,p.sourceEndAt,p.arrivedAt]),
+      [['asr:item:0',80,100],['asr:item:1',100,120],['asr:item:2',120,140]]);
+    r.receive(part('asr:item:3','次の話です。','下一件事。',3000),3000,mode);
+    assert.equal(r.currentId,'asr:item:3');
+    assert.equal(r.visiblePrevious?.text,'因为下雨，比赛延期。');
+    r.back(3100);assert.equal(r.current?.source,'雨が降って、試合は延期です。');
+    r.latest(3200);assert.equal(r.current?.text,'下一件事。');
+  }
+});
+
+test('part revisions update the exact member of a queued, displayed or historical group and keep its first arrival',()=>{
+  const r=new LiveReader();
+  r.receive(cue('prior',0),0);
+  r.receive(part('talk:0','We will','我们会',50),50);
+  r.receive(part('talk:1','travel','出发',75),75);
+  r.receive(part('talk:2','soon.','了。',100),100);
+  assert.equal(r.pending,1);assert.equal(r.items.length,2);
+  r.receive(part('talk:1','leave','离开',110,'edit1'),110);
+  r.tick(2400);
+  assert.equal(r.current?.source,'We will leave soon.');
+  r.receive({...part('talk:0','They will','他们会',2500,'edit0'),late:true},2500);
+  assert.equal(r.current?.source,'They will leave soon.');
+  assert.equal(r.current?.arrivedAt,50);
+  assert.equal(r.current?.text,'他们会离开了。');
+  r.receive(cue('after',5000),5000);
+  r.receive(part('talk:2','today.','今天。',5100,'edit2'),5100);
+  assert.equal(r.currentId,'after');
+  assert.equal(r.previous?.source,'They will leave today.');
+  assert.deepEqual(captionParts(r.previous!).map(p=>p.traceId),['edit0','edit1','edit2']);
+  assert.equal(r.items.length,3);
+  assert.equal(r.dropped.length,0);
+});
+
+test('closed sentences, late punctuation, missing or unrelated ids and mixed backend batches never join',()=>{
+  const a=part('x:4','The result is 3.14','Result:',0),b=part('x:5','per person.','per person.',20);
+  assert.ok(canMergeContinuation(a,b));
+  assert.ok(canMergeContinuation({...a,order:1},{...b,order:1}));
+  assert.ok(canMergeContinuation({...a,order:1},{...b,id:'x:3',order:1.5}));
+  for(const end of ['。','！','？','!','?','…','.',".”",'！」','？』','。”）','."  ']){
+    assert.ok(!canMergeContinuation({...a,source:'Done'+end},b),end);
+  }
+  for(const patch of [{id:'x'},{id:'other:5'},{id:'x:3'},{id:'x:4'},{id:'x:5a'},{id:':5'},
+    {final:false},{late:true},{mixedItems:true},{startsSentence:true},{arrivedAt:10001}]){
+    assert.ok(!canMergeContinuation(a,{...b,...patch}),JSON.stringify(patch));
+  }
+  for(const patch of [{final:false},{late:true},{mixedItems:true},{id:'x'}]){
+    assert.ok(!canMergeContinuation({...a,...patch},b));
+  }
+  const r=new LiveReader();
+  r.receive(a,0,'live');r.receive(b,20,'live');
+  assert.equal(r.current?.text,'Result: per person.');
+});
+
+test('merge bounds use the first arrival, Unicode text and the actual single-card page budget',()=>{
+  const a=part('x:0','前','字'.repeat(89),0);
+  assert.ok(canMergeContinuation(a,part('x:1','後','🌸',10000)));
+  assert.ok(!canMergeContinuation(a,part('x:1','後','🌸。',10000)));
+  const r=new LiveReader();
+  r.receive(part('x:0','最初','原',0),0,'sentence');
+  r.receive(part('x:1','中間','中',9900),9900,'sentence');
+  r.receive(part('x:2','最後','末',10100),10100,'sentence');
+  assert.equal(r.current?.text,'末');assert.equal(r.previous?.text,'原中');
+  r.pageCount=c=>c.source.length>3?2:1;
+  r.receive(part('x:3','です','句',10300),10300,'sentence');
+  assert.equal(r.current?.text,'句');assert.equal(r.previous?.text,'末');
+});
+
+test('a longer or newly closed revision is repartitioned in place without losing the following parts',()=>{
+  for(const change of ['period','length','geometry']){
+    const reader=new LiveReader();
+    reader.pageCount=c=>c.source.length>6?2:1;
+    for(let i=0;i<3;i++)reader.receive(part('u:'+i,'文'+i,'译'+i,i),i,'sentence');
+    assert.equal(reader.items.length,1);
+    reader.paused=true;
+    const source=change==='period'?'完。':change==='geometry'?'新的句子有':'字';
+    const text=change==='length'?'变'.repeat(89):'改';
+    reader.receive({...part('u:0',source,text,30,'new'),late:true},30,'sentence');
+    assert.equal(reader.current?.text,text);assert.equal(reader.pending,1);
+    reader.forward(50);assert.equal(reader.current?.text,'译1译2');
+    assert.deepEqual(reader.items.flatMap(c=>captionParts(c).map(p=>p.traceId)),['new','u:1','u:2']);
+    assert.deepEqual(reader.dropped,[]);
+  }
+});
+
+test('a continuation refreshes the burst deadline without delaying independent co-visible finals',()=>{
+  const r=new LiveReader();
+  r.historyCapacity=()=>0;
+  r.receive(part('a:0','考え','想',0),0,'sentence');
+  r.receive(part('a:1','ます。','一下。',649),649,'sentence');
+  r.receive(part('b:0','次。','下一句。',650),650,'sentence');
+  assert.equal(r.current?.text,'想一下。');assert.equal(r.nextSwitchAt,1299);
+  r.tick(1299,'sentence');assert.equal(r.currentId,'b:0');
+  r.historyCapacity=()=>2;
+  r.receive(part('c:0','新しい','新',1300),1300,'sentence');
+  r.receive(part('d:0','別の','另一条',1300),1300,'sentence');
+  assert.equal(r.current?.source,'別の');
+  assert.deepEqual(visible(r),['b:0','c:0','d:0']);
+  assert.equal(r.pending,0);
 });
 
 test('repeated frames use elapsed time even at clock zero and unchanged targets can still snap or accelerate',()=>{

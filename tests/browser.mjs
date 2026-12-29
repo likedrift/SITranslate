@@ -1062,6 +1062,93 @@ try{
     await until(async()=>(await captionText()).split('\n').includes('原文已确认'));
     await send({type:'video:stop'});await rpc('caption:reset');assert.equal(requests.length,before);
   });
+  await step('Live source snapshots paint whole words directly without animation, stale fallback or node churn',async()=>{
+    const before=requests.length,sessionId='instant-source';
+    await page.bringToFront();await rpc('caption:save',{patch:{readingMode:'live',showOriginal:true}});
+    const send=(payload,type='video:live-caption')=>worker.evaluate(({id,data})=>chrome.tabs.sendMessage(id,data),
+      {id:tabId,data:{type,sessionId,...payload}});
+    const preview=(itemId,fixed,draft='')=>send({itemId,preview:true,source:fixed+draft,fixed,draft});
+    await send({},'video:live-start');
+    // No trace on this fixture. Diagnostic two-frame callbacks are tested separately.
+    await send({pieceId:'old:0',source:'Older source.',translation:'上一句。'});
+    const inspect=(action='read')=>worker.evaluate(async({id,action})=>(await chrome.scripting.executeScript({
+      target:{tabId:id},args:[action],func:action=>{
+        const host=document.querySelector('[data-si-owned=video]'),root=chrome.dom.openOrClosedShadowRoot(host);
+        const line=root.querySelector('.source'),chip=line.querySelector('.line-chip'),draft=chip.querySelector('.draft');
+        if(action==='start'){
+          const raf=window.requestAnimationFrame;
+          const probe=globalThis.sourceProbe={fixed:chip.firstChild,draft,draftText:draft.firstChild,frames:0,rebuilds:0,raf};
+          window.requestAnimationFrame=cb=>{probe.frames++;return raf.call(window,cb);};
+          probe.observer=new MutationObserver(records=>{probe.rebuilds+=records.length;});
+          probe.observer.observe(chip,{childList:true,subtree:true});
+        }
+        const probe=globalThis.sourceProbe;
+        if(action==='end'){
+          window.requestAnimationFrame=probe.raf;probe.observer.disconnect();delete globalThis.sourceProbe;
+        }
+        const style=getComputedStyle(line);
+        return {source:line.textContent,hidden:line.hidden,fixed:chip.firstChild.nodeValue,draft:draft.textContent,
+          reused:probe.fixed===chip.firstChild&&probe.draft===draft&&probe.draftText===draft.firstChild,
+          frames:probe.frames,rebuilds:probe.rebuilds,lines:line.getBoundingClientRect().height/parseFloat(style.lineHeight),
+          columns:Math.floor((host.getBoundingClientRect().width-40)/parseFloat(style.fontSize)),
+          transitions:[...root.querySelectorAll('button,.resize')].some(el=>getComputedStyle(el).transitionDuration!=='0s'),
+          animations:root.getAnimations().length};
+      }
+    }))[0].result,{id:tabId,action});
+    const initial=await inspect('start');
+    try{
+      await preview('a','I am ','still spea');
+      const first=await inspect();assert.equal(first.fixed,'I am ');assert.equal(first.draft,'still');
+      await preview('a','I am ','still speaking ');
+      assert.equal((await inspect()).source,'I am still speaking');
+      await preview('a','I was speaking',' yesterday!');
+      assert.equal((await inspect()).source,'I was speaking yesterday!');
+      await preview('b','次回は金曜日','の予定');
+      assert.equal((await inspect()).source,'次回は金曜日の予定');
+      await preview('b','次回は土曜日','の予定です');
+      await preview('b','');
+      await preview('c','');
+      assert.equal((await inspect()).source,'次回は土曜日の予定です');
+      await preview('c','','hel');
+      const pending=await inspect();assert.equal(pending.source,'');assert.equal(pending.hidden,true);
+      await preview('c','','hello ');
+      assert.equal((await inspect()).source,'hello');
+      const full='春'.repeat(initial.columns*2);
+      await preview('long',full);const whole=await inspect();
+      await preview('long',full+'終');
+      await new Promise(resolve=>setTimeout(resolve,310));
+      const tail=await inspect();
+      assert.equal(whole.source,full);assert.equal(tail.source,full.slice(1)+'終');
+      assert.ok(tail.lines>1&&tail.lines<=2.05,JSON.stringify(tail));
+      assert.ok(tail.reused);assert.equal(tail.rebuilds,0);assert.equal(tail.frames,0);
+      assert.equal(tail.animations,0);assert.equal(tail.transitions,false);
+      await send({resetProvisional:true});assert.equal((await inspect()).source,'Older source.');
+      await writeFile('artifacts/live-source.json',JSON.stringify({frames:tail.frames,rebuilds:tail.rebuilds,
+        reused:tail.reused,lines:tail.lines,windowChars:[whole.source.length,tail.source.length]},null,2));
+      assert.equal(requests.length,before);
+    }finally{await inspect('end');await send({},'video:stop');await rpc('caption:reset');}
+  });
+  await step('A revised fragment replaces only its part of the main bilingual pair before moving to history',async()=>{
+    const sessionId='merged-corrections';
+    const send=(payload,type='video:live-caption')=>worker.evaluate(({id,data})=>chrome.tabs.sendMessage(id,data),
+      {id:tabId,data:{type,sessionId,...payload}});
+    const read=()=>worker.evaluate(async id=>(await chrome.scripting.executeScript({target:{tabId:id},func:()=>{
+      const root=chrome.dom.openOrClosedShadowRoot(document.querySelector('[data-si-owned=video]'));
+      return [root.querySelector('.source').textContent,root.querySelector('.target').textContent,
+        ...[...root.querySelectorAll('.prev-line')].filter(line=>!line.hidden).map(line=>line.textContent)];
+    }}))[0].result,tabId);
+    await send({},'video:live-start');
+    try{
+      await send({pieceId:'talk:0',version:'first',source:'I will',translation:'我会'});
+      await send({pieceId:'talk:1',version:'second',source:'go tomorrow.',translation:'明天去。'});
+      assert.deepEqual(await read(),['I will go tomorrow.','我会明天去。']);
+      await send({pieceId:'talk:0',version:'fix-first',source:'We will',translation:'我们会',late:true});
+      await send({pieceId:'talk:1',version:'fix-second',source:'go today.',translation:'今天去。'});
+      assert.deepEqual(await read(),['We will go today.','我们会今天去。']);
+      await send({pieceId:'talk:2',version:'next',source:'See you!',translation:'再见！'});
+      assert.deepEqual(await read(),['See you!','再见！','我们会今天去。']);
+    }finally{await send({},'video:stop');}
+  });
   await step('Fit stays centered through 24/25 characters, newlines, pagination and explicit alignments',async()=>{
     const send=data=>worker.evaluate(({id,data})=>chrome.tabs.sendMessage(id,data),{id:tabId,data});
     const snapshot=()=>worker.evaluate(async tabId=>(await chrome.scripting.executeScript({target:{tabId},func:()=>{

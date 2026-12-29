@@ -9,6 +9,8 @@ const results=[],requests=[],prompts=[],streamTimings=[];let translationDelay=0,
 const opening='新しいモデルについては',continuation='社内で議論中で、一部の利用者の意見を聞いてから公開時期を決めます。';
 const paragraph='关于新模型，公司内部一直在讨论。我们准备先邀请一部分用户试用，听听他们的意见，再根据反馈调整发布计划，确保大家都能顺利使用新功能。';
 const longSource='長い字幕を最後のページまで表示できるかどうか確認します。';
+const schedulePrefix='次回の東京会場で予定している新しい字幕システムの公開テストの日程については、';
+const scheduleEnd='来週の金曜日に正式な発表を行います。',nextTopic='それでは次の話題に進みます。';
 // Handwritten references test transport, scheduling and display, not the model's fluency.
 const japaneseReplay=new Map([
   ['音聞こえますか','能听到声音吗？'],
@@ -20,7 +22,10 @@ const japaneseReplay=new Map([
   ['来週の土曜日は。東京の会場に。集合です。','下周六在东京的会场集合。'],
   ['昨日は雨が降って、','昨天下雨了，'],
   ['友達と映画を見た','我和朋友一起看了电影。'],
-  ['今日は時間がないので','今天时间不够，']
+  ['今日は時間がないので','今天时间不够，'],
+  [schedulePrefix,'东京新字幕系统的公测日程，'],
+  [scheduleEnd,'将在下周五正式公布。'],
+  [nextTopic,'接下来说下一个话题。']
 ]);
 const replayMetrics={};
 const translatedText=text=>text===opening+continuation?paragraph:text===longSource?'这是一段正在生成的中文字幕。'.repeat(7)+'末页新字':text==='皆さん、こんにちは。'?'大家好。':text==='閲読一。'?'第一句字幕需要保留足够的时间才能看完。':text==='閲読二。'?'第二句字幕已经到达，前一句也应该可以回看。':text==='検証失敗。'?'需要撤回的临时译文':text.startsWith('検証')?'译：'+text:'这是直播中文字幕。';
@@ -307,6 +312,36 @@ try{
       console.log('Clause final-to-queue ms (fixture):',rows.map(row=>row.commitMs));
     }finally{await rpc('speech:stop');}
   });
+  await step('Two independently translated parts of one sentence share the main row and retain both paint timings',async()=>{
+    await activate();await page.bringToFront();await rpc('speech:start');
+    try{
+      await until(async()=>(await captionCard())?.target==='大家好。');
+      await rpc('speech:diagnostics-clear');
+      // A 38-character leading clause cannot be coalesced by the pending queue.
+      // Both requests must reach the reader separately, even if they finish in one frame.
+      const before=requests.length,source=schedulePrefix+scheduleEnd;
+      const target=japaneseReplay.get(schedulePrefix)+japaneseReplay.get(scheduleEnd);
+      const final=transcript=>mock.emit({type:'conversation.item.input_audio_transcription.completed',
+        item_id:'replay:schedule',transcript,audio_start_ms:0,audio_end_ms:mock.stats.audioMs});
+      final(source);
+      let card;
+      await until(async()=>(card=await captionCard())?.target===target);
+      assert.equal(card.source,source);assert.equal(card.previous,'大家好。');assert.equal(card.older,'');
+      assert.deepEqual(requests.slice(before).map(blocks=>blocks[0].segments[0].text),[schedulePrefix,scheduleEnd]);
+      await until(async()=>(await rpc('speech:diagnostics')).metrics.firstPaintMs?.samples===2);
+      const {rows,metrics}=await rpc('speech:diagnostics');
+      assert.deepEqual(rows.map(r=>r.sourceChars),[schedulePrefix.length,scheduleEnd.length]);
+      assert.equal(new Set(rows.map(r=>r.groupId)).size,2);
+      assert.ok(rows.every(r=>r.outcome==='completed'&&r.firstRow==='main'&&r.firstPaintMs>=0));
+      assert.equal(metrics.audioToPaintMs?.samples,2);
+      await page.screenshot({path:'artifacts/speech-merged-sentence.png'});
+      // An extension to the same snapshot after a full stop starts a new sentence.
+      final(source+nextTopic);
+      await until(async()=>(card=await captionCard())?.target===japaneseReplay.get(nextTopic));
+      assert.equal(card.source,nextTopic);assert.equal(card.previous,target);
+      assert.deepEqual(requests.slice(before).map(blocks=>blocks[0].segments[0].text),[schedulePrefix,scheduleEnd,nextTopic]);
+    }finally{await rpc('speech:stop');}
+  });
   await step('A realtime timed prefix is translated once and the final cumulative snapshot sends only new words',async()=>{
     await rpc('caption:save',{patch:{readingMode:'balanced'}});
     await activate();await rpc('speech:start');await until(async()=>(await rpc('speech:status')).completed>0);
@@ -316,7 +351,11 @@ try{
     mock.emit({type:'conversation.item.input_audio_transcription.completed',item_id:'timed-growth',transcript:prefix+suffix});
     await until(async()=>(await rpc('speech:status')).lastTranslation==='译：'+suffix);
     assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),[prefix,suffix]);
-    assert.ok(requests.at(-1)[0].context.includes(prefix));await rpc('speech:stop');
+    assert.ok(requests.at(-1)[0].context.includes(prefix));
+    await until(async()=>(await captionCard())?.target===translatedText(prefix)+translatedText(suffix));
+    const card=await captionCard();
+    assert.equal(card.source,prefix+suffix);assert.equal(card.previous,'大家好。');
+    await rpc('speech:stop');
     await rpc('caption:save',{patch:{readingMode:'sentence'}});
   });
   await step('Worker restart keeps the capture session and restores its translation configuration',async()=>{
@@ -463,6 +502,8 @@ try{
     mock.emitStreaming({sentence_id:70,sentence_end:true,text:prefix+'、'+suffix});
     await until(async()=>(await rpc('speech:status')).lastTranslation==='译：'+suffix);
     assert.deepEqual(requests.slice(before).flatMap(b=>b.flatMap(x=>x.segments.map(s=>s.text))),[prefix,suffix]);
+    await until(async()=>(await captionCard())?.target===translatedText(prefix)+translatedText(suffix));
+    assert.equal((await captionCard()).previous,translatedText('検証の後半です。'));
   });
   await step('Streaming reconnect starts a new task, ignores old task results, and adds cumulative usage without double counting',async()=>{
     const old=mock.stats.lastRun.header.task_id,started=mock.stats.streamingStarts;mock.disconnect();await until(()=>mock.stats.streamingStarts>started);await until(async()=>(await rpc('speech:status')).lastTranslation==='大家好。'&&(await rpc('speech:status')).asrUsage.inputTokens===585);assert.notEqual(mock.stats.lastRun.header.task_id,old);

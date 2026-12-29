@@ -545,6 +545,7 @@ describe('live translation session',{concurrency:1},()=>{
       assert.deepEqual(seen,[line(0),joined]);
       assert.ok(joined.indexOf(line(1))<joined.indexOf(line(7)));
       const spoken=captions.filter(message=>typeof message.source==='string'&&!message.preview);
+      assert.deepEqual(spoken.filter(message=>!message.partial).map(m=>m.mixedItems),[false,true]);
       const primerFinal=spoken.findIndex(message=>message.source===line(0)&&!message.partial);
       const later=spoken.findIndex(message=>String(message.source).includes(line(1)));
       assert.ok(primerFinal>=0&&later>primerFinal,'后一句不能先于前一句的成稿上屏');
@@ -868,6 +869,16 @@ describe('live translation session',{concurrency:1},()=>{
       assert.equal(captions.some(m=>m.partial===true),false);
     }finally{gate1.resolve();gate2.resolve();}
   });
+  test('a full stop arriving after an already translated prefix separates the following sentence',async()=>{
+    const captions:any[]=[],seen:string[]=[],jobs:Promise<unknown>[]=[];
+    installChrome(activeSession(),speechLocal(),captions);
+    const speech=createSpeechController({ready:Promise.resolve(),config:async()=>activeSession().speechConfig as never,
+      translate:translating(seen,jobs,async()=>{}),cancel(){}});
+    await speech.route(transcript('same','おはようございます'),offscreen);await drain(jobs);
+    await speech.route(transcript('same','おはようございます。次の話題です。'),offscreen);await drain(jobs);
+    assert.deepEqual(seen,['おはようございます','次の話題です。']);
+    assert.deepEqual(captions.filter(m=>m.translation).map(m=>m.startsSentence),[false,true]);
+  });
   test('ASR intermediate preview forwards fixed prefix, live draft suffix, and itemId immediately without waiting for translation',async()=>{
     const captions:Record<string,unknown>[]=[];
     installChrome(activeSession(),speechLocal(),captions);
@@ -879,6 +890,9 @@ describe('live translation session',{concurrency:1},()=>{
     assert.equal(previewMsg.fixed,'今日は');
     assert.equal(previewMsg.draft,'晴れです');
     assert.equal(previewMsg.itemId,'live-asr-1');
+    await speech.route({...transcript('english','Please '),preview:'read alo',final:false},offscreen);
+    assert.equal(captions.at(-1)?.source,'Please read alo');
+    assert.equal(captions.at(-1)?.fixed,'Please ');
   });
 });
 function speechLocal(){

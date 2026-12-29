@@ -183,5 +183,5 @@ export function captionPlan(layout:CaptionLayout,width:number,height:number){
     }
     return n;
   };
-  return {columns,rows,target,source,count,capacity};
+  return {columns,sourceColumns,rows,target,source,count,capacity};
 }

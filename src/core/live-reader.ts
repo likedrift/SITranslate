@@ -1,4 +1,13 @@
-export interface LiveCaption {id:string;version:string;source:string;text:string;final:boolean;streamed?:boolean;order?:number;late?:boolean;traceId?:string;sourceEndAt?:number;arrivedAt:number}
+import {endsSpokenSentence,joinSpokenClauses} from './utterances';
+
+interface CaptionPart {
+  id:string;version:string;source:string;text:string;final:boolean;streamed?:boolean;order?:number;
+  late?:boolean;traceId?:string;sourceEndAt?:number;arrivedAt:number;
+  mixedItems?:boolean;startsSentence?:boolean;
+}
+export interface LiveCaption extends CaptionPart {parts?:readonly CaptionPart[]}
+export const captionParts=(cue:LiveCaption)=>cue.parts??[cue];
+
 export const readingMs=(text:string)=>Math.min(6000,Math.max(1800,1100+Array.from(text).length*95));
 export function sentenceHoldMs(text:string):number{
   return Math.min(5200,Math.max(1200,900+Array.from(text).length*75));
@@ -10,6 +19,24 @@ const READER_LIMIT=16;
 export function livePageMs(text:string,pages:number,mode:string){
   const hold=mode==='sentence'?sentenceHoldMs(text):readingMs(text);
   return Math.max(1400,Math.min(3000,Math.floor(hold/Math.max(1,pages))));
+}
+
+const PIECE_ID=/^(.+):(\d+)$/;
+const MAX_MERGED_CHARS=90;
+function fitsContinuation(base:LiveCaption,next:LiveCaption){
+  return !base.mixedItems&&!next.mixedItems&&!next.startsSentence&&!endsSpokenSentence(base.source)&&
+    Array.from(joinSpokenClauses(base.text,next.text)).length<=MAX_MERGED_CHARS;
+}
+export function canMergeContinuation(base:LiveCaption,next:LiveCaption){
+  if(!base.final||!next.final||base.late||next.late)return false;
+  const elapsed=next.arrivedAt-base.arrivedAt;
+  if(elapsed<0||elapsed>LIVE_IDLE_MS)return false;
+  const tail=base.parts?.at(-1)??base;
+  const a=PIECE_ID.exec(tail.id),b=PIECE_ID.exec(next.id);
+  if(!a||!b||a[1]!==b[1]||a[2]===b[2])return false;
+  // Reconciled insertions can use fractional orders independent of the numeric suffix.
+  const forward=Number(b[2])>Number(a[2])||(tail.order!==undefined&&next.order!==undefined&&next.order>tail.order);
+  return forward&&fitsContinuation(base,next);
 }
 
 // Bounded reading buffer; the page owns the clock and timers.
@@ -65,8 +92,50 @@ export class LiveReader {
     return now-Math.max(this.shownAt,refreshed)<hold?cue:undefined;
   }
   reset(){this.items=[];this.confirmed.clear();this.receivedAt.clear();this.currentId='';this.paused=false;this.shownAt=0;this.finalAt=0;this.displayedAt.clear();this.dropped=[];}
+  private join(base:LiveCaption,next:CaptionPart,version:string){
+    const group={...base,version,parts:[...captionParts(base),next],
+      source:joinSpokenClauses(base.source,next.source),text:joinSpokenClauses(base.text,next.text)};
+    return this.pageCount(group)===1?group:undefined;
+  }
+  private updateGroup(index:number,rows:LiveCaption[],now:number,mode:string){
+    this.items.splice(index,1,...rows);
+    for(const row of rows){
+      this.confirmed.set(row.id,{...row});
+      this.receivedAt.set(row.id,now);
+      if(row.id===this.currentId){
+        this.finalAt=now;
+        this.displayedAt.set(row.id,now);
+      }
+    }
+    this.advance(now,mode,rows.length>1);
+  }
   receive(cue:LiveCaption,now:number,mode='balanced'){
-    const old=this.items.find(c=>c.id===cue.id);
+    const index=this.items.findIndex(c=>c.id===cue.id||c.parts?.some(p=>p.id===cue.id));
+    const old=this.items[index];
+    if(old?.parts){
+      if(!cue.final)return;
+      // A correction can close a sentence or exceed the card budget. Reflow only
+      // these known siblings, in their original order, even for a late correction.
+      const rows:LiveCaption[]=[];
+      for(const original of old.parts){
+        const part=original.id===cue.id?cue:original,base=rows.at(-1);
+        const joined=base&&fitsContinuation(base,part)?this.join(base,part,cue.version):undefined;
+        if(joined)rows[rows.length-1]=joined;
+        else rows.push(part);
+      }
+      if(rows[0].parts)rows[0].arrivedAt=old.arrivedAt;
+      this.updateGroup(index,rows,now,mode);
+      return;
+    }
+    // Only adjacent finals can join. Never reach across another waiting sentence.
+    const tail=this.items.at(-1);
+    if(!old&&tail&&canMergeContinuation(tail,cue)){
+      const group=this.join(tail,cue,cue.version);
+      if(group){
+        this.updateGroup(this.items.length-1,[group],now,mode);
+        return;
+      }
+    }
     if(old?.version===cue.version&&old.final&&!cue.final)return;
     cue={...cue,streamed:!cue.final||old?.version===cue.version&&old.streamed===true};
     this.receivedAt.set(cue.id,now);
@@ -84,12 +153,15 @@ export class LiveReader {
     }else this.items.push(cue);
     const newFinal=cue.final&&!this.confirmed.has(cue.id);
     if(cue.final)this.confirmed.set(cue.id,{...cue});
+    this.advance(now,mode,newFinal);
+  }
+  private advance(now:number,mode:string,newFinal:boolean){
     // Advance a due caption before enforcing the queue cap. A new provisional
     // delta or a revision must never evict a waiting completed translation.
     this.tick(now,mode);
     if(newFinal&&mode!=='sentence'){
       const completed=this.waiting().filter(c=>this.confirmed.has(c.id));
-      if(completed.length>3)this.remove(completed[0].id,true);
+      while(completed.length>3)this.remove(completed.shift()!.id,true);
     }
     const limit=mode==='sentence'?READER_LIMIT:8;
     while(this.items.length>limit){

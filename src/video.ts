@@ -6,8 +6,8 @@ import {enrichYouTubeTracks,readTimedText,parseYouTubeTimedText,selectYouTubeTra
 import {computeCaptionPresentation} from './core/caption-style';
 import {createCaptionView,applyCaptionPresentation} from './caption-view';
 import {CAPTION_APPEARANCE_KEYS,CAPTION_FONT_MIN,CAPTION_FONT_MAX,DEFAULT_CAPTION,normalizeCaption,captionBounds,captionChrome,captionGestureLayout,captionPlan,captionParagraph,clamp,type CaptionLayout,type CaptionBox,type CaptionCorner} from './core/caption-layout';
-import {LiveReader,LIVE_IDLE_MS,livePageMs} from './core/live-reader';
-import {SmoothTextPacer} from './core/live-pacer';
+import {LiveReader,LIVE_IDLE_MS,livePageMs,captionParts} from './core/live-reader';
+import {updateLivePreview,livePreviewWindow,type LivePreview} from './core/live-preview';
 import {PAUSE_SCROLL_NOTE,liveInterruptHint} from './core/live-hints';
 import {LiveSeekGuard} from './core/live-seek';
 
@@ -26,9 +26,10 @@ function boot(){
   const ytTracker=new YouTubeCaptionTracker(),nativeText=new NativeCaptionText();
   let liveSession='',livePreviewAt=0,endedSession='',restartHint='',ending=false,restartTimer:ReturnType<typeof setTimeout>|undefined;
   let recognitionId:string|undefined,resyncing=false,seekPaused=false,seekTimer:ReturnType<typeof setTimeout>|undefined;
-  const reader=new LiveReader(),sourcePacer=new SmoothTextPacer();let smoothFrame=0,livePreview='',livePreviewFixed='',livePreviewDraft='',livePreviewItem='',olderLine:HTMLDivElement|undefined,previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
-  const reducedMotion=()=>typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches;
-  function stopSmoothLoop(){if(smoothFrame){cancelAnimationFrame(smoothFrame);smoothFrame=0;}}
+  const reader=new LiveReader();
+  let livePreview:LivePreview|undefined;
+  let previewWindow:{columns:number;rows:number;source:string;draft:number}|undefined;
+  let olderLine:HTMLDivElement|undefined,previousLine:HTMLDivElement|undefined,liveTools:HTMLDivElement|undefined,holdButton:HTMLButtonElement|undefined,liveHint:HTMLSpanElement|undefined;
   // Keep the slow player/idle poll. Only wake separately for a queued final.
   let switchTimer:ReturnType<typeof setTimeout>|undefined,switchAt:number|undefined;
   function scheduleSwitch(at?:number){
@@ -41,21 +42,13 @@ function boot(){
       if(liveSession&&!ending)render();
     },Math.max(0,at-Date.now()));
   }
-  function ensureSmoothLoop(){
-    if(smoothFrame||!sourcePacer.hasPending())return;
-    smoothFrame=requestAnimationFrame(()=>{
-      smoothFrame=0;
-      if(!host||!translated)return;
-      render();
-    });
-  }
   const painted=new Set<string>(),paintScheduled=new Map<string,string>();
   let layout:CaptionLayout=structuredClone(DEFAULT_CAPTION),layoutEpoch=0,card:HTMLDivElement|undefined,pager:HTMLDivElement|undefined;
   let menu:HTMLDivElement|undefined,menuToggle:HTMLButtonElement|undefined,menuOpen=false,menuHideTimer:ReturnType<typeof setTimeout>|undefined,hoveringOverlay=false;
   let quickOriginalBtn:HTMLButtonElement|undefined,quickLockBtn:HTMLButtonElement|undefined;
   let content:HTMLDivElement|undefined,pendingLayout:CaptionLayout|undefined;
   let planCache:{layout:CaptionLayout;width:number;height:number;plan:ReturnType<typeof captionPlan>}|undefined;
-  const visibleTraces=new Map<string,string>();
+  const visibleTraces=new Map<string,{version:string;history:boolean}>();
   let pageIndex=0,pageKey='',pageAt=0,pageCount=1;
   let drag:{x:number;y:number;pointerId:number;box:CaptionBox;area:CaptionBox;before:CaptionLayout;full:boolean;corner?:CaptionCorner;minHeight:number;moved:boolean}|undefined;
   const disposers:(()=>void)[]=[];
@@ -100,7 +93,7 @@ function boot(){
     timelineRequest?.abort();timelineRequest=undefined;
     if(seekTimer)clearTimeout(seekTimer);seekTimer=undefined;resyncing=false;seekPaused=false;recognitionId=undefined;
     liveSession='';endedSession='';restartHint='';ending=false;if(restartTimer)clearTimeout(restartTimer);restartTimer=undefined;
-    reader.reset();sourcePacer.reset();stopSmoothLoop();painted.clear();clearPreview();olderLine=previousLine=undefined;liveTools=undefined;paintScheduled.clear();visibleTraces.clear();planCache=undefined;
+    reader.reset();painted.clear();clearPreview();olderLine=previousLine=undefined;liveTools=undefined;paintScheduled.clear();visibleTraces.clear();planCache=undefined;
     surface=undefined;controls=undefined;position=undefined;
     cancel();if(timer)clearInterval(timer);if(loadingTimer)clearTimeout(loadingTimer);timer=undefined;loadingTimer=undefined;
     for(const dispose of disposers.splice(0))dispose();
@@ -150,10 +143,13 @@ function boot(){
     host=document.createElement('div');host.dataset.siOwned='video';host.style.cssText='position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;';
     const shadow=host.attachShadow({mode:'closed'}),style=document.createElement('style');
     for(const type of ['click','keydown','pointerdown'])shadow.addEventListener(type,e=>e.stopPropagation());
-    style.textContent=':host{all:initial;pointer-events:none;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}:host([hidden]){display:none!important}[hidden]{display:none!important}.caption:hover,.caption.moving,.caption:has(:focus-visible){border-color:rgba(255,255,255,.22)!important}.caption:focus-visible{outline:2px solid #6b94f2;outline-offset:2px}.target[data-streaming=true]::after{content:"";display:inline-block;width:5px;height:5px;margin-left:5px;border-radius:50%;background:#6b94f2;vertical-align:middle;opacity:.85;animation:si-live-dot 1s ease-in-out infinite}@keyframes si-live-dot{0%,100%{opacity:.25;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}button{pointer-events:auto;font:500 12px/1 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#d4d7de;background:transparent;border:1px solid transparent;border-radius:6px;height:26px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color .15s ease,border-color .15s ease,opacity .18s ease,color .15s ease}button:hover{background:rgba(255,255,255,.10);color:#ffffff}button:focus-visible{outline:2px solid #6b94f2;outline-offset:1px}button[aria-pressed=true]{background:rgba(91,135,232,.22);color:#b9cffa}.menu-toggle{position:absolute;right:0;bottom:calc(100% + 4px);z-index:2;opacity:0;height:22px;padding:0 8px;background:rgba(20,21,24,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:7px;color:#d4d7de}.menu-toggle:hover{background:rgba(32,34,40,.94);border-color:rgba(255,255,255,.18);color:#fff}.caption:hover .menu-toggle,.caption:has(:focus-visible) .menu-toggle,.menu-toggle:hover,.menu-toggle:focus-visible,.menu-toggle[aria-expanded=true]{opacity:1}.menu{position:absolute;left:0;right:0;bottom:calc(100% + 30px);z-index:2;display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:10px;background:rgba(20,21,24,.92);backdrop-filter:blur(18px) saturate(1.1);-webkit-backdrop-filter:blur(18px) saturate(1.1);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.06);pointer-events:auto;text-shadow:none}.caption.menu-below .menu-toggle{bottom:auto;top:calc(100% + 4px)}.caption.menu-below .menu{bottom:auto;top:calc(100% + 30px)}.pages{font:12px/1.3 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin-top:0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 6px;color:#9a9fa8}.pages:not([hidden]) ~ .pages:not([hidden]){padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}.note{font-weight:400;color:#8b909a;font-size:11px;padding:0 4px}.caption:not(.locked){pointer-events:auto;cursor:grab;touch-action:none;user-select:none}.caption.moving{cursor:grabbing}.resize{position:absolute;width:18px;height:18px;padding:0;border:0;background:transparent;touch-action:none;opacity:0;transition:opacity .18s ease,background-color .15s ease}.resize:after{content:"";position:absolute;inset:4px;border:solid rgba(237,237,239,.82);border-width:0 2px 2px 0;border-radius:1px}.caption:hover .resize,.caption:has(:focus-visible) .resize,.caption.moving .resize{opacity:.78}.resize:hover,.resize:focus-visible{opacity:1!important;background:rgba(255,255,255,.12)}.nw{top:0;left:0;cursor:nwse-resize}.ne{top:0;right:0;cursor:nesw-resize}.sw{bottom:0;left:0;cursor:nesw-resize}.se{bottom:0;right:0;cursor:nwse-resize}.nw:after{transform:rotate(180deg)}.ne:after{transform:rotate(270deg)}.sw:after{transform:rotate(90deg)}.locked .resize{display:none}@media(prefers-reduced-motion:reduce){*{transition:none!important}}';
+    style.textContent=':host{all:initial;pointer-events:none;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}:host([hidden]){display:none!important}[hidden]{display:none!important}.caption:hover,.caption.moving,.caption:has(:focus-visible){border-color:rgba(255,255,255,.22)!important}.caption:focus-visible{outline:2px solid #6b94f2;outline-offset:2px}button{pointer-events:auto;font:500 12px/1 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#d4d7de;background:transparent;border:1px solid transparent;border-radius:6px;height:26px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}button:hover{background:rgba(255,255,255,.10);color:#ffffff}button:focus-visible{outline:2px solid #6b94f2;outline-offset:1px}button[aria-pressed=true]{background:rgba(91,135,232,.22);color:#b9cffa}.menu-toggle{position:absolute;right:0;bottom:calc(100% + 4px);z-index:2;opacity:0;height:22px;padding:0 8px;background:rgba(20,21,24,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:7px;color:#d4d7de}.menu-toggle:hover{background:rgba(32,34,40,.94);border-color:rgba(255,255,255,.18);color:#fff}.caption:hover .menu-toggle,.caption:has(:focus-visible) .menu-toggle,.menu-toggle:hover,.menu-toggle:focus-visible,.menu-toggle[aria-expanded=true]{opacity:1}.menu{position:absolute;left:0;right:0;bottom:calc(100% + 30px);z-index:2;display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:10px;background:rgba(20,21,24,.92);backdrop-filter:blur(18px) saturate(1.1);-webkit-backdrop-filter:blur(18px) saturate(1.1);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.06);pointer-events:auto;text-shadow:none}.caption.menu-below .menu-toggle{bottom:auto;top:calc(100% + 4px)}.caption.menu-below .menu{bottom:auto;top:calc(100% + 30px)}.pages{font:12px/1.3 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin-top:0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 6px;color:#9a9fa8}.pages:not([hidden]) ~ .pages:not([hidden]){padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}.note{font-weight:400;color:#8b909a;font-size:11px;padding:0 4px}.caption:not(.locked){pointer-events:auto;cursor:grab;touch-action:none;user-select:none}.caption.moving{cursor:grabbing}.resize{position:absolute;width:18px;height:18px;padding:0;border:0;background:transparent;touch-action:none;opacity:0}.resize:after{content:"";position:absolute;inset:4px;border:solid rgba(237,237,239,.82);border-width:0 2px 2px 0;border-radius:1px}.caption:hover .resize,.caption:has(:focus-visible) .resize,.caption.moving .resize{opacity:.78}.resize:hover,.resize:focus-visible{opacity:1!important;background:rgba(255,255,255,.12)}.nw{top:0;left:0;cursor:nwse-resize}.ne{top:0;right:0;cursor:nesw-resize}.sw{bottom:0;left:0;cursor:nesw-resize}.se{bottom:0;right:0;cursor:nwse-resize}.nw:after{transform:rotate(180deg)}.ne:after{transform:rotate(270deg)}.sw:after{transform:rotate(90deg)}.locked .resize{display:none}';
     const view=createCaptionView();
     card=view.card;original=view.source;translated=view.target;olderLine=view.older;previousLine=view.previous;content=view.content;
-    translated.dataset.streaming='false';
+    const draft=document.createElement('span');
+    draft.className='draft';draft.hidden=true;draft.append(document.createTextNode(''));
+    original.hidden=true;
+    original.firstElementChild!.append(document.createTextNode(''),draft);
     liveTools=document.createElement('div');liveTools.className='pages';liveTools.hidden=true;
     const back=document.createElement('button'),forward=document.createElement('button'),latestButton=document.createElement('button');holdButton=document.createElement('button');liveHint=document.createElement('span');
     back.textContent='‹';back.setAttribute('aria-label','上一条译文');back.onclick=e=>{blurMouseClick(e);reader.back(Date.now());pageKey='';render();scheduleMenuAutoHide();};
@@ -322,24 +318,22 @@ function boot(){
     if(!liveSession||ending)return;ending=true;endedSession=liveSession;const sessionId=liveSession;
     armRestartHint(liveInterruptHint(cause));void rpc({type:'speech:stop',sessionId,cause}).catch(()=>{});
   }
-  function clearPreview(){livePreview='';livePreviewFixed='';livePreviewDraft='';livePreviewItem='';livePreviewAt=0;}
-  function resetLiveText(){reader.reset();sourcePacer.reset();stopSmoothLoop();painted.clear();paintScheduled.clear();visibleTraces.clear();planCache=undefined;clearPreview();entries.clear();current=[];pageKey='';render();}
+  function clearPreview(){livePreview=undefined;previewWindow=undefined;livePreviewAt=0;}
+  function resetLiveText(){reader.reset();painted.clear();paintScheduled.clear();visibleTraces.clear();planCache=undefined;clearPreview();entries.clear();current=[];pageKey='';render();}
   function setText(node:Element,text:string){
     if(node.textContent!==text)node.textContent=text;
   }
   function paintOriginalSource(text:string,draftChars=0){
-    const chip=original?.firstElementChild;
-    if(!chip)return;
-    if(draftChars<=0||!text){
-      if(chip.childElementCount)chip.textContent=text;else setText(chip,text);
-      return;
-    }
-    const chars=Array.from(text),cut=Math.max(0,chars.length-draftChars);
-    const stablePart=chars.slice(0,cut).join(''),draftPart=chars.slice(cut).join('');
-    if(chip.lastElementChild?.textContent===draftPart&&chip.textContent===text)return;
-    chip.replaceChildren();
-    if(stablePart)chip.append(document.createTextNode(stablePart));
-    if(draftPart){const span=document.createElement('span');span.className='draft';span.textContent=draftPart;chip.append(span);}
+    if(!original)return;
+    const chip=original.firstElementChild!,fixed=chip.firstChild!,draft=chip.lastElementChild as HTMLSpanElement;
+    const chars=draftChars?Array.from(text):undefined;
+    const confirmed=chars?chars.slice(0,-draftChars).join(''):text;
+    const pending=chars?chars.slice(-draftChars).join(''):'';
+    if(fixed.nodeValue!==confirmed)fixed.nodeValue=confirmed;
+    if(draft.firstChild!.nodeValue!==pending)draft.firstChild!.nodeValue=pending;
+    if(draft.hidden!==!pending)draft.hidden=!pending;
+    // The persistent draft span means the shared :empty rule cannot hide this row.
+    if(original.hidden!==!text)original.hidden=!text;
   }
   function render(){
     status.bilingual=layout.showOriginal;
@@ -370,31 +364,20 @@ function boot(){
     const active=reader.visible(now,!!drag||menuOpen,pageCount);
     // Only live mode intentionally runs the ASR source ahead of the translation.
     // Balanced mode can preview before the first caption, then keeps the pair together.
-    const useLiveSource=Boolean(liveSession&&!sentenceMode&&(readingMode==='live'||!active)&&
-      !reader.paused&&layout.showOriginal&&livePreview&&now-livePreviewAt<LIVE_IDLE_MS);
-    if(liveSession&&host.hidden&&!active&&!useLiveSource&&!reader.dropped.length&&!sourcePacer.hasPending())return;
-    const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined;
-    const source=liveSession?(useLiveSource?livePreview:active?.source??''):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
-    let texts='';
-    let liveSourceText='';
-    const nowPerf=performance.now();
-    if(liveSession){
-      // Translations always appear as complete whole lines; only the ASR source track may stream live.
-      texts=active?.text??'';
-      if(useLiveSource){
-        const srcKey=`src:${livePreviewItem||'live'}`;
-        liveSourceText=sourcePacer.setTarget(srcKey,livePreview,nowPerf,{snap:reducedMotion(),urgent:true});
-        if(sourcePacer.hasPending())liveSourceText=sourcePacer.step(nowPerf).text;
-      }else{sourcePacer.reset();}
-      if(sourcePacer.hasPending())ensureSmoothLoop();else stopSmoothLoop();
-    }else{
-      sourcePacer.reset();stopSmoothLoop();
-      texts=ytDisplay?ytDisplay.translation:current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
+    if(livePreview&&now-livePreviewAt>=LIVE_IDLE_MS)clearPreview();
+    const preview=liveSession&&!sentenceMode&&(readingMode==='live'||!active)&&
+      !reader.paused&&layout.showOriginal?livePreview:undefined;
+    if(liveSession&&host.hidden&&!active&&!preview&&!reader.dropped.length)return;
+    if(preview&&(!previewWindow||previewWindow.columns!==plan.sourceColumns||previewWindow.rows!==plan.rows)){
+      previewWindow={columns:plan.sourceColumns,rows:plan.rows,...livePreviewWindow(preview,plan.sourceColumns,plan.rows)};
     }
+    const ytDisplay=!liveSession&&youtube?ytTracker.display():undefined;
+    const source=liveSession?(preview?previewWindow!.source:active?.source??''):ytDisplay?ytDisplay.source:current.map(c=>c.text).join('\n');
+    const texts=liveSession?active?.text??'':ytDisplay?ytDisplay.translation:current.map(c=>entries.get(c.id)?.text??'').filter(Boolean).join('\n');
     const limit=plan.columns*plan.rows;
     const targets=plan.target(texts);
-    const sources=useLiveSource?['']:plan.source(layout.showOriginal||(!liveSession&&!texts)?source:'');
-    pageCount=useLiveSource?Math.max(1,targets.length):Math.max(targets.length,sources.length);
+    const sources=preview?[source]:plan.source(layout.showOriginal||(!liveSession&&!texts)?source:'');
+    pageCount=Math.max(targets.length,sources.length);
     const key=(liveSession?active?active.id+'@'+active.version:'preview':source+'\0'+texts)+'\0'+plan.columns+'\0'+plan.rows+'\0'+layout.showOriginal;
     const changed=key!==pageKey;
     if(changed){pageKey=key;pageIndex=0;pageAt=now;}
@@ -404,12 +387,8 @@ function boot(){
       if(now-pageAt>=delay){pageIndex=liveSession?Math.min(pageIndex+1,pageCount-1):(pageIndex+1)%pageCount;pageAt=sentenceMode&&liveSession?Math.max(pageAt+delay,now-250):now;}
     }
     pageIndex=Math.min(pageIndex,pageCount-1);
-    let shownSource=sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))]??'',draft=0;
-    if(useLiveSource){
-      shownSource=plan.source(liveSourceText).at(-1)??'';
-      const fixedLen=Array.from(livePreviewFixed).length,shownLen=Array.from(liveSourceText).length;
-      if(livePreviewDraft&&shownLen>fixedLen)draft=Math.min(Array.from(shownSource).length,shownLen-fixedLen);
-    }
+    const shownSource=sources[Math.min(sources.length-1,Math.floor(pageIndex*sources.length/pageCount))]??'';
+    const draft=preview?previewWindow!.draft:0;
     const shownTarget=targets[Math.min(targets.length-1,Math.floor(pageIndex*targets.length/pageCount))];
     const paragraph=captionParagraph(liveSession&&active&&!active.final?'':texts);
     const history=liveSession&&active?reader.history:[];
@@ -421,25 +400,24 @@ function boot(){
       previous:history[0]?.text,older:history[1]?.text},rect,full,bounds);
     // Identical text can still be a new trace. Do not skip paint acknowledgements.
     if(liveSession){
-      for(const cue of reader.dropped.splice(0))if(cue.traceId&&!painted.has(cue.traceId))
-        void rpc({type:'speech:paint',sessionId:liveSession,traceId:cue.traceId,skipped:true}).catch(()=>{});
+      for(const cue of reader.dropped.splice(0))for(const {traceId} of captionParts(cue)){
+        if(traceId&&!painted.has(traceId))void rpc({type:'speech:paint',sessionId:liveSession,traceId,skipped:true}).catch(()=>{});
+      }
       visibleTraces.clear();
       if(!active||!shownTarget||host.hidden||document.visibilityState!=='visible')return;
-      for(const cue of [active,...history]){
-        const {traceId,version,arrivedAt,sourceEndAt}=cue;
+      for(const cue of [active,...history])for(const {traceId,version,arrivedAt,sourceEndAt} of captionParts(cue)){
         if(!traceId)continue;
-        visibleTraces.set(traceId,version);
+        visibleTraces.set(traceId,{version,history:cue!==active});
         if(painted.has(traceId)||paintScheduled.get(traceId)===version)continue;
         const run=generation;
         paintScheduled.set(traceId,version);
         requestAnimationFrame(()=>requestAnimationFrame(()=>{
           if(run!==generation||paintScheduled.get(traceId)!==version)return;
           paintScheduled.delete(traceId);
-          if(host?.hidden||document.visibilityState!=='visible'||ending||visibleTraces.get(traceId)!==version)return;
-          const row=[reader.current,...reader.history].findIndex(c=>c?.traceId===traceId&&c.version===version);
-          if(row<0)return;
+          const current=visibleTraces.get(traceId);
+          if(host?.hidden||document.visibilityState!=='visible'||ending||current?.version!==version)return;
           painted.add(traceId);if(painted.size>100)painted.delete(painted.values().next().value!);
-          void rpc({type:'speech:paint',sessionId:liveSession,traceId,history:row>0,at:Date.now(),arrivedAt,sourceEndAt}).catch(()=>{});
+          void rpc({type:'speech:paint',sessionId:liveSession,traceId,history:current.history,at:Date.now(),arrivedAt,sourceEndAt}).catch(()=>{});
         }));
       }
     }
@@ -683,21 +661,23 @@ function boot(){
       if(resyncing){respond(true);return;}
       if(m.resetProvisional){clearPreview();for(const cue of [...reader.items])if(!cue.final)reader.withdraw(cue.id,cue.version,Date.now());render();respond(true);return;}
       if(m.preview){
-        const nextPreview=String(m.source??'').slice(0,2000);
-        if(nextPreview){
-          livePreview=nextPreview;
-          livePreviewFixed=typeof m.fixed==='string'?m.fixed.slice(0,2000):livePreview;
-          livePreviewDraft=typeof m.draft==='string'?m.draft.slice(0,500):'';
-          if(typeof m.itemId==='string'&&m.itemId)livePreviewItem=m.itemId;
+        const next=updateLivePreview(livePreview,m);
+        if(next&&next!==livePreview){
           livePreviewAt=Date.now();
-        }else clearPreview();
-        if((layout.readingMode??'sentence')!=='sentence'&&layout.showOriginal&&!reader.paused)render();
+          const changed=next.fixed!==livePreview?.fixed||next.draft!==livePreview?.draft;
+          livePreview=next;
+          if(changed){
+            previewWindow=undefined;
+            if((layout.readingMode??'sentence')!=='sentence'&&layout.showOriginal&&!reader.paused)render();
+          }
+        }
         respond(true);return;
       }
       if(m.failed){reader.withdraw(String(m.pieceId??'live'),String(m.version??''),Date.now());render();respond(true);return;}
       if(m.partial){respond(true);return;}
       const now=Date.now(),mode=layout.readingMode??'sentence';
-      reader.receive({late:m.late===true,order:m.order,id:String(m.pieceId??'live'),version:String(m.version??''),source:String(m.source??'').slice(0,2000),text:String(m.translation??'').slice(0,6000),final:true,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:now},now,mode);
+      reader.receive({late:m.late===true,mixedItems:m.mixedItems===true,startsSentence:m.startsSentence===true,
+        order:m.order,id:String(m.pieceId??'live'),version:String(m.version??''),source:String(m.source??'').slice(0,2000),text:String(m.translation??'').slice(0,6000),final:true,traceId:m.traceId,sourceEndAt:m.sourceEndAt,arrivedAt:now},now,mode);
       status.completed++;
       render();
       respond(true);return;

@@ -387,6 +387,9 @@ export function isThoughtIncomplete(text:string){
   if(/って$/.test(spoken)&&(!/[、，,]$/.test(end)||/[」』”]って$/.test(spoken)))return true;
   return stem===end&&weightedLength(chars)<6;
 }
+export function endsSpokenSentence(source:string){
+  return /[。！？!?….]["'”’」』】）》〉)\]]*$/u.test(source.trimEnd());
+}
 export function joinSpokenClauses(left:string,right:string){
   const a=left.trimEnd(),b=right.trimStart();
   const space=/[\p{Script=Latin}\d가-힣,;:!?."”’)]$/u.test(a)&&/^[\p{Script=Latin}\d가-힣"“‘(]/u.test(b);
