@@ -30,8 +30,8 @@ test('adjacent short fragments merge in order and keep text the old queue would 
 
 test('arrival order does not change subtitle order, and one long line blocks the merge',()=>{
   let queue=push([],piece('b',2,'後。'));
-  queue=push(queue,piece('a',1,'先。',0,{context:'前文'}));
-  assert.equal(queue.length,1);assert.equal(queue[0].text,'先。後。');assert.equal(queue[0].context,'前文');assert.equal(queue[0].order,2);
+  queue=push(queue,piece('a',1,'先。',0,{context:'前文。'}));
+  assert.equal(queue.length,1);assert.equal(queue[0].text,'先。後。');assert.equal(queue[0].context,'前文。');assert.equal(queue[0].order,2);
   const barrier='あ'.repeat(LIVE_MERGE_CHARS+1);
   queue=[];
   for(const item of [piece('a',1,'はい。'),piece('b',2,barrier),piece('c',3,'ええ。')])queue=push(queue,item);
@@ -40,16 +40,35 @@ test('arrival order does not change subtitle order, and one long line blocks the
 });
 
 test('a revision replaces one fragment inside a merged group',()=>{
-  let queue=push([],piece('a',1,'はい。',10,{traceId:'t1',context:'前',sourceEndAt:1}));
+  let queue=push([],piece('a',1,'はい。',10,{traceId:'t1',context:'前。',sourceEndAt:1}));
   queue=push(queue,piece('b',2,'ええ。',20,{traceId:'t2',context:'はい。',sourceEndAt:5,final:false}));
   assert.equal(queue.length,1);
   assert.equal(queue[0].text,'はい。ええ。');
   assert.equal(queue[0].at,10);assert.equal(queue[0].order,2);assert.equal(queue[0].final,false);assert.equal(queue[0].sourceEndAt,5);
   assert.deepEqual(pieceTraceIds(queue[0]),['t1','t2']);
-  queue=push(queue,piece('a',1,'はいよ。',30,{traceId:'t3',context:'前'}));
+  queue=push(queue,piece('a',1,'はいよ。',30,{traceId:'t3',context:'前。'}));
   assert.equal(queue.length,1);assert.equal(queue[0].text,'はいよ。ええ。');
   assert.deepEqual(pieceTraceIds(queue[0]),['t3','t2']);
   assert.equal(queue[0].parts?.map(part=>part.id).join(','),'a,b');
+});
+
+test('closed replies still batch, but a sentence tail and the next opening stay separate',()=>{
+  const pair=(first:string,second:string,context?:string)=>
+    push(push([],piece('a:1',1,first,0,{context})),piece('b:0',2,second,100)).map(item=>item.text);
+  assert.deepEqual(pair('Yeah.','Right.'),['Yeah. Right.']);
+  assert.deepEqual(pair('Yeah.','Okay.','“Done.” '),['Yeah. Okay.']);
+  assert.deepEqual(pair('大丈夫？','了解。','  '),['大丈夫？了解。']);
+  assert.deepEqual(pair('嗯。','好的。','前文。'),['嗯。好的。']);
+  assert.deepEqual(pair('Yeah.',"It's pretty much perfect"),['Yeah.',"It's pretty much perfect"]);
+  assert.deepEqual(pair('of environments.',"It's pretty much perfect",'for reading in all types'),
+    ['of environments.',"It's pretty much perfect"]);
+  assert.deepEqual(pair('the glossy bezels.',"It's a little thing.",'they grip better on '),
+    ['the glossy bezels.',"It's a little thing."]);
+  assert.deepEqual(pair('先。','後。','前文'),['先。','後。']);
+  const open=push(push([],piece('s:0',1,'we are reading')),piece('s:1',2,'in all types',0,{context:'we are reading'}));
+  assert.deepEqual(open.map(item=>item.text),['we are reading in all types']);
+  const replies=push(push([],piece('a',1,'Okay.')),piece('b',2,'Right.'));
+  assert.deepEqual(push(replies,piece('c',3,'Next topic')).map(item=>item.text),['Okay. Right.','Next topic']);
 });
 
 test('fragments more than 3s apart stay separate, and an exact 3s span still merges',()=>{

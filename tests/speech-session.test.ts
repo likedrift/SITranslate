@@ -298,7 +298,7 @@ describe('live translation session',{concurrency:1},()=>{
     assert.equal(commands[0].settings.context,'');assert.equal(commands[0].settings.apiKey,'');
     assert.equal(local.speechSettings.context,'全局术语');
   });
-  test('a completed timed prefix is never retranslated or merged into its later suffix',async()=>{
+  test('a completed timed prefix is not replayed and its suffix is translated separately from the next sentence',async()=>{
     const captions:Record<string,unknown>[]=[],jobs:Promise<unknown>[]=[],seen:string[]=[];
     installChrome(activeSession(),speechLocal(),captions);const clock=installClock(1_700_000_000_000),hold=deferred();
     const prefix='検証の前半の紹介を詳しく始めます',suffix='検証の後半も説明します。';
@@ -311,10 +311,11 @@ describe('live translation session',{concurrency:1},()=>{
       await speech.route(transcript('growing',prefix+suffix),offscreen);
       await speech.route(transcript('new','追加説明。'),offscreen);
       hold.resolve();await drain(jobs);
-      assert.deepEqual(seen,[prefix,'別の発言。',suffix+'追加説明。']);
+      assert.deepEqual(seen,[prefix,'別の発言。',suffix,'追加説明。']);
       const completed=captions.filter(m=>m.translation&&!m.partial&&!m.preview);
       assert.equal(completed.filter(m=>String(m.source).includes(prefix)).length,1);
-      const final=await speech.route({type:'speech:status'},ui) as {lastTranslation:string};assert.equal(final.lastTranslation,'译：'+suffix+'追加説明。');
+      assert.deepEqual(completed.map(m=>m.source),seen);
+      const final=await speech.route({type:'speech:status'},ui) as {lastTranslation:string};assert.equal(final.lastTranslation,'译：追加説明。');
     }finally{hold.resolve();clock.restore();}
   });
   test('A streamed translation that finishes after the segment is older than 15s withdraws 生成中 so the reader can advance',async()=>{

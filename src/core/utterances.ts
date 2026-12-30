@@ -26,11 +26,24 @@ const NEGATED_DESIRE=/(?:し|き|り)たく(?:な(?:い|く|かった)|ありま
 const LINKED_PHRASE=/(?:わけ)?(?:では|じゃ)(?:ありません(?:でした)?|な(?:い|く|かった))|(?:なければ|なくては|ないと)(?:いけ|なら)(?:ない|ません)|ないで(?:ください|ほしい)|かもしれ(?:ない|ません)|ませんでした|(?:です|ます|でした|ました)(?:けれども?|けど|[かよねが])|[「『][^」』]{1,24}[」』](?:(?:って|と)[言聞思答叫い][ぁ-ん]{0,6})?/g;
 const DANGLE_PARTICLES=/[のをにがはとでへやも]$/;
 const LATIN_WORD=/[A-Za-z0-9]/;
-const SOFT_PUNCT=/[、，,；;：:\s]/;
+const SOFT_PUNCT=/[、，,；;：:]/;
+const PUNCT_LOOKBACK=12; // weighted characters behind the last usable space
+const DANGLING_ENGLISH=/\b(?:and|but|or|so|because|since|although|while|when|if|that|which|who|where|to|for|of|with|about|the|a|an)$/i;
+// Only avoid these words at a local split. They can legitimately end an ASR final.
+const ENGLISH_CUT_ONLY=/^(?:on|in|at|by|from|into|onto|over|under|across|through|between|against|as|than|just|very|really|like|my|your|his|her|its|our|their|this|these|those)$/i;
 
 function charWeight(c:string){return c.charCodeAt(0)<128?0.5:1;}
 function weightedLength(chars:string[],from=0,to=chars.length){
   let sum=0;for(let i=from;i<to;i++)sum+=charWeight(chars[i]);return sum;
+}
+function danglingWordStart(chars:string[],start:number,end:number){
+  while(end>start&&/\s/.test(chars[end-1]))end--;
+  if(end===start||!/[a-z]/i.test(chars[end-1]))return -1;
+  let word=end;
+  while(word>start&&LATIN_WORD.test(chars[word-1]))word--;
+  if(word>start&&/[-_’']/.test(chars[word-1]))return -1;
+  const token=chars.slice(word,end).join('');
+  return DANGLING_ENGLISH.test(token)||ENGLISH_CUT_ONLY.test(token)?word:-1;
 }
 function safeCut(chars:string[],start:number,cut:number,minWeighted:number,phrases=LINKED_PHRASE){
   if(cut===chars.length)return cut;
@@ -51,30 +64,54 @@ function trimIncompleteTail(chars:string[],start:number,end:number,minWeighted:n
     while(back>start&&LATIN_WORD.test(chars[back-1]))back--;
     if(weightedLength(chars,start,back)>=minWeighted)cut=back;
   }
+  // A word-boundary fallback may itself end in a chain such as "for just".
+  while(cut>start){
+    let back=danglingWordStart(chars,start,cut);
+    if(back<0)break;
+    while(back>start&&/\s/.test(chars[back-1]))back--;
+    if(weightedLength(chars,start,back)<minWeighted)break;
+    cut=back;
+  }
   // Avoid leaving a dangling Japanese particle at the cut boundary.
   while(cut>start&&DANGLE_PARTICLES.test(chars[cut-1])&&weightedLength(chars,start,cut-1)>=minWeighted)cut--;
   return safeCut(chars,start,cut,minWeighted);
 }
 function findNaturalBreak(chars:string[],start:number,end:number,minWeighted:number){
-  let weight=weightedLength(chars,start,end),clause=-1;
+  let weight=weightedLength(chars,start,end),clause=-1,space=-1,spaceWeight=0;
   for(let i=end;i>start&&weight>=minWeighted;i--){
+    if(space>start&&spaceWeight-weight>PUNCT_LOOKBACK)break;
     weight-=charWeight(chars[i-1]);
-    const soft=SOFT_PUNCT.test(chars[i-1]);
-    if(!soft&&(clause>0||!/[すたんういかねよどもらで]/.test(chars[i-1])))continue;
-    const prefix=chars.slice(Math.max(start,i-10),i).join('').trimEnd();
+    const punct=SOFT_PUNCT.test(chars[i-1]);
+    if(punct&&i>start+1&&i<chars.length&&/\d/.test(chars[i-2])&&/\d/.test(chars[i]))continue;
+    if(!punct&&space>start)continue;
+    const gap=/\s/.test(chars[i-1]);
+    if(!punct&&!gap&&(clause>0||!/[すたんういかねよどもらで]/.test(chars[i-1])))continue;
     const next=chars.slice(i,i+10).join('').trimStart();
     if(QUOTE_FOLLOW.test(next)||/^(?:ない|なかった|なく|ません|ありません)/.test(next))continue;
-    if(soft)return safeCut(chars,start,i,minWeighted);
+    if(punct)return safeCut(chars,start,i,minWeighted);
+    if(gap){
+      if(weight>=minWeighted&&!/\s/.test(chars[i-2])&&danglingWordStart(chars,start,i-1)<0){
+        space=i;spaceWeight=weight;
+      }
+      continue;
+    }
+    const prefix=chars.slice(Math.max(start,i-10),i).join('').trimEnd();
     if(POLITE_END.test(prefix)&&!/^(?:[かよねっがのしと]|けど|けれど|から|ので|もの|でし)/.test(next))clause=i;
     else if(CLAUSE_END.test(prefix)&&!/^(?:[もんず]|な[いかくけ])/.test(next))clause=i;
   }
-  return clause<0?-1:safeCut(chars,start,clause,minWeighted);
+  const cut=space>start?space:clause;
+  return cut<0?-1:safeCut(chars,start,cut,minWeighted);
 }
 
 // The timer and the actual flush must agree or an unsafe tail would spin the worker.
-function streamingTailReady(text:string){
-  return hasWords(text)&&weightedLength(Array.from(text))>=UTTERANCE_TAIL_CHARS&&
-    !UNFINISHED_AUXILIARY.test(text)&&!/(?:[「『][^」』]*|[」』](?:っ(?:て)?|と)?)$/.test(text);
+function streamingTailCut(chars:string[],start:number,end:number){
+  while(start<end&&/\s/.test(chars[start]))start++;
+  const text=chars.slice(start,end).join('');
+  if(weightedLength(chars,start,end)<UTTERANCE_TAIL_CHARS||UNFINISHED_AUXILIARY.test(text)||
+    /(?:[「『][^」』]*|[」』](?:っ(?:て)?|と)?)$/.test(text))return -1;
+  const natural=findNaturalBreak(chars,start,end,10);
+  const cut=natural>start?natural:trimIncompleteTail(chars,start,end,10);
+  return danglingWordStart(chars,start,cut)<0&&hasWords(chars.slice(start,cut).join(''))?cut:-1;
 }
 
 // Return the outermost unmatched opener, in code points like the ASR cut offsets.
@@ -168,9 +205,10 @@ export class Utterances {
     if(this.mode==='paragraph'){
       return paragraphCut(chars,offset)>offset?item.lastAt+PARAGRAPH_TAIL_HOLD_MS:undefined;
     }
+    let start=offset;
     for(const c of this.chunks(chars.slice(offset).join(''),false)){
-      if(c.complete||!streamingTailReady(c.text))continue;
-      return item.lastAt+UTTERANCE_TAIL_HOLD_MS;
+      if(!c.complete&&streamingTailCut(chars,start,offset+c.end)>start)return item.lastAt+UTTERANCE_TAIL_HOLD_MS;
+      start=offset+c.end;
     }
     return undefined;
   }
@@ -287,9 +325,9 @@ export class Utterances {
           cut=paragraphCut(chars,start);
           if(cut<=start)break;
         }else{
-          if(now-item.lastAt<UTTERANCE_TAIL_HOLD_MS||!streamingTailReady(c.text))break;
-          const rawEnd=offset+c.end,natural=findNaturalBreak(chars,start,rawEnd,10);
-          cut=natural>start?natural:trimIncompleteTail(chars,start,rawEnd,10);
+          if(now-item.lastAt<UTTERANCE_TAIL_HOLD_MS)break;
+          cut=streamingTailCut(chars,start,offset+c.end);
+          if(cut<=start)break;
         }
         const pieceText=chars.slice(start,cut).join('').trim();
         if(!hasWords(pieceText))break;
@@ -369,7 +407,6 @@ function alignBoundariesBanded(a:string[],b:string[],head:number,n:number,m:numb
   return positions;
 }
 const DANGLING_JAPANESE=/(?:について|に関して|[はがをにへとやも])$/;
-const DANGLING_ENGLISH=/\b(?:and|but|or|so|because|since|although|while|when|if|that|which|who|where|to|for|of|with|about|the|a|an)$/i;
 const SPOKEN_END=/(?:こんにちは|こんばんは|おはよう|ありがとう|さよ(?:う)?なら|おやすみ|お疲れ(?:様|さま)|初めまして|はじめまして|またね|待って|やめて|頑張って|よろしく|だよね|だね|だよ|だな|でしょ|なんだ|(?:[るたいすうんの]|まで)かな|ない|なかった|[るたいよ]ね|[るたい]よ|(?:わ|分)かった|よかった|聞こえる|見える|聞かれた|[言思]った|と思う|してる|できた|終わった)$/;
 const SHORT_REPLY=/^(?:はい|いいえ|ええ|うん|ううん|よし|もしもし|大丈夫|本当|ほんと|なんで|どうして|どうしよう|どうする|なるほど|了解|すごい|やばい|ただいま|おかえり)$/;
 export function isThoughtIncomplete(text:string){
@@ -536,6 +573,12 @@ function mergeParts(parts:SpeechPiece[],stitched=false):SpeechPiece{
 function canAppend(group:SpeechPiece[],piece:SpeechPiece){
   const last=group[group.length-1],newest=Math.max(piece.at,...group.map(part=>part.at)),oldest=Math.min(piece.at,...group.map(part=>part.at));
   if(Boolean(piece.late)!==Boolean(last.late)||pieceChars(piece.text)>LIVE_MERGE_CHARS||piece.order<=last.order||newest-oldest>LIVE_MERGE_SPAN_MS)return false;
+  // A closed continuation belongs with its earlier translation in the reader.
+  // Independent closed replies can still share one request under load.
+  if(endsSpokenSentence(last.text)){
+    if(!endsSpokenSentence(piece.text))return false;
+    if(last.context?.trim()&&!endsSpokenSentence(last.context))return false;
+  }
   return pieceChars(joinPieceText([...group,piece]))<=LIVE_MERGED_CHARS;
 }
 export function coalesceShortPieces(pieces:SpeechPiece[]){

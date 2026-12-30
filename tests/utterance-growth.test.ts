@@ -1,10 +1,124 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {Utterances,UTTERANCE_CHUNK_CHARS,UTTERANCE_TAIL_HOLD_MS,PARAGRAPH_CHUNK_CHARS,type SpeechPiece} from '../src/core/utterances.ts';
+import {Utterances,UTTERANCE_CHUNK_CHARS,UTTERANCE_TAIL_HOLD_MS,PARAGRAPH_CHUNK_CHARS,
+  SemanticThoughtBuffer,coalesceShortPieces,endsSpokenSentence,type SpeechPiece} from '../src/core/utterances.ts';
+import {LiveReader} from '../src/core/live-reader.ts';
+import {captionPlan,DEFAULT_CAPTION} from '../src/core/caption-layout.ts';
 
 const texts=(pieces:SpeechPiece[])=>pieces.map(p=>p.text);
 const prefix='今日は新しいゲームについて紹介します';
 const suffix='続いて操作方法も説明します。';
+const bezels="Before the bezels, so like your fingers glide smoothly across this soft-touch nano texture, but then they grip better on the glossy bezels. It's a little thing.";
+const reading="for reading in all types of environments. It's pretty much perfect for just reading articles on the go, watching videos on the go.";
+
+test('English cumulative snapshots keep across and on with their objects, then the reader joins the sentence only',()=>{
+  for(const mode of ['paragraph','streaming'] as const){
+    const u=new Utterances(mode),buffer=new SemanticThoughtBuffer(),reader=new LiveReader();
+    const plan=captionPlan(DEFAULT_CAPTION,520,400);
+    reader.pageCount=plan.count;reader.historyCapacity=plan.capacity;
+    const through=(word:string)=>bezels.slice(0,bezels.indexOf(word)+word.length);
+    const requests:SpeechPiece[]=[];
+    for(const [i,snapshot] of [through('across this'),through('on the'),bezels].entries()){
+      const now=i*3000;
+      const pieces=u.update('mini',snapshot,i===2,now);
+      if(i===0){
+        const due=mode==='paragraph'?750:850;
+        assert.equal(u.nextTailFlushAt(),due);
+        assert.deepEqual(u.flush(due-1),[]);
+        pieces.push(...u.flush(due));
+      }
+      const ready=mode==='paragraph'?buffer.update(pieces,now+(i?0:750)):pieces;
+      requests.push(...coalesceShortPieces(ready));
+      for(const p of pieces)u.confirm(p.id,p.text);
+    }
+    assert.deepEqual(texts(requests),['Before the bezels, so like your fingers glide smoothly',
+      'across this soft-touch nano texture, but then they grip better','on the glossy bezels.',"It's a little thing."]);
+    assert.equal(texts(requests).join(' '),bezels);
+    const translations=['手指先平滑地滑动，','划过柔软的纳米纹理，然后稳稳贴住','光滑的边框。','这是个小细节。'];
+    for(const [i,p] of requests.entries()){
+      assert.equal(bezels.slice(0,p.sourceEnd),texts(requests.slice(0,i+1)).join(' '));
+      reader.receive({id:p.id,order:p.order,version:p.id,source:p.text,text:translations[i],final:true,
+        startsSentence:endsSpokenSentence(p.context??''),arrivedAt:p.at},p.at,mode==='paragraph'?'sentence':'live');
+      if(i===2){
+        assert.equal(reader.current?.source,bezels.split(" It's")[0]);
+        assert.equal(reader.current?.text,translations.slice(0,3).join(''));
+        assert.equal(reader.previous,undefined);
+      }
+    }
+    assert.equal(reader.current?.source,"It's a little thing.");
+    assert.equal(reader.visiblePrevious?.text,translations.slice(0,3).join(''));
+    assert.equal(reader.items.length,2);
+  }
+});
+
+test('a closed reading tail stays separate from the next partial, keeping for just with reading',()=>{
+  const u=new Utterances();
+  u.update('mini','for reading in all types',false,0);
+  const first=u.flush(850);
+  assert.deepEqual(texts(first),['for reading in all types']);
+  u.confirm(first[0].id,first[0].text);
+  const next=u.update('mini',reading.slice(0,reading.indexOf(' articles')),false,2000);
+  assert.deepEqual(texts(coalesceShortPieces(next)),['of environments.',"It's pretty much perfect"]);
+  const end=u.update('mini',reading,true,3000);
+  assert.equal(end[0].text.startsWith('for just reading'),true);
+  assert.equal(texts([...first,...next,...end]).join(' '),reading);
+  assert.equal(u.nextTailFlushAt(),undefined);
+});
+
+test('full English finals favor nearby punctuation over spaces without breaking words or holding periods',()=>{
+  for(const mode of ['paragraph','streaming'] as const){
+    const u=new Utterances(mode);
+    const pieces=texts(u.update('bezels',bezels,true,0));
+    assert.equal(pieces.join(' '),bezels);
+    assert.ok(pieces.every(p=>!/\b(?:across|on|this|the)$/i.test(p)));
+    assert.deepEqual(texts(u.update('reading',reading,true,0)),['for reading in all types of environments.',
+      "It's pretty much perfect for just reading articles on the go,",'watching videos on the go.']);
+    const stopped=u.update('stop','which stops.',false,0);
+    const thought=new SemanticThoughtBuffer();
+    assert.deepEqual(texts(thought.update(stopped,0)),['which stops.']);
+    assert.equal(thought.nextFlushAt(),undefined);
+  }
+});
+
+test('streaming checks the actual cut before arming the 850 ms timer and makes progress once',()=>{
+  const safe='The screen is easy to read';
+  for(const tail of ['ACROSS this','On the','for JUST','with your','between those','very really','because of','into our','against their','like my']){
+    const u=new Utterances(),input=safe+' '+tail;
+    u.update('en',input,false,0);
+    assert.equal(u.nextTailFlushAt(),850,tail);
+    assert.deepEqual(u.flush(849),[]);
+    const first=u.flush(850);
+    assert.deepEqual(texts(first),[safe],tail);
+    assert.equal(u.nextTailFlushAt(),undefined);
+    assert.deepEqual(u.flush(1700),[]);
+    assert.deepEqual(texts(u.update('en',input+' example.',true,2000)),[tail+' example.']);
+  }
+  for(const input of ['for just '.repeat(4).trim(),'a short phrase for just the']){
+    const u=new Utterances();
+    assert.deepEqual(u.update('short',input,false,0),[]);
+    assert.equal(u.nextTailFlushAt(),undefined);
+    assert.deepEqual(u.flush(10000),[]);
+    assert.deepEqual(texts(u.update('short',input+' ending.',true,10500)),[input+' ending.']);
+  }
+});
+
+test('punctuation preference stays local and fallback cuts respect complete tokens',()=>{
+  for(const [input,expected] of [
+    ['The screen feels smooth, but then it grips','The screen feels smooth,'],
+    ['The screen feels smooth, this smooth screen works well for reading','The screen feels smooth, this smooth screen works well'],
+    ['She saved us more than 1,000 dollars today','She saved us more than 1,000 dollars'],
+    ['This special camera add-on works','This special camera add-on'],
+    // No whitespace before the dangling chain. Exercise the fallback rather than a natural break.
+    ['話'.repeat(16)+'for just','話'.repeat(16)]
+  ]){
+    const u=new Utterances();
+    assert.deepEqual(u.update('en',input,false,0),[]);
+    assert.equal(u.nextTailFlushAt(),850);
+    assert.deepEqual(texts(u.flush(850)),[expected]);
+    assert.equal(u.nextTailFlushAt(),undefined);
+  }
+});
+
 function translatedTail(){
   const u=new Utterances();u.update('same',prefix,false,0);const first=u.flush(UTTERANCE_TAIL_HOLD_MS);
   assert.deepEqual(texts(first),[prefix]);u.confirm(first[0].id,first[0].text);return {u,first};
